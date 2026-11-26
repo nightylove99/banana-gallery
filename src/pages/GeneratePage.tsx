@@ -1559,18 +1559,13 @@ export default function GeneratePage() {
                             <Sparkles size={14} className="mr-1.5" />
                             {savedAssetTypes.includes('recipe') ? '已存为配方' : '存为配方'}
                           </Button>
-                          {resultWorkId && <Button
-                            onClick={() => downloadWorkJpeg(resultWorkId)}
-                            variant="outline"
-                            className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
-                          ><Download size={14} className="mr-1.5" />下载</Button>}
                           <Button
-                            onClick={() => downloadOriginal(result.filename)}
+                            onClick={() => resultWorkId ? downloadWorkJpeg(resultWorkId) : downloadOriginal(result.filename)}
                             variant="outline"
                             className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
                           >
                             <Download size={14} className="mr-1.5" />
-                            下载原图
+                            {resultWorkId ? '下载' : '下载原图'}
                           </Button>
                         </div>
                       </div>
@@ -1630,12 +1625,6 @@ export default function GeneratePage() {
                         <button type="button" aria-label="另开"
                           className="rounded border border-white/25 bg-black/70 px-2 py-1.5 hover:bg-zinc-800 focus-visible:outline-2 focus-visible:outline-indigo-300"
                           onClick={() => void draftFromHistory(job)}>另开</button>
-                        {job.workAssetId && <button type="button"
-                          className="rounded border border-white/25 bg-black/70 px-2 py-1.5 hover:bg-zinc-800 focus-visible:outline-2 focus-visible:outline-indigo-300"
-                          onClick={() => downloadWorkJpeg(job.workAssetId!)}>下载</button>}
-                        <button type="button"
-                          className="rounded border border-white/25 bg-black/70 px-2 py-1.5 hover:bg-zinc-800 focus-visible:outline-2 focus-visible:outline-indigo-300"
-                          onClick={() => downloadOriginal(image.filename)}>下载原图</button>
                       </div>
                     </div>
                   </div>
@@ -1714,10 +1703,8 @@ export default function GeneratePage() {
             <button type="button" aria-label="下一张" disabled={!nextPreviewWork}
               className="grid size-9 place-items-center rounded hover:bg-white/10 disabled:opacity-30"
               onClick={() => { if (nextPreviewWork) setPreviewWorkId(nextPreviewWork.id) }}><ChevronRight size={20} /></button>
-            {preview.job.workAssetId && <button type="button" className="rounded border border-zinc-700 px-2.5 py-2 hover:bg-white/10"
-              onClick={() => downloadWorkJpeg(preview.job.workAssetId!)}>下载</button>}
             <button type="button" className="rounded border border-zinc-700 px-2.5 py-2 hover:bg-white/10"
-              onClick={() => downloadOriginal(previewWork.filename)}>下载原图</button>
+              onClick={() => preview.job.workAssetId ? downloadWorkJpeg(preview.job.workAssetId) : downloadOriginal(previewWork.filename)}>下载</button>
             <button type="button" className="rounded border border-zinc-700 px-2.5 py-2 hover:bg-white/10"
               onClick={() => {
                 previewTrigger.current = null
@@ -1761,9 +1748,8 @@ export default function GeneratePage() {
             </button>}
           </div>
           <div aria-label="其他操作" className="grid grid-cols-2 gap-1 @min-[315px]:grid-cols-[repeat(3,minmax(0,1fr))_auto]">
-            {detail.job.workAssetId && <button type="button" className={secondaryAction}
-              onClick={() => downloadWorkJpeg(detail.job.workAssetId!)}><Download size={14} />下载</button>}
-            <button type="button" className={secondaryAction} onClick={() => downloadOriginal(detail.job.result!.filename)}><Download size={14} />下载原图</button>
+            <button type="button" className={secondaryAction}
+              onClick={() => detail.job.workAssetId ? downloadWorkJpeg(detail.job.workAssetId) : downloadOriginal(detail.job.result!.filename)}><Download size={14} />下载</button>
             <button type="button" className={secondaryAction} disabled={detailBusy || recipeSaved}
               onClick={() => guard(() => void runDetail(() => saveHistoryRecipe(detail.job)))}>
               {recipeSaved ? <Check size={14} /> : <Save size={14} />}{recipeSaved ? '已存为配方' : '存为配方'}
@@ -1827,14 +1813,11 @@ export default function GeneratePage() {
           <DialogTitle className="sr-only">大图预览</DialogTitle>
           {lightbox && <>
             <RetryableImage src={lightbox.src} alt={lightbox.alt} className="max-h-[90vh] max-w-[90vw] rounded-lg object-contain shadow-2xl" />
-            {lightbox.downloadFilename && <div className="absolute bottom-4 left-4 flex gap-2 text-sm text-zinc-200">
-              {lightboxWorkId && <button type="button"
-                className="rounded-md border border-zinc-700 bg-zinc-900/90 px-3 py-2 hover:bg-zinc-800"
-                onClick={() => downloadWorkJpeg(lightboxWorkId)}>下载</button>}
-              <button type="button"
-                className="rounded-md border border-zinc-700 bg-zinc-900/90 px-3 py-2 hover:bg-zinc-800"
-                onClick={() => downloadOriginal(lightbox.downloadFilename!, lightbox.src)}>下载原图</button>
-            </div>}
+            {lightbox.downloadFilename && <button
+              type="button"
+              className="absolute bottom-4 left-4 rounded-md border border-zinc-700 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-800"
+              onClick={() => lightboxWorkId ? downloadWorkJpeg(lightboxWorkId) : downloadOriginal(lightbox.downloadFilename!, lightbox.src)}
+            >{lightboxWorkId ? '下载' : '下载原图'}</button>}
           </>}
           <DialogClose
             className="absolute right-4 top-4 flex h-10 w-10 items-center justify-center rounded-full bg-black/60 text-white/70 transition-colors hover:text-white"

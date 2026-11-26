@@ -412,10 +412,8 @@ export function DetailModal({
                         closeDetail(); navigate('/generate', { state: { ...buildGeneratePageState(latest), referenceImages: [filename], referenceNotes: ['基于这张结果继续修改'] } })
                       } catch (error) { toast.error(error instanceof Error ? error.message : '加入参考图失败') }
                     })} className={secondaryAction}><Pencil size={14} />继续修改</button>
-                    {canDownloadJpeg && <button onClick={() => downloadWorkJpeg(image.id)}
-                      className={secondaryAction}><Download size={14} />下载</button>}
-                    <button aria-label={canDownloadJpeg ? undefined : '下载图片'} onClick={handleDownload}
-                      className={secondaryAction}>{!canDownloadJpeg && <Download size={14} />}{canDownloadJpeg ? '下载原图' : '下载'}</button>
+                    <button aria-label="下载图片" onClick={canDownloadJpeg ? () => downloadWorkJpeg(image.id) : handleDownload}
+                      className={secondaryAction}><Download size={14} />下载</button>
                   </div>
                 </>}
               </div>

@@ -159,7 +159,7 @@ it('历史回收站需要确认，取消不发送请求', async () => {
   expect(screen.queryByRole('button', { name: '打开作品 #WORK' })).toBeNull()
 })
 
-it('详情默认下载 JPEG，仍可下载原图并按快照存配方', async () => {
+it('详情只保留单个下载按钮并默认下载 JPEG，且可按快照存配方', async () => {
   const { fetcher, user } = mount()
   const downloads: [string | null, string][] = []
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
@@ -167,8 +167,8 @@ it('详情默认下载 JPEG，仍可下载原图并按快照存配方', async ()
   })
   const detail = await openDetail(user)
   await user.click(detail.getByRole('button', { name: '下载', exact: true }))
-  await user.click(detail.getByRole('button', { name: '下载原图', exact: true }))
-  expect(downloads).toEqual([['/api/images/work/download', ''], ['/api/assets/images/result.png', 'result.png']])
+  expect(detail.queryByRole('button', { name: '下载原图', exact: true })).toBeNull()
+  expect(downloads).toEqual([['/api/images/work/download', '']])
   await user.click(detail.getByRole('button', { name: '存为配方' }))
   expect(await detail.findByRole('button', { name: '已存为配方' })).toHaveProperty('disabled', true)
   const saves = fetcher.mock.calls.filter(([url]) => url === '/api/generate/save')

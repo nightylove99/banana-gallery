@@ -1230,8 +1230,8 @@ test('生成记录首击直接看原图并按作品顺序翻页', async t => {
   t.after(() => cleanupPage(page.dom, page.unmount))
   const first = await page.findByRole('button', { name: '打开作品 #WORK1' })
   const scroll = page.container.querySelector('main')!
-  const originalDownloads: string[] = []
-  page.dom.window.HTMLAnchorElement.prototype.click = function () { originalDownloads.push(this.download) }
+  const downloads: string[] = []
+  page.dom.window.HTMLAnchorElement.prototype.click = function () { downloads.push(this.getAttribute('href') || '') }
 
   await page.user.click(first)
   const viewer = () => page.getByRole('dialog', { name: '大图预览' })
@@ -1241,8 +1241,8 @@ test('生成记录首击直接看原图并按作品顺序翻页', async t => {
   assert.ok(viewer().textContent?.includes('1 / 31'))
   await page.user.click(page.getByRole('button', { name: '下一张' }))
   assert.ok(viewer().textContent?.includes('2 / 31'))
-  await page.user.click(page.getByRole('button', { name: '下载原图' }))
-  assert.deepEqual(originalDownloads, ['work-2.png'])
+  await page.user.click(page.getByRole('button', { name: '下载', exact: true }))
+  assert.deepEqual(downloads, ['/api/images/work-2/download'])
   await page.user.click(page.getByRole('button', { name: '详情', exact: true }))
   assert.equal(page.queryByRole('dialog', { name: '大图预览' }), null)
   const detail = page.getByRole('dialog', { name: '作品提示词 2' })
