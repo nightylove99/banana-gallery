@@ -506,7 +506,7 @@ it.each(['单条', '批量'])('%s回收隐藏作品卡片，刷新后仍隐藏�
   expect(within(params).getByText('生成来源：')).toBeTruthy()
   expect(params.compareDocumentPosition(historyDetail.getByRole('heading', {name:'提示词'})) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(within(params).getByText('1536 × 1024')).toBeTruthy()
-  await user.click(historyDetail.getByRole('button', {name:'隐藏记录'}))
+  await user.click(historyDetail.getByRole('button', {name:'删除', exact:true}))
   await user.click(historyDetail.getByRole('button', {name:'移入回收站', exact:true}))
  } else {
   await user.click(screen.getByRole('button', {name:'任务记录'}))

@@ -1758,7 +1758,7 @@ export default function GeneratePage() {
               navigate('/', { state: { openImageId: detail.image.id, assetType: 'work' } })
             )}>去图库查看</button>}
             <button type="button" title="移入历史回收站" className={cn(secondaryAction, 'text-red-400 hover:bg-red-950/40 hover:text-red-300')}
-              disabled={detailBusy} onClick={confirmArchive}><Trash2 size={14} />隐藏记录</button>
+              disabled={detailBusy} onClick={confirmArchive}><Trash2 size={14} />删除</button>
           </div>
         </>}
       />}
