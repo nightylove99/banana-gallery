@@ -33,12 +33,13 @@ function LocationState() {
   const { state } = useLocation()
   return <span hidden data-testid="location-state">{JSON.stringify(state)}</span>
 }
-function mount({ jobs = [job], works = [work], direct, fetched }: {
-  jobs?: GenerationTask[]; works?: GalleryImage[]; direct?: boolean; fetched?: GalleryImage
+function mount({ jobs = [job], works = [work], direct, fetched, serverArchiveEnabled = false }: {
+  jobs?: GenerationTask[]; works?: GalleryImage[]; direct?: boolean; fetched?: GalleryImage; serverArchiveEnabled?: boolean
 } = {}) {
   let tasks = jobs
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/session') return Response.json({ user: { id: 'detail-test', email: 'test@local' }, workspace: { id: 'detail-test', name: 'Test' } })
+    if (url === '/api/settings/runtime') return Response.json({ serverArchiveEnabled })
     if (url.startsWith('/api/generation-tasks?')) return Response.json({ tasks })
     if (url === '/api/generation-tasks/job/trash') {
       tasks = tasks.filter(item => item.id !== job.id)
@@ -158,13 +159,16 @@ it('历史回收站需要确认，取消不发送请求', async () => {
   expect(screen.queryByRole('button', { name: '打开作品 #WORK' })).toBeNull()
 })
 
-it('下载原始结果，按任务快照存配方，且不重复保存', async () => {
+it('详情默认下载 JPEG，仍可下载原图并按快照存配方', async () => {
   const { fetcher, user } = mount()
-  const downloads: string[] = []
-  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { downloads.push(this.download) })
+  const downloads: [string | null, string][] = []
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+    downloads.push([this.getAttribute('href'), this.download])
+  })
   const detail = await openDetail(user)
-  await user.click(detail.getByRole('button', { name: '下载原图' }))
-  expect(downloads).toEqual(['result.png'])
+  await user.click(detail.getByRole('button', { name: '下载', exact: true }))
+  await user.click(detail.getByRole('button', { name: '下载原图', exact: true }))
+  expect(downloads).toEqual([['/api/images/work/download', ''], ['/api/assets/images/result.png', 'result.png']])
   await user.click(detail.getByRole('button', { name: '存为配方' }))
   expect(await detail.findByRole('button', { name: '已存为配方' })).toHaveProperty('disabled', true)
   const saves = fetcher.mock.calls.filter(([url]) => url === '/api/generate/save')
@@ -205,4 +209,18 @@ it.each([
     const request = fetcher.mock.calls.find(([url, init]) => url === '/api/reference-library/assets' && init?.method === 'POST')
     expect(JSON.parse(request![1]!.body as string)).toMatchObject({ kind: 'images', filename: 'result.png' })
   }
+})
+
+it('归档开启时默认关闭浏览器自动下载，用户覆盖后重新打开仍生效', async () => {
+  const { user } = mount({ serverArchiveEnabled: true })
+  const control = await screen.findByRole('checkbox', { name: '在此浏览器自动下载' })
+  await waitFor(() => {
+    expect(control).toHaveProperty('disabled', false)
+    expect(control).toHaveProperty('checked', false)
+  })
+  await user.click(control)
+  expect(control).toHaveProperty('checked', true)
+  cleanup()
+  mount({ serverArchiveEnabled: true })
+  expect(await screen.findByRole('checkbox', { name: '在此浏览器自动下载' })).toHaveProperty('checked', true)
 })

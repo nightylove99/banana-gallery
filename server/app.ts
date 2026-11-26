@@ -1,4 +1,5 @@
 import { isAvailableWork, withWorkCode, workCode } from './gallery/work-code'
+import { encodeWorkJpeg, formatWorkJpegFilename } from './gallery/work-download'
 import { normalizeCollections, preserveCollectionOwnership } from './gallery/collections'
 import { ImageIntakeError, inspectIncomingImage, normalizeIncomingPngFiles } from './gallery/png-intake.js'
 import { IMAGE_INPUT_LIMIT_MESSAGE, PNG_INPUT_MAX_BYTES } from '../src/lib/image-intake-policy.js'
@@ -36,7 +37,7 @@ import { createHash, randomUUID } from 'crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { createGoogleGenAI, type GenAIAuthStrategy } from './genai-auth.js'
-import type { AppSession, GalleryImage, GenerationTask, GenerationTaskScope } from '../src/types'
+import type { AppSession, GalleryImage, GenerationTask, GenerationTaskScope, RuntimeSettings } from '../src/types'
 import type { GalleryRepository, ReadOnlyGalleryResources } from './gallery/gallery-repository.js'
 import { filterGalleryImages, galleryQueryFromParams } from '../src/lib/gallery-query.ts'
 import { GalleryBackups, defaultBackupPolicy, type AutomaticBackupPolicy } from './personal/backups.js'
@@ -410,8 +411,11 @@ export function createApp({
     const scope = requireSessionScope(_req, res)
     if (!scope) return
 
+    const downloadSettings: Pick<RuntimeSettings, 'serverArchiveEnabled'> = { serverArchiveEnabled: false }
+
     if (!showDeveloperDiagnostics) {
       res.json({
+        ...downloadSettings,
         showDeveloperDiagnostics: false,
         allowServerSideImport,
       })
@@ -421,6 +425,7 @@ export function createApp({
     const { strategy, defaultProvider: defaultImageGenerationProvider, defaultModel: defaultImageGenerationModel } = generation
     if (strategy.mode === 'seedream') {
       res.json({
+        ...downloadSettings,
         showDeveloperDiagnostics: true,
         userAuthMode,
         userAuthLabel: userAuthModeLabel(userAuthMode),
@@ -436,6 +441,7 @@ export function createApp({
     if (strategy.mode === 'qwen' || strategy.mode === 'kling') {
       const providerLabel = strategy.mode === 'qwen' ? 'Qwen' : 'Kling'
       res.json({
+        ...downloadSettings,
         showDeveloperDiagnostics: true,
         userAuthMode,
         userAuthLabel: userAuthModeLabel(userAuthMode),
@@ -450,6 +456,7 @@ export function createApp({
 
     if (defaultImageGenerationProvider === 'demo' || strategy.mode === 'openai-compatible') {
       res.json({
+        ...downloadSettings,
         showDeveloperDiagnostics: true,
         userAuthMode,
         userAuthLabel: userAuthModeLabel(userAuthMode),
@@ -466,6 +473,7 @@ export function createApp({
 
     if (strategy.mode === 'googleUnavailable') {
       res.json({
+        ...downloadSettings,
         showDeveloperDiagnostics: true,
         userAuthMode,
         userAuthLabel: userAuthModeLabel(userAuthMode),
@@ -480,6 +488,7 @@ export function createApp({
 
     if (strategy.mode === 'vertex') {
       res.json({
+        ...downloadSettings,
         showDeveloperDiagnostics: true,
         userAuthMode,
         userAuthLabel: userAuthModeLabel(userAuthMode),
@@ -495,6 +504,7 @@ export function createApp({
     }
 
     res.json({
+      ...downloadSettings,
       showDeveloperDiagnostics: true,
       userAuthMode,
       userAuthLabel: userAuthModeLabel(userAuthMode),
@@ -888,6 +898,32 @@ export function createApp({
         note: (input ? input.referenceNotes : image.referenceNotes)?.[index],
       })),
     })
+  })
+
+  app.get('/api/images/:id/download', async (req, res) => {
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+
+    const image = (await galleryRepository.listImages(scope)).find(image => image.id === req.params.id && isAvailableWork(image))
+    const filename = image && sanitizeAssetFilename(image.filename)
+    const notFound = () => res.status(404).json({ error: '作品或原图不存在' })
+    if (!image || !filename) return notFound()
+
+    const sourcePath = assetStorage.getImagePath(filename)
+    try {
+      if (!(await fs.promises.stat(sourcePath)).isFile()) return notFound()
+      // Automatic downloads probe the protected URL without encoding the same image twice.
+      const jpeg = req.method === 'HEAD' ? undefined : await encodeWorkJpeg(sourcePath, { workCode: workCode(image.id) })
+      res.set({
+        'Content-Type': 'image/jpeg',
+        'Content-Disposition': `attachment; filename="${formatWorkJpegFilename(image)}"`,
+        'Cache-Control': 'private, no-store',
+      })
+      return jpeg ? res.send(jpeg) : res.end()
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' || !fs.existsSync(sourcePath)) return notFound()
+      throw error
+    }
   })
 
   app.get('/api/images/:id', async (req, res) => {

@@ -185,9 +185,10 @@ export interface GeneratePageState {
 }
 
 export interface RuntimeSettings {
-  /** false 时仅含 allowServerSideImport，不含下方诊断字段 */
+  /** false 时只返回通用设置，不含诊断字段 */
   showDeveloperDiagnostics: boolean
   allowServerSideImport: boolean
+  serverArchiveEnabled?: boolean
   userAuthMode?: UserAuthMode
   userAuthLabel?: string
   aiAuthMode?:

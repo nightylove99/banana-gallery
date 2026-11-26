@@ -113,6 +113,10 @@ export function imageAssetUrl(filename: string) {
   return `${BASE}/assets/images/${filename}`
 }
 
+export function workDownloadUrl(id: string) {
+  return `${BASE}/images/${encodeURIComponent(id)}/download`
+}
+
 export function referenceAssetUrl(filename: string) {
   return `${BASE}/assets/references/${filename}`
 }

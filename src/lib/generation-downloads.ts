@@ -1,31 +1,57 @@
-import { imageAssetUrl, readApiJson, withApiResponse } from '@/api'
+import { imageAssetUrl, readApiJson, withApiResponse, workDownloadUrl } from '@/api'
 import type { GenerationTask } from '@/types'
 
-/** Use the same original-image URL and filename as the manual download action. */
-export function downloadGenerationResult(filename: string, src = imageAssetUrl(filename)) {
-  if (!filename || /[/\\]/.test(filename)) throw new Error('图片文件名无效，无法下载')
+export const AUTO_DOWNLOAD_PREFERENCE_KEY = 'banana-generation-auto-download'
+
+export function readAutoDownloadPreference(): boolean | null {
+  try {
+    const value = window.localStorage.getItem(AUTO_DOWNLOAD_PREFERENCE_KEY)
+    if (value === 'true') return true
+    if (value === 'false') return false
+  } catch { /* A browser can block access to local storage. */ }
+  return null
+}
+
+export function resolveAutoDownloadEnabled(preference: boolean | null, serverArchiveEnabled?: boolean): boolean {
+  return preference ?? (serverArchiveEnabled !== true)
+}
+
+function downloadFile(src: string, filename: string) {
   const anchor = document.createElement('a')
   anchor.href = src
   anchor.download = filename
   anchor.click()
 }
 
-async function dispatchAutomaticDownload(filename: string) {
-  const src = imageAssetUrl(filename)
-  await withApiResponse(src, { method: 'HEAD', cache: 'no-store' }, async response => {
-    if (!response.ok || response.redirected || !response.headers.get('Content-Type')?.startsWith('image/')) {
-      await readApiJson(response, '原图暂不可下载')
-      throw new Error('原图暂不可下载')
+export function downloadGenerationResult(filename: string, src = imageAssetUrl(filename)) {
+  if (!filename || /[/\\]/.test(filename)) throw new Error('图片文件名无效，无法下载')
+  downloadFile(src, filename)
+}
+
+export function downloadWorkJpeg(id: string) {
+  // The attachment response supplies the filename, including the server's date and work code.
+  downloadFile(workDownloadUrl(id), '')
+}
+
+async function dispatchAutomaticDownload(id: string, canDownload: () => boolean) {
+  await withApiResponse(workDownloadUrl(id), { method: 'HEAD', cache: 'no-store' }, async response => {
+    if (!response.ok || response.redirected || !response.headers.get('Content-Type')?.startsWith('image/jpeg')) {
+      await readApiJson(response, '作品暂不可下载')
+      throw new Error('作品暂不可下载')
     }
   })
-  downloadGenerationResult(filename, src)
+  if (!canDownload()) return false
+  downloadWorkJpeg(id)
+  return true
 }
 
 type DownloadState = { pending: string[]; triggered: string[] }
-type DownloadTask = Pick<GenerationTask, 'id' | 'status' | 'deletedAt' | 'result'>
+type DownloadTask = Pick<GenerationTask, 'id' | 'status' | 'deletedAt' | 'workAssetId' | 'workSavePending'>
 type Options = {
   storage: () => Pick<Storage, 'getItem' | 'setItem'>
-  download?: (filename: string) => void | Promise<void>
+  /** Undefined while loading runtime settings: track tasks without dispatching yet. */
+  enabled?: () => boolean | undefined
+  download?: (workId: string) => void | Promise<void>
   lock?: (name: string, work: () => void | Promise<void>) => Promise<void>
 }
 
@@ -86,31 +112,47 @@ export class GenerationDownloads {
     })
   }
 
+  private enabled() {
+    return this.options.enabled ? this.options.enabled() : true
+  }
+
   observe(tasks: DownloadTask[]) {
     // Poll data must remain a snapshot even if a caller later mutates its list.
-    const snapshot = tasks.map(job => ({ id: job.id, status: job.status, deletedAt: job.deletedAt, filename: job.result?.filename }))
+    const snapshot = tasks.map(({ id, status, deletedAt, workAssetId, workSavePending }) =>
+      ({ id, status, deletedAt, workAssetId, workSavePending }))
     return this.run(async () => {
       const state = this.read()
       const pending = new Set(state.pending), triggered = new Set(state.triggered)
       const previous = this.seen
       this.seen = new Set(snapshot.map(job => job.id))
+      const enabled = this.enabled()
       for (const job of snapshot) {
         if (job.deletedAt || job.status === 'cancelled' || job.status === 'failed') {
           pending.delete(job.id)
           continue
         }
-        const isNew = previous && !previous.has(job.id) && !this.remembered.has(job.id)
-        if (!triggered.has(job.id) && (job.status === 'queued' || job.status === 'running' || isNew)) pending.add(job.id)
+        const savingWork = job.status === 'completed' && !job.workAssetId && job.workSavePending
+        if (job.status === 'completed' && !savingWork && (!job.workAssetId || enabled === false)) {
+          pending.delete(job.id)
+          continue
+        }
+        const active = job.status === 'queued' || job.status === 'running'
+        const isNew = previous !== null && !previous.has(job.id)
+        const newlyObserved = !this.remembered.has(job.id) && (isNew || savingWork)
+        if (!triggered.has(job.id) && (active || newlyObserved)) pending.add(job.id)
       }
       this.write({ pending: [...pending], triggered: [...triggered] })
+      if (enabled !== true) return
       let failure: unknown
       for (const job of snapshot) {
-        if (job.deletedAt || job.status !== 'completed' || !job.filename || !pending.has(job.id) || triggered.has(job.id)) continue
+        if (this.enabled() !== true) break
+        if (job.deletedAt || job.status !== 'completed' || !job.workAssetId || !pending.has(job.id) || triggered.has(job.id)) continue
         // Check storage before dispatch without writing a false "triggered" receipt.
         this.write({ pending: [...pending], triggered: [...triggered] }, true)
         try {
           if (!this.dispatched.has(job.id)) {
-            await (this.options.download ?? dispatchAutomaticDownload)(job.filename)
+            if (this.options.download) await this.options.download(job.workAssetId)
+            else if (!await dispatchAutomaticDownload(job.workAssetId, () => this.enabled() === true)) continue
             this.dispatched.add(job.id)
           }
         }

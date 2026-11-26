@@ -6,7 +6,10 @@ import { alternateDetailAction, iconAction, mainDetailAction, relatedDetailActio
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { readPendingQueries, reconcileQueries, resumeResultQuery } from '@/lib/generation-query'
 import { canGenerateAgain, historyRetryKey } from '@/lib/generation-task-actions'
-import { GenerationDownloads, downloadGenerationResult } from '@/lib/generation-downloads'
+import {
+  AUTO_DOWNLOAD_PREFERENCE_KEY, GenerationDownloads, downloadGenerationResult, downloadWorkJpeg,
+  readAutoDownloadPreference, resolveAutoDownloadEnabled,
+} from '@/lib/generation-downloads'
 import { createReferenceAsset } from '@/lib/reference-library'
 import { GenerationHistory, type GenerationHistoryMeta } from '@/components/GenerationHistory'
 import { generationTaskDuration, generationTaskSettings } from '@/lib/generation-task-display'
@@ -80,6 +83,7 @@ import {
   saveGeneratedToGallery,
   fetchImage,
   fetchGenerationModels,
+  fetchRuntimeSettings,
   ApiConnectionError,
   ApiHttpError,
 } from '@/api'
@@ -101,6 +105,8 @@ interface ActionErrorBanner {
 // 顶部结果、历史结果和参考图共用原大图浮层；结果图可手动补下载。
 type LightboxImage = {
   downloadFilename?: string
+  taskId?: string
+  workAssetId?: string
   src: string
   alt: string
 }
@@ -158,7 +164,7 @@ export default function GeneratePage() {
   const latestDraftContent = useRef<DraftContent | null>(null)
   const [sourceTaskId, setSourceTaskId] = useState<string | undefined>()
   const [sourceAssetId, setSourceAssetId] = useState<string | undefined>(undefined)
-  const [result, setResult] = useState<(NonNullable<GenerationTask['result']> & { taskId?: string; referenceFilenames: string[]; sourceAssetId?: string; automaticWork?: boolean }) | null>(null)
+  const [result, setResult] = useState<(NonNullable<GenerationTask['result']> & { taskId?: string; referenceFilenames: string[]; sourceAssetId?: string; automaticWork?: boolean; workAssetId?: string }) | null>(null)
   const [savingAsset, setSavingAsset] = useState(false)
   const savingAssetRef = useRef(false)
   const [savedResults, setSavedResults] = useState<Record<string, string[]>>({})
@@ -575,8 +581,39 @@ export default function GeneratePage() {
   }, [taskScope])
   const [pendingQueryIds,setPendingQueryIds] = useState<string[]>([])
   useEffect(() => { try { setPendingQueryIds(taskScope?Object.keys(readPendingQueries(taskScope)):[]) } catch(error) { toast.error(error instanceof Error?error.message:'结果获取记录读取失败') } }, [taskScope])
+  const [downloadPreference, setDownloadPreference] = useState(readAutoDownloadPreference)
+  const [archiveSetting, setArchiveSetting] = useState<{ scope: string; enabled: boolean }>()
+  useEffect(() => {
+    if (!taskScope) return
+    let active = true
+    const apply = (enabled: boolean) => { if (active) setArchiveSetting({ scope: taskScope, enabled }) }
+    void fetchRuntimeSettings().then(runtime => apply(runtime.serverArchiveEnabled === true), () => apply(false))
+    return () => { active = false }
+  }, [taskScope])
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key === AUTO_DOWNLOAD_PREFERENCE_KEY || event.key === null) {
+        setDownloadPreference(readAutoDownloadPreference())
+      }
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+  }, [])
+  const autoDownloadEnabled = downloadPreference !== null || archiveSetting?.scope === taskScope
+    ? resolveAutoDownloadEnabled(downloadPreference, archiveSetting?.enabled)
+    : undefined
+  const autoDownloadEnabledRef = useRef(autoDownloadEnabled)
+  autoDownloadEnabledRef.current = autoDownloadEnabled
+  const setBrowserAutoDownload = (enabled: boolean) => {
+    try {
+      window.localStorage.setItem(AUTO_DOWNLOAD_PREFERENCE_KEY, String(enabled))
+      autoDownloadEnabledRef.current = enabled
+      setDownloadPreference(enabled)
+    } catch { toast.error('无法保存此浏览器的自动下载设置') }
+  }
   const autoDownloads = useMemo(() => new GenerationDownloads(taskScope, {
     storage: () => window.localStorage,
+    enabled: () => currentTaskScope.current === taskScope ? autoDownloadEnabledRef.current : undefined,
     lock: async (name, work) => {
       if (navigator.locks) await navigator.locks.request(name, work)
       else await work()
@@ -584,9 +621,14 @@ export default function GeneratePage() {
   }), [taskScope])
   const downloadErrorShown = useRef(false)
   useEffect(() => { downloadErrorShown.current = false }, [taskScope])
-  const onDownloadError = () => {
+  const onDownloadError = useCallback(() => {
     if (!downloadErrorShown.current) { toast.error('自动下载未能触发，可从作品中手动下载'); downloadErrorShown.current = true }
-  }
+  }, [])
+  const lastDownloadPoll = useRef<{ scope: string; jobs: GenerationTask[] } | null>(null)
+  useEffect(() => {
+    const poll = lastDownloadPoll.current
+    if (poll && poll.scope === taskScope) void autoDownloads.observe(poll.jobs).catch(onDownloadError)
+  }, [autoDownloadEnabled, autoDownloads, onDownloadError, taskScope])
   const [historyRevision, setHistoryRevision] = useState(0)
   const [pendingSubmission, setPendingSubmission] = useState<PendingSubmission | null>(null)
   const pendingRef = useRef(pendingSubmission)
@@ -817,6 +859,7 @@ export default function GeneratePage() {
       if (submissionFlight.current?.key === accepted.key) submissionFlight.current.controller.abort()
     }
     if (taskScope) {
+      lastDownloadPoll.current = { scope: taskScope, jobs: liveJobs }
       void autoDownloads.observe(liveJobs).catch(onDownloadError)
       try {
         const ids = reconcileQueries(taskScope, liveJobs)
@@ -973,7 +1016,7 @@ export default function GeneratePage() {
     setSavingAsset(true)
     setActionBanner(null)
     try {
-      await saveGeneratedToGallery({
+      const saved = await saveGeneratedToGallery({
         taskId: result.taskId,
         sourceAssetId: result.sourceAssetId,
         filename: result.filename,
@@ -991,6 +1034,9 @@ export default function GeneratePage() {
           ...(result.quality ? { quality: result.quality } : {}),
         }),
       })
+      if (assetType === 'work' && saved?.id) {
+        setResult(current => current === result ? { ...current, workAssetId: saved.id } : current)
+      }
       setSavedResults(previous => ({ ...previous, [resultKey]: [...new Set([...(previous[resultKey] || []), assetType])] }))
       toast.success(assetType === 'recipe' ? '已存为配方！' : '已保存为作品！')
     } catch (err) {
@@ -1009,7 +1055,9 @@ export default function GeneratePage() {
     try { downloadGenerationResult(filename, src) }
     catch { toast.error('未能交给浏览器下载，请重试') }
   }
-  const handleDownload = () => { if (result) downloadOriginal(result.filename) }
+  const findTaskWorkId = (taskId?: string) => taskId ? recentTasks.find(job => job.id === taskId)?.workAssetId : undefined
+  const resultWorkId = findTaskWorkId(result?.taskId) ?? result?.workAssetId
+  const lightboxWorkId = findTaskWorkId(lightbox?.taskId) ?? lightbox?.workAssetId
 
   const remainingReferenceSlots = Math.max(maxReferenceImages - refs.length, 0)
   // 落点提示画在目标哪一侧，取决于拖动方向：向下拖落在目标之后，向上拖落在目标之前。
@@ -1025,7 +1073,7 @@ export default function GeneratePage() {
     setSavedResults(previous => ({...previous,[key]:[...new Set([...(previous[key]||[]),'recipe'])]}))
     toast.success('已存为配方！')
   }
-  const showHistoryResult = (job: GenerationTask) => { if (job.result) { setResult({ ...job.result, taskId: job.id, automaticWork: job.workSavePending !== undefined || !!job.workAssetId, referenceFilenames: job.input.referenceFilenames, sourceAssetId: job.input.sourceAssetId }); setActionBanner(null); requestAnimationFrame(() => resultSectionRef.current?.scrollIntoView({block:'start'})) } }
+  const showHistoryResult = (job: GenerationTask) => { if (job.result) { setResult({ ...job.result, taskId: job.id, workAssetId: job.workAssetId, automaticWork: job.workSavePending !== undefined || !!job.workAssetId, referenceFilenames: job.input.referenceFilenames, sourceAssetId: job.input.sourceAssetId }); setActionBanner(null); requestAnimationFrame(() => resultSectionRef.current?.scrollIntoView({block:'start'})) } }
   const draftFromHistory = (job: GenerationTask) => {historyNavigation.current++;return openHistoryDraft({ prompt: job.input.prompt, sourceTaskId: job.input.sourceTaskId, sourceAssetId: job.input.sourceAssetId, refs: job.input.referenceFilenames.map((filename, index) => ({ id: crypto.randomUUID(), serverFilename: filename, note: job.input.referenceNotes?.[index] })), selectedModelKey: `${job.input.provider}:${job.input.model}`, aspectRatio: job.input.aspectRatio, imageSize: job.input.imageSize || '2K', quality: job.input.quality || 'high' })}
   const continueFromHistory = async (job: GenerationTask) => {
     if (!job.result) return
@@ -1036,7 +1084,7 @@ export default function GeneratePage() {
     return openHistoryDraft({prompt:job.input.prompt,sourceAssetId:job.input.sourceAssetId,sourceTaskId:job.id,refs:[{id:crypto.randomUUID(),serverFilename:version.filename}],selectedModelKey:`${job.input.provider}:${job.input.model}`,aspectRatio:job.input.aspectRatio,imageSize:job.input.imageSize||'2K',quality:job.input.quality||'high'})
   }
 
-  const worksById = useMemo(() => new Map(gallery.allImages.filter(image => image.assetType === 'work' && !image.deletedAt).map(image => [image.id, image])), [gallery.allImages])
+  const worksById = useMemo(() => new Map(gallery.allImages.filter(image => image.assetType === 'work' && !image.deletedAt && !image.purgePending).map(image => [image.id, image])), [gallery.allImages])
   const workSync = useRef({
     scope: taskScope,
     initialized: false,
@@ -1164,11 +1212,18 @@ export default function GeneratePage() {
       {/* 主内容区 */}
       <main ref={mainScrollRef} className="flex min-w-0 flex-1 flex-col overflow-y-auto">
         <div className="flex min-w-0 flex-none flex-col">
-        <header className="flex items-center border-b border-[#1E2336] px-6 py-3 shrink-0">
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-[#1E2336] px-6 py-3">
           <h1 className="flex items-center gap-1.5 text-sm font-medium text-zinc-400">
             <Sparkles size={14} />
             图片生成
           </h1>
+          <label className="flex items-center gap-2 text-xs text-zinc-300">
+            <input type="checkbox" className="accent-indigo-500"
+              checked={autoDownloadEnabled ?? false}
+              disabled={autoDownloadEnabled === undefined}
+              onChange={event => setBrowserAutoDownload(event.currentTarget.checked)} />
+            在此浏览器自动下载
+          </label>
         </header>
 
         {sourceUnavailable && !loadIndependent && <div role="status" className="px-4 pt-4 text-sm text-amber-300">来源条目不存在或已移入回收站，未创建来源草稿。</div>}
@@ -1483,9 +1538,9 @@ export default function GeneratePage() {
                           src={imageAssetUrl(result.filename)}
                           alt="生成结果"
                           className="max-h-[500px] max-w-full rounded-lg object-contain shadow-2xl cursor-pointer hover:opacity-90 transition-opacity"
-                          onClick={() => setLightbox({ src: imageAssetUrl(result.filename), alt: '生成结果大图', downloadFilename:result.filename })}
+                          onClick={() => setLightbox({ src: imageAssetUrl(result.filename), alt: '生成结果大图', downloadFilename: result.filename, taskId: result.taskId, workAssetId: resultWorkId })}
                         />
-                        <div className="flex gap-3">
+                        <div className="flex flex-wrap justify-center gap-3">
                           {!result.automaticWork && <Button
                             onClick={() => handleSaveAsset('work')}
                             disabled={savingAsset || generating || savedAssetTypes.includes('work')}
@@ -1504,13 +1559,18 @@ export default function GeneratePage() {
                             <Sparkles size={14} className="mr-1.5" />
                             {savedAssetTypes.includes('recipe') ? '已存为配方' : '存为配方'}
                           </Button>
+                          {resultWorkId && <Button
+                            onClick={() => downloadWorkJpeg(resultWorkId)}
+                            variant="outline"
+                            className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                          ><Download size={14} className="mr-1.5" />下载</Button>}
                           <Button
-                            onClick={handleDownload}
+                            onClick={() => downloadOriginal(result.filename)}
                             variant="outline"
                             className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
                           >
                             <Download size={14} className="mr-1.5" />
-                            下载
+                            下载原图
                           </Button>
                         </div>
                       </div>
@@ -1533,7 +1593,7 @@ export default function GeneratePage() {
                   <span className="text-xs text-zinc-500">共 {historyMeta.total} 条任务</span>
                 )}
               </header>
-            <GenerationHistory key={taskScope} revision={historyRevision} requestFull={requestFullHistory} fullRetryKey={fullHistoryRetryKey} onHistoryMeta={setHistoryMeta} onTasks={handleHistoryTasks} pendingQueryIds={pendingQueryIds} pendingRetryId={pendingSubmission?.historyTaskId} onRetryGeneration={retryHistoryGeneration} onResumeResult={resumeHistoryResult} onRetrySave={async job=>{if(!job.result)return;await saveGeneratedToGallery({taskId:job.id,filename:job.result.filename,prompt:job.input.prompt,width:job.result.width,height:job.result.height,referenceFilenames:job.input.referenceFilenames,assetType:'work'});toast.success('作品已保存')}} onSaveRecipe={saveHistoryRecipe} onResult={showHistoryResult} onPreview={job => { if (job.result) setLightbox({ src: imageAssetUrl(job.result.filename), alt: '生成历史大图', downloadFilename:job.result.filename }) }} onPreviewReference={(filename, label) => setLightbox({ src: referenceAssetUrl(filename), alt: label, downloadFilename: filename })} onDraft={job => { void draftFromHistory(job) }} onContinue={async job => { await continueFromHistory(job) }} hasWork={job => recentWorks.some(work => work.job.id === job.id && work.saved)} works={<>
+            <GenerationHistory key={taskScope} revision={historyRevision} requestFull={requestFullHistory} fullRetryKey={fullHistoryRetryKey} onHistoryMeta={setHistoryMeta} onTasks={handleHistoryTasks} pendingQueryIds={pendingQueryIds} pendingRetryId={pendingSubmission?.historyTaskId} onRetryGeneration={retryHistoryGeneration} onResumeResult={resumeHistoryResult} onRetrySave={async job=>{if(!job.result)return;await saveGeneratedToGallery({taskId:job.id,filename:job.result.filename,prompt:job.input.prompt,width:job.result.width,height:job.result.height,referenceFilenames:job.input.referenceFilenames,assetType:'work'});toast.success('作品已保存')}} onSaveRecipe={saveHistoryRecipe} onResult={showHistoryResult} onPreview={job => { if (job.result) setLightbox({ src: imageAssetUrl(job.result.filename), alt: '生成历史大图', downloadFilename: job.result.filename, taskId: job.id, workAssetId: job.workAssetId }) }} onPreviewReference={(filename, label) => setLightbox({ src: referenceAssetUrl(filename), alt: label, downloadFilename: filename })} onDraft={job => { void draftFromHistory(job) }} onContinue={async job => { await continueFromHistory(job) }} hasWork={job => recentWorks.some(work => work.job.id === job.id && work.saved)} works={<>
             <div className="grid grid-cols-2 gap-3 @min-[520px]:grid-cols-3 @min-[860px]:grid-cols-4 @min-[1100px]:grid-cols-5">
               {recentWorks.slice(0, recentWorkLimit).map(({ image, job }) => {
                 const duration = generationTaskDuration(job)
@@ -1570,6 +1630,12 @@ export default function GeneratePage() {
                         <button type="button" aria-label="另开"
                           className="rounded border border-white/25 bg-black/70 px-2 py-1.5 hover:bg-zinc-800 focus-visible:outline-2 focus-visible:outline-indigo-300"
                           onClick={() => void draftFromHistory(job)}>另开</button>
+                        {job.workAssetId && <button type="button"
+                          className="rounded border border-white/25 bg-black/70 px-2 py-1.5 hover:bg-zinc-800 focus-visible:outline-2 focus-visible:outline-indigo-300"
+                          onClick={() => downloadWorkJpeg(job.workAssetId!)}>下载</button>}
+                        <button type="button"
+                          className="rounded border border-white/25 bg-black/70 px-2 py-1.5 hover:bg-zinc-800 focus-visible:outline-2 focus-visible:outline-indigo-300"
+                          onClick={() => downloadOriginal(image.filename)}>下载原图</button>
                       </div>
                     </div>
                   </div>
@@ -1648,6 +1714,8 @@ export default function GeneratePage() {
             <button type="button" aria-label="下一张" disabled={!nextPreviewWork}
               className="grid size-9 place-items-center rounded hover:bg-white/10 disabled:opacity-30"
               onClick={() => { if (nextPreviewWork) setPreviewWorkId(nextPreviewWork.id) }}><ChevronRight size={20} /></button>
+            {preview.job.workAssetId && <button type="button" className="rounded border border-zinc-700 px-2.5 py-2 hover:bg-white/10"
+              onClick={() => downloadWorkJpeg(preview.job.workAssetId!)}>下载</button>}
             <button type="button" className="rounded border border-zinc-700 px-2.5 py-2 hover:bg-white/10"
               onClick={() => downloadOriginal(previewWork.filename)}>下载原图</button>
             <button type="button" className="rounded border border-zinc-700 px-2.5 py-2 hover:bg-white/10"
@@ -1693,6 +1761,8 @@ export default function GeneratePage() {
             </button>}
           </div>
           <div aria-label="其他操作" className="grid grid-cols-2 gap-1 @min-[315px]:grid-cols-[repeat(3,minmax(0,1fr))_auto]">
+            {detail.job.workAssetId && <button type="button" className={secondaryAction}
+              onClick={() => downloadWorkJpeg(detail.job.workAssetId!)}><Download size={14} />下载</button>}
             <button type="button" className={secondaryAction} onClick={() => downloadOriginal(detail.job.result!.filename)}><Download size={14} />下载原图</button>
             <button type="button" className={secondaryAction} disabled={detailBusy || recipeSaved}
               onClick={() => guard(() => void runDetail(() => saveHistoryRecipe(detail.job)))}>
@@ -1757,11 +1827,14 @@ export default function GeneratePage() {
           <DialogTitle className="sr-only">大图预览</DialogTitle>
           {lightbox && <>
             <RetryableImage src={lightbox.src} alt={lightbox.alt} className="max-h-[90vh] max-w-[90vw] rounded-lg object-contain shadow-2xl" />
-            {lightbox.downloadFilename && <button
-              type="button"
-              className="absolute bottom-4 left-4 rounded-md border border-zinc-700 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-800"
-              onClick={() => { if (lightbox.downloadFilename) downloadOriginal(lightbox.downloadFilename, lightbox.src) }}
-            >下载原图</button>}
+            {lightbox.downloadFilename && <div className="absolute bottom-4 left-4 flex gap-2 text-sm text-zinc-200">
+              {lightboxWorkId && <button type="button"
+                className="rounded-md border border-zinc-700 bg-zinc-900/90 px-3 py-2 hover:bg-zinc-800"
+                onClick={() => downloadWorkJpeg(lightboxWorkId)}>下载</button>}
+              <button type="button"
+                className="rounded-md border border-zinc-700 bg-zinc-900/90 px-3 py-2 hover:bg-zinc-800"
+                onClick={() => downloadOriginal(lightbox.downloadFilename!, lightbox.src)}>下载原图</button>
+            </div>}
           </>}
           <DialogClose
             className="absolute right-4 top-4 flex h-10 w-10 items-center justify-center rounded-full bg-black/60 text-white/70 transition-colors hover:text-white"

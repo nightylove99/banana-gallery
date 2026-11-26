@@ -688,6 +688,7 @@ describe('createApp 冒烟测试', () => {
       project: 'test-project',
       location: 'global',
       allowServerSideImport: false,
+      serverArchiveEnabled: false,
     })
     expect(response.body.credentialPath).toBeUndefined()
   })
@@ -711,6 +712,7 @@ describe('createApp 冒烟测试', () => {
     expect(response.body).toEqual({
       showDeveloperDiagnostics: false,
       allowServerSideImport: false,
+      serverArchiveEnabled: false,
     })
     expect(response.body.project).toBeUndefined()
   })

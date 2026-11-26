@@ -69,7 +69,7 @@ vi.mock('@/lib/generation-tasks', async (importOriginal) => {
     return {moved, skipped:0}
    }
    const result = await generateImageMock(body)
-   const job = {id:String(historyTasks.length+1),key:body.key,input:body,status:'completed',createdAt:new Date().toISOString(),result}
+   const job = {id:String(historyTasks.length+1),key:body.key,input:body,status:'completed',createdAt:new Date().toISOString(),result,workSavePending: result.filename === 'new.png' ? true : undefined}
    historyTasks.push(job);return job
  }}
 })
@@ -333,10 +333,10 @@ it('历史存为配方使用该任务快照和实际生成参数，不使用当�
  expect((textarea as HTMLTextAreaElement).value).toBe('下一份草稿')
 })
 
-it('新提交任务成功自动使用原下载地址与文件名，旧完成历史不下载',async()=>{
- historyTasks.push(historyJob('old-history'))
- vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === '/api/assets/images/new.png' && init?.method === 'HEAD'
-   ? new Response(null, { headers: { 'Content-Type': 'image/png' } })
+it('新任务等到入库再自动下载 JPEG，旧任务不补下载',async()=>{
+ historyTasks.push({...historyJob('old-history'),workAssetId:'old-work'})
+ vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === '/api/images/new-work/download' && init?.method === 'HEAD'
+   ? new Response(null, { headers: { 'Content-Type': 'image/jpeg' } })
    : Response.json({}, { status: 404 }))
  const click=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{})
  generateImageMock.mockResolvedValue({filename:'new.png',prompt:'new',width:1024,height:1024,provider:'seedream',model:'doubao-seedream-5-5-261028',aspectRatio:'1:1',imageSize:'2K'})
@@ -346,10 +346,14 @@ it('新提交任务成功自动使用原下载地址与文件名，旧完成历�
  await user.keyboard('{Escape}')
  expect(click).not.toHaveBeenCalled()
  await user.type(textarea,'new');await user.click(screen.getByRole('button',{name:'提交生成'}))
+ await screen.findByText('正在存入作品…')
+ expect(click).not.toHaveBeenCalled()
+ Object.assign(historyTasks[1] as object, {workSavePending:false,workAssetId:'new-work'})
+ await user.click(screen.getByRole('button',{name:'刷新'}))
  await waitFor(()=>expect(click).toHaveBeenCalledOnce())
  const anchor=click.mock.instances[0] as HTMLAnchorElement
- expect(anchor.getAttribute('href')).toBe('/api/assets/images/new.png')
- expect(anchor.download).toBe('new.png')
+ expect(anchor.getAttribute('href')).toBe('/api/images/new-work/download')
+ expect(anchor.download).toBe('')
  await user.click(screen.getByRole('button',{name:'刷新'}))
  await new Promise(resolve=>setTimeout(resolve,20))
  expect(click).toHaveBeenCalledOnce()

@@ -1,3 +1,4 @@
+import { downloadWorkJpeg } from '@/lib/generation-downloads'
 import { CopyWorkCodeButton } from './CopyWorkCodeButton'
 import { createReferenceAsset } from '@/lib/reference-library'
 import { useEffect, useState, useRef, type ReactNode } from 'react'
@@ -169,6 +170,7 @@ export function DetailModal({
   const imgSrc = imageAssetUrl(image.filename)
   const isLongPrompt = image.prompt.length > 200
   const isRecipe = image.assetType === 'recipe'
+  const canDownloadJpeg = image.assetType === 'work' && !image.deletedAt && !image.purgePending
   const zoomImageClass = getZoomImageClass(zoomImage)
   const generationSource = image.generation?.provider
     ? formatImageGenerationSource(
@@ -410,7 +412,10 @@ export function DetailModal({
                         closeDetail(); navigate('/generate', { state: { ...buildGeneratePageState(latest), referenceImages: [filename], referenceNotes: ['基于这张结果继续修改'] } })
                       } catch (error) { toast.error(error instanceof Error ? error.message : '加入参考图失败') }
                     })} className={secondaryAction}><Pencil size={14} />继续修改</button>
-                    <button aria-label="下载图片" onClick={handleDownload} className={secondaryAction}><Download size={14} />下载</button>
+                    {canDownloadJpeg && <button onClick={() => downloadWorkJpeg(image.id)}
+                      className={secondaryAction}><Download size={14} />下载</button>}
+                    <button aria-label={canDownloadJpeg ? undefined : '下载图片'} onClick={handleDownload}
+                      className={secondaryAction}>{!canDownloadJpeg && <Download size={14} />}{canDownloadJpeg ? '下载原图' : '下载'}</button>
                   </div>
                 </>}
               </div>
