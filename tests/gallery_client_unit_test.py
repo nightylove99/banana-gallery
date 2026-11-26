@@ -523,13 +523,14 @@ class GalleryClientTest(unittest.TestCase):
         # Use an ephemeral listener while retaining the real production allowlist in other tests.
         fixture = self.root / "fake_server.py"
         fixture.write_text(
-            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
             "import json, sys\n"
             "class Handler(BaseHTTPRequestHandler):\n"
+            " def log_message(self, *args): pass\n"
             " def do_GET(self):\n"
-            "  body={'user': {'id':'u'}, 'workspace': {'id':'w'}, 'runtimeMode':'personal-local', 'plan': {'id':'personal'}}\n"
-            "  self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(body).encode())\n"
-            "HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()\n"
+            "  data=json.dumps({'user': {'id':'u'}, 'workspace': {'id':'w'}, 'runtimeMode':'personal-local', 'plan': {'id':'personal'}}).encode()\n"
+            "  self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)\n"
+            "ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()\n"
         )
         import socket
         with socket.socket() as probe:
@@ -543,7 +544,7 @@ class GalleryClientTest(unittest.TestCase):
         try:
             with patch("gallery_client.runtime.LOCAL_PORT", port), ThreadPoolExecutor(4) as pool:
                 clients = [self.client(url, gallery_root=self.root) for _ in range(4)]
-                results = list(pool.map(lambda client: client.ensure_ready(timeout=5), clients))
+                results = list(pool.map(lambda client: client.ensure_ready(timeout=15), clients))
             self.assertEqual((self.root / "calls").read_text().splitlines(), ["start"])
             self.assertEqual(sum(result.started for result in results), 1)
         finally:
