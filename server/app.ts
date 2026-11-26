@@ -1,3 +1,4 @@
+import { WorkArchive } from './gallery/work-archive'
 import { isAvailableWork, withWorkCode, workCode } from './gallery/work-code'
 import { encodeWorkJpeg, formatWorkJpegFilename } from './gallery/work-download'
 import { normalizeCollections, preserveCollectionOwnership } from './gallery/collections'
@@ -106,6 +107,8 @@ interface CreateAppOptions {
   providerConfig?: ProviderConfig
   dataFile: string
   backupDir?: string
+  archiveDir?: string
+  archiveRetryBaseDelayMs?: number
   imagesDir: string
   referencesDir: string
   userAuthMode?: UserAuthMode
@@ -148,6 +151,8 @@ export function createApp({
   providerConfig,
   dataFile,
   backupDir = path.join(path.dirname(dataFile), 'backups'),
+  archiveDir = process.env.BANANA_GALLERY_ARCHIVE_DIR,
+  archiveRetryBaseDelayMs,
   imagesDir,
   referencesDir,
   userAuthMode = 'local',
@@ -273,6 +278,31 @@ export function createApp({
   const generateRateLimiter = entryRateLimiter('generate')
   const uploadRateLimiter = entryRateLimiter('upload')
   const writeCoordinator = new GalleryWriteCoordinator(path.resolve(dataFile), `${dataFile}.lock`)
+  const archive = new WorkArchive(dataFile, archiveDir, jsonRepository, writeCoordinator, filename => {
+    const safeFilename = sanitizeAssetFilename(filename)
+    if (!safeFilename) throw new Error('无效的归档原图文件名')
+    return assetStorage.getImagePath(safeFilename)
+  }, archiveRetryBaseDelayMs)
+  app.locals.startWorkArchive = () => archive.start()
+  app.locals.stopWorkArchive = () => archive.stop()
+
+  async function saveNewGeneratedEntry(images: GalleryImage[], entry: GalleryImage, scope: GenerationTaskScope, confirmed: boolean) {
+    images.unshift(entry)
+    const record = confirmed ? archive.recordFor(entry) : undefined
+    if (jsonRepository && record) {
+      await jsonRepository.saveImages(images, scope, record)
+      archive.wake()
+    } else await galleryRepository.saveImages(images, scope)
+    warmImageThumbnail(entry.filename)
+  }
+
+  function archiveDeletion(route: string, handler: express.RequestHandler) {
+    app.delete(route, async (req, res, next) => {
+      if (!req.authSession) { res.status(401).json({ error: 'UNAUTHORIZED' }); return }
+      await archive.withPublicationGate(async () => writeCoordinator.run(() => handler(req, res, next)))
+    })
+  }
+
   const mutations = Object.fromEntries(['post', 'patch', 'delete'].map(method => [method, (route: string, ...handlers: express.RequestHandler[]) => {
     const handler = handlers.pop()!
     const wrapped: express.RequestHandler = async (req, res, next) => {
@@ -332,6 +362,23 @@ export function createApp({
       userId: session.user.id,
     }
   }
+
+  app.get('/api/archive/status', (req, res) => {
+    if (!requireSessionScope(req, res)) return
+    res.setHeader('Cache-Control', 'private, no-store')
+    res.json(archive.status())
+  })
+  app.post('/api/archive/retry', async (req, res) => {
+    if (!requireSessionScope(req, res)) return
+    const hasUnsupportedBody = req.body === undefined
+      ? Number(req.get('content-length')) > 0 || Boolean(req.get('transfer-encoding'))
+      : !req.body || Array.isArray(req.body) || Object.keys(req.body).length > 0
+    if (Object.keys(req.query).length || hasUnsupportedBody) {
+      return res.status(400).json({ error: '归档重试不接受参数' })
+    }
+    await archive.retry()
+    res.status(202).setHeader('Cache-Control', 'private, no-store').json({ accepted: true })
+  })
 
   const backups = new GalleryBackups({ dataFile, imagesDir, referencesDir, backupDir }, writeCoordinator)
   app.use('/api/personal/backups', (req, res, next) => {
@@ -411,7 +458,7 @@ export function createApp({
     const scope = requireSessionScope(_req, res)
     if (!scope) return
 
-    const downloadSettings: Pick<RuntimeSettings, 'serverArchiveEnabled'> = { serverArchiveEnabled: false }
+    const downloadSettings: Pick<RuntimeSettings, 'serverArchiveEnabled'> = { serverArchiveEnabled: archive.enabled }
 
     if (!showDeveloperDiagnostics) {
       res.json({
@@ -960,7 +1007,7 @@ export function createApp({
     res.json((await withThumbnailVersions([nextImages[index]]))[0])
   })
 
-  mutations.delete('/api/images/:id', async (req, res) => {
+  archiveDeletion('/api/images/:id', async (req, res) => {
     const scope = requireSessionScope(req, res)
     if (!scope) return
     const images = await galleryRepository.listImages(scope)
@@ -1015,10 +1062,11 @@ export function createApp({
     const restored = { ...image, version: (image.version ?? 0) + 1, updatedAt: new Date().toISOString() }
     delete restored.deletedAt
     await galleryRepository.saveImages(images.map(item => item.id === image.id ? restored : item), scope)
+    archive.wake()
     res.json((await withThumbnailVersions([restored]))[0])
   })
 
-  mutations.delete('/api/trash/:id', async (req, res) => {
+  archiveDeletion('/api/trash/:id', async (req, res) => {
     const scope = requireSessionScope(req, res)
     if (!scope) return
     if (req.body?.confirm !== true) return res.status(400).json({ error: '请明确确认永久删除' })
@@ -1550,9 +1598,7 @@ export function createApp({
       entry.sourceTaskId = job.input.sourceTaskId
       entry.referenceNotes = job.input.referenceNotes
       entry.createdAt = job.completedAt || job.createdAt
-      images.unshift(entry)
-      await galleryRepository.saveImages(images, job.scope)
-      warmImageThumbnail(entry.filename)
+      await saveNewGeneratedEntry(images, entry, job.scope, true)
       return entry.id
     },
   })
@@ -1984,9 +2030,7 @@ export function createApp({
     const imagePath = assetStorage.getImagePath(entry.filename)
     if (!fs.existsSync(imagePath)) return res.status(404).json({ error: '图片文件不存在' })
 
-    images.unshift(entry)
-    await galleryRepository.saveImages(images, scope)
-    warmImageThumbnail(entry.filename)
+    await saveNewGeneratedEntry(images, entry, scope, fromTask)
     await confirmWorkSave(entry)
     res.json(withWorkCode(entry))
   })

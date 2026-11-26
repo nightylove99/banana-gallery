@@ -151,3 +151,29 @@ it('saves write-only credentials, refreshes the model select, and disables write
     expect(screen.getAllByRole('button', { name: '退出登录' })).toHaveLength(1)
   } finally { vi.unstubAllGlobals() }
 })
+
+it('shows read-only archive counts and sends a parameterless retry', async () => {
+  const { StoragePanel } = await import('../../src/components/StoragePanel')
+  const retry = vi.fn()
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/api/archive/status') return Response.json({
+      enabled: true, counts: { published: 4, pending: 0, waiting_disk: 2, failed: 1, conflict: 3, cancelled: 0 },
+      recentErrors: [{ status: 'waiting_disk', message: '归档磁盘不可用或标记不匹配', updatedAt: '2026-11-26T00:00:00Z' }],
+    })
+    if (url === '/api/archive/retry') {
+      retry(init)
+      return Response.json({ accepted: true }, { status: 202 })
+    }
+    return Response.json({}, { status: 404 })
+  })
+  try {
+    render(<StoragePanel />)
+    const user = userEvent.setup()
+    expect(await screen.findByText('自动归档')).toBeTruthy()
+    expect(screen.getByText(/已归档 4.*等待磁盘 2.*失败 1.*冲突 3/)).toBeTruthy()
+    expect(screen.getByText('归档磁盘不可用或标记不匹配')).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '重试归档' }))
+    expect(retry).toHaveBeenCalledWith({ method: 'POST' })
+    expect(await screen.findByText('已请求后台重试')).toBeTruthy()
+  } finally { vi.unstubAllGlobals() }
+})

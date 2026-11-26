@@ -62,7 +62,7 @@ export default defineConfig(({ mode }) => {
   },
   server: {
     fs: {
-      deny: ['.env', '.env.*', '*.{crt,pem,key}', '**/.git/**', '**/.provider-config.json*', '**/.vertex-service-account.json*'],
+      deny: ['.env', '.env.*', '*.{crt,pem,key}', '**/.git/**', '**/.provider-config.json*', '**/.vertex-service-account.json*', '**/.archive-config.json*', '**/.banana-gallery-archive.json', '**/.banana-archive-*.tmp'],
     },
     watch: {
       ignored: [
@@ -71,7 +71,7 @@ export default defineConfig(({ mode }) => {
         '**/cache', '**/cache/**',
         '**/backups', '**/backups/**',
         '**/.provider-config.json*', '**/.vertex-service-account.json*',
-        '**/gallery-data.json*', '**/generation-tasks.json*', '**/.pending-reference-uploads.json*',
+        '**/.archive-config.json*', '**/.banana-gallery-archive.json', '**/gallery-data.json*', '**/generation-tasks.json*', '**/.pending-reference-uploads.json*',
       ],
     },
     proxy: {

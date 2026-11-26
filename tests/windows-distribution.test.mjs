@@ -22,7 +22,7 @@ test('distribution carries only the fixed Qwen workflow JSON assets', async () =
 test('Windows distribution includes the external Agent client, skill and API guide', async () => {
   const { isReleaseSource } = await import('../scripts/package-windows.mjs')
   for (const file of [
-    'scripts/banana-gallery.py', 'scripts/gallery_client/client.py',
+    'scripts/banana-gallery.py', 'scripts/gallery_client/client.py', 'scripts/archive-init.ts',
     'skills/banana-gallery/SKILL.md', 'skills/banana-gallery/examples/batch-matrix.json', 'doc/api-v1.md',
   ]) assert.equal(isReleaseSource(file), true, file)
   for (const file of [
@@ -100,7 +100,8 @@ test('release allowlist rejects gallery assets, private config, local dependenci
   assert.ok(module, 'Windows packaging must expose its release allowlist')
   for (const file of ['.env', '.env.personal-remote', 'gallery-data.json', 'public/images/private.png',
     'public/references/private.png', 'node_modules/sharp/a.node', '.git/config',
-    'doc/private-operations.md', 'doc/internal-notes.md', 'server/private.env', 'src/.env']) {
+    'doc/private-operations.md', 'doc/internal-notes.md', 'server/private.env', 'src/.env',
+    '.archive-config.json', 'public/.banana-gallery-archive.json']) {
     assert.equal(module.isReleaseSource(file), false, file)
   }
   for (const file of ['package.json', 'package-lock.json', 'server/index.ts', 'src/App.tsx',
@@ -113,17 +114,18 @@ test('packaged runtime serves the gallery, preserves imported originals across r
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'banana Windows 中文 space-'))
   const app = path.join(root, 'app')
   const data = path.join(root, 'user', 'data')
+  const archive = path.join(fs.realpathSync(root), 'archive')
   const project = path.resolve(import.meta.dirname, '..')
   const probe = net.createServer()
   await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve))
   const port = probe.address().port
   await new Promise((resolve) => probe.close(resolve))
-  const env = { ...process.env, BANANA_GALLERY_DATA_DIR: data, BANANA_GALLERY_PORT: String(port) }
+  const env = { ...process.env, BANANA_GALLERY_DATA_DIR: data, BANANA_GALLERY_PORT: String(port), BANANA_GALLERY_ARCHIVE_DIR: archive }
   const cli = (command) => exec(process.execPath, [path.join(app, 'scripts/windows-gallery.mjs'), command], { env, timeout: 25000 })
   try {
     fs.mkdirSync(path.join(app, 'scripts'), { recursive: true })
     fs.mkdirSync(path.join(app, 'dist'))
-    for (const file of ['package.json', 'tsconfig.json', 'tsconfig.app.json', 'scripts/windows-gallery.mjs', 'scripts/verify-gallery-assets.ts']) {
+    for (const file of ['package.json', 'tsconfig.json', 'tsconfig.app.json', 'scripts/windows-gallery.mjs', 'scripts/verify-gallery-assets.ts', 'scripts/archive-init.ts']) {
       fs.copyFileSync(path.join(project, file), path.join(app, file))
     }
     for (const dir of ['server', 'src']) fs.cpSync(path.join(project, dir), path.join(app, dir), { recursive: true })
@@ -154,6 +156,9 @@ test('packaged runtime serves the gallery, preserves imported originals across r
     // A leftover hosted .env must not alter a distributed personal startup.
     fs.writeFileSync(path.join(app, '.env'), 'AUTH_MODE=magic_link\nDATABASE_URL=invalid\nBIND_HOST=0.0.0.0\n')
     assert.match((await cli('status')).stdout, /未运行/)
+    fs.mkdirSync(archive)
+    assert.match((await cli('archive:init')).stdout, /归档目标已初始化/)
+    assert.equal(fs.existsSync(path.join(data, '.archive-config.json')), true)
     await cli('start')
     const status = JSON.parse((await cli('status')).stdout)
     assert.equal(status.state, 'running')
@@ -161,6 +166,7 @@ test('packaged runtime serves the gallery, preserves imported originals across r
     await cli('start') // Repeated start does not create a second writer.
     const url = `http://127.0.0.1:${port}`
     assert.match(await (await fetch(`${url}/recipes`)).text(), /packaged gallery/)
+    assert.equal((await (await fetch(`${url}/api/archive/status`)).json()).enabled, true)
     const { version } = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'))
     assert.deepEqual(await (await fetch(`${url}/api/health`)).json(), { status: 'ok', version, authMode: 'local' })
     assert.equal((await (await fetch(`${url}/api/session`)).json()).workspace.id, 'local-workspace')

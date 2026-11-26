@@ -209,6 +209,7 @@ if (runtimeEnv.authMode === 'cloudflare_access' || process.env.BANANA_GALLERY_SE
 localQwenRuntime.start()
 app.locals.startAutomaticBackups()
 const stopThumbnailWarmup = app.locals.startThumbnailWarmup()
+app.locals.startWorkArchive()
 await app.locals.startTaskQueue()
 
 const runtimeServers = startRuntimeListeners({
@@ -221,6 +222,7 @@ const runtimeServers = startRuntimeListeners({
 
 export async function shutdownRuntime() {
   await app.locals.stopTaskQueue()
+  await app.locals.stopWorkArchive()
   localQwenRuntime.stop()
   stopThumbnailWarmup()
   await Promise.all(runtimeServers.map((server) => new Promise<void>((resolve, reject) => {

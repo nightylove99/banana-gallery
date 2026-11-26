@@ -12,6 +12,7 @@
     "node": "^22.13.0 || >=24.0.0"
   },
   "scripts": {
+    "archive:init": "tsx scripts/archive-init.ts",
     "doctor": "node scripts/doctor.mjs",
     "update": "node scripts/update.mjs",
     "dev": "vite",

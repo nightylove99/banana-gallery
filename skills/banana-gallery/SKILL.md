@@ -18,6 +18,8 @@ Set `BANANA_GALLERY_URL` to the instance's HTTP(S) origin; the default is `http:
 
 If the owner changes image channels in the local web settings, refresh the model catalogue with `models --available-only` before choosing a model. Provider credentials are managed by the owner, not through the Agent API.
 
+The host owner can optionally enable server-side JPEG archiving of newly saved generated works. It does not change Agent receipts or CLI downloads. Agent tokens cannot inspect archive status, retry delivery, or configure or browse the host target.
+
 ## First run: zero-cost demo
 
 ```sh

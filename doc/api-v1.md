@@ -10,6 +10,12 @@ A valid token uses the same gallery but can only query, read protected assets, u
 
 In `cloudflare_access` mode, the remote origin accepts a valid Agent token or the existing Cloudflare Access identity. Keep the browser UI behind Access and tunnel only to the remote origin (`3334` by default), not to either local port. Cloudflare can reject a request before it reaches Gallery: configure the edge to allow authorized machine requests through to the intended API paths and preserve `Authorization`. The v1 paths below and returned `/api/assets/…` URLs cover direct HTTP use. The compatibility CLI also uses `/api/session`, `/api/account/summary`, `/api/generation/models`, `/api/images` (GET), `/api/gallery/works/by-code/:code/context`, `/api/references/upload` and `/api/generation-tasks*`. Do not expose the interactive UI to solve an edge-authentication failure.
 
+## Optional host-side archive
+
+The host owner can set `BANANA_GALLERY_ARCHIVE_DIR` to an **existing absolute directory**, mount the intended disk, and run `npm run archive:init` on the host (use `npm.cmd` on Windows if needed, or `gallery.cmd archive:init` from a Windows ZIP; keep the variable set when starting it). Start or restart the service afterward. The path must not traverse symlinks or junctions. Initialization binds the disk marker to `.archive-config.json` in the Gallery data directory. To sort new generated works, edit that local config without changing `targetToken`: `"defaultSubdir": ""` writes at the root; `"rules": [{ "match": "三视图", "subdir": "三视图" }]` uses the first case-insensitive literal prompt match. Restart after editing. Existing jobs keep their original destination, and already-published copies are never moved or deleted by Gallery. If the disk is unavailable or its marker is different, reconnect the original disk to resume. An initialized target is not a backup of the Gallery index or original files.
+
+Archive delivery runs after the generated work is saved and does not change the Agent response or CLI download behavior. Only interactive sessions may use `GET /api/archive/status` or parameterless `POST /api/archive/retry`; neither returns a host path or marker token. There is no web API to initialize, select, or browse a target, and scoped Agent tokens cannot read archive status or trigger retries.
+
 ## Endpoints
 
 | Method and path | Request and response |

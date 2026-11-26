@@ -28,9 +28,9 @@ export function distributionPaths(root, env = process.env) {
   }
 }
 
-// A distribution starts with only OS essentials, never the publisher's or another app's config.
+// A distribution starts with OS essentials and the host's explicit archive target, not hosted settings.
 export function personalEnvironment(dataDir, port, inherited = process.env) {
-  const allowed = /^(path|systemroot|windir|comspec|pathext|temp|tmp|tmpdir|home|userprofile|appdata|localappdata|systemdrive|lang|lc_all)$/i
+  const allowed = /^(path|systemroot|windir|comspec|pathext|temp|tmp|tmpdir|home|userprofile|appdata|localappdata|systemdrive|lang|lc_all|banana_gallery_archive_dir)$/i
   return {
     ...Object.fromEntries(Object.entries(inherited).filter(([key]) => allowed.test(key))),
     AUTH_MODE: 'local',
@@ -235,7 +235,7 @@ async function main() {
     console.log(fs.existsSync(paths.logFile) ? fs.readFileSync(paths.logFile, 'utf8').split('\n').slice(-100).join('\n') : '尚无日志')
     return
   }
-  if (['install', 'backup', 'verify'].includes(command)) {
+  if (['install', 'backup', 'verify', 'archive:init'].includes(command)) {
     fs.mkdirSync(paths.dataDir, { recursive: true })
     const lock = await acquireControl(paths, () => ({ state: command }))
     try {
@@ -245,6 +245,9 @@ async function main() {
         runNode([npm, 'ci', '--include=dev', '--include=optional', '--no-audit', '--no-fund'], paths)
         requireInstalled(paths)
         console.log('安装完成。现在执行 gallery.cmd start。')
+      } else if (command === 'archive:init') {
+        requireInstalled(paths)
+        runNode(['--import', 'tsx', 'scripts/archive-init.ts'], paths)
       } else {
         requireInstalled(paths)
         runNode(['--import', 'tsx', 'scripts/verify-gallery-assets.ts'], paths)
@@ -253,7 +256,7 @@ async function main() {
     } finally { lock.close() }
     return
   }
-  throw new Error('用法：gallery.cmd install|start|stop|restart|status|log|backup|verify')
+  throw new Error('用法：gallery.cmd install|start|stop|restart|status|log|backup|verify|archive:init')
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(script)) {

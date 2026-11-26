@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
+import { cancelRemovedArchives, type ArchiveRecord } from './archive-record'
 import type { GalleryImage, GalleryResources } from '../../src/types'
 import { normalizeGalleryData } from '../gallery-normalize.ts'
 import { resourceFiles } from './resource-files'
@@ -104,9 +105,28 @@ export class JsonGalleryRepository implements GalleryRepository {
     return snapshot.permissions[kind].has(filename) || taskPermissions[kind].has(filename)
   }
 
-  async saveImages(images: GalleryImage[], scope?: GalleryScope): Promise<void> {
+  async saveImages(images: GalleryImage[], scope?: GalleryScope, archive?: ArchiveRecord): Promise<void> {
     void scope
-    this.writeData({ images })
+    const records = (this.readMainIndex().raw.archiveRecords as ArchiveRecord[] | undefined) ?? []
+    const next = records.length ? cancelRemovedArchives(records, images) : []
+    const changed = next.some((record, index) => record !== records[index])
+    this.writeData({
+      images,
+      ...(archive ? { archiveRecords: [...next, archive] } : changed ? { archiveRecords: next } : {}),
+    })
+  }
+
+  readArchiveSnapshot(): { records: readonly Readonly<ArchiveRecord>[]; images: readonly Readonly<GalleryImage>[] } {
+    const { raw, images, writeSafe } = this.readMainIndex()
+    if (!writeSafe || (raw.schemaVersion !== undefined && raw.schemaVersion !== 1)) {
+      throw new Error('图库索引损坏或版本不受支持')
+    }
+    // Legacy snapshots do not contain an archive journal.
+    return { records: (raw.archiveRecords as ArchiveRecord[] | undefined) ?? [], images }
+  }
+
+  saveArchiveRecords(records: readonly ArchiveRecord[]): void {
+    this.saveMetadata({ archiveRecords: records })
   }
 
   async listResourceScopes(): Promise<GalleryScope[]> {

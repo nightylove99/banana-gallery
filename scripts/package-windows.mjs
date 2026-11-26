@@ -8,7 +8,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const fixed = new Set([
   'package.json', 'package-lock.json', 'index.html', 'vite.config.ts',
   'tsconfig.json', 'tsconfig.app.json', 'tsconfig.node.json',
-  'scripts/windows-gallery.mjs', 'scripts/verify-gallery-assets.ts',
+  'scripts/windows-gallery.mjs', 'scripts/verify-gallery-assets.ts', 'scripts/archive-init.ts',
   'scripts/banana-gallery.py', 'scripts/gallery_client/__init__.py',
   'scripts/gallery_client/cli.py', 'scripts/gallery_client/client.py',
   'scripts/gallery_client/runtime.py', 'scripts/gallery_client/submission.py',

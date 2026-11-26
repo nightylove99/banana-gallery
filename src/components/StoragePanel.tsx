@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { preferenceRequest } from '@/lib/preferences'
+import type { ArchiveStatus } from '@/types'
 
 type Files = { files: number; bytes: number }
 interface StorageSummary {
@@ -29,6 +30,70 @@ interface BackupStatus {
 const bytes = (value: number) => value >= 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(2)} GB`
   : value >= 1024 ** 2 ? `${(value / 1024 ** 2).toFixed(1)} MB` : `${(value / 1024).toFixed(1)} KB`
 const action = 'shrink-0 rounded-lg border border-zinc-700 px-3 py-2 text-zinc-200 hover:border-zinc-500 disabled:opacity-50'
+
+function ArchiveSection() {
+  const [archive, setArchive] = useState<ArchiveStatus>()
+  const [unavailable, setUnavailable] = useState(false)
+  const [retrying, setRetrying] = useState(false)
+  const [retryMessage, setRetryMessage] = useState('')
+  const [retryError, setRetryError] = useState('')
+  const enabled = archive?.enabled === true
+  const counts = archive?.counts
+
+  const load = useCallback(async () => {
+    try {
+      setArchive(await preferenceRequest<ArchiveStatus>('/archive/status'))
+      setUnavailable(false)
+    } catch {
+      setUnavailable(true)
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    if (!enabled) return
+    const timer = window.setInterval(() => { void load() }, 5_000)
+    return () => window.clearInterval(timer)
+  }, [enabled, load])
+
+  async function retry() {
+    setRetrying(true)
+    setRetryMessage('')
+    setRetryError('')
+    try {
+      await preferenceRequest('/archive/retry', 'POST')
+      setRetryMessage('已请求后台重试')
+      await load()
+    } catch {
+      setRetryError('无法请求归档重试')
+    } finally {
+      setRetrying(false)
+    }
+  }
+
+  return (
+    <div className="space-y-2 border-t border-zinc-800 pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <p>自动归档 <span className="ml-1 text-zinc-400">
+            {unavailable ? '暂不可用' : archive ? enabled ? '已启用' : '未启用' : '读取中…'}
+          </span></p>
+          {counts && <p className="mt-1 text-xs text-zinc-400">
+            已归档 {counts.published} · 待处理 {counts.pending} · 等待磁盘 {counts.waiting_disk} · 失败 {counts.failed} · 冲突 {counts.conflict}
+          </p>}
+        </div>
+        <button type="button" className={action}
+          disabled={!enabled || unavailable || retrying || !counts || counts.waiting_disk + counts.failed === 0}
+          onClick={() => void retry()}>
+          {retrying ? '请求中…' : '重试归档'}
+        </button>
+      </div>
+      {archive?.recentErrors[0] && <p className="text-xs text-amber-300">{archive.recentErrors[0].message}</p>}
+      {retryMessage && <p role="status" className="text-xs text-emerald-300">{retryMessage}</p>}
+      {retryError && <p role="alert" className="text-xs text-red-300">{retryError}</p>}
+    </div>
+  )
+}
 
 export function StoragePanel() {
   const [summary, setSummary] = useState<StorageSummary | null>(null)
@@ -146,6 +211,7 @@ export function StoragePanel() {
           文件异常：缺失原图 {summary.missingImages}、参考图 {summary.missingReferences}，另有 {summary.skipped} 项因不可读或链接未统计。
         </p>
       )}
+      <ArchiveSection />
       <details ref={details} className="border-t border-zinc-800 pt-3">
         <summary className="cursor-pointer text-zinc-300">管理备份与空间明细</summary>
         <div className="mt-3 space-y-4">

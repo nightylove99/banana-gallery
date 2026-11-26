@@ -184,6 +184,12 @@ export interface GeneratePageState {
   outputFormat?: 'jpeg' | 'png'
 }
 
+export interface ArchiveStatus {
+  enabled: boolean
+  counts: Record<'pending' | 'waiting_disk' | 'failed' | 'conflict' | 'published' | 'cancelled', number>
+  recentErrors: Array<{ status: 'waiting_disk' | 'failed' | 'conflict'; message: string; updatedAt: string }>
+}
+
 export interface RuntimeSettings {
   /** false 时只返回通用设置，不含诊断字段 */
   showDeveloperDiagnostics: boolean

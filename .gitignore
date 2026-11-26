@@ -33,6 +33,11 @@ public/references/
 # - 追踪：收藏、标签等配置不会丢失
 # - 不追踪：避免频繁变更污染 git history
 gallery-data.json
+.archive-config.json
+.archive-config.json.*.tmp
+.banana-gallery-archive.json
+.banana-archive-*.tmp
+gallery-data.json.archive.lock*
 .generation-receipts/
 backups/
 recovery/
