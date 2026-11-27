@@ -478,13 +478,30 @@ it('shows the cause and next action with expandable provider details',async()=>{
  expect(details.open).toBe(true)
  expect(card.textContent).toContain('429');expect(card.textContent).toContain('safe-id')
 })
-it('Google 只有实际重试项显示倒计时，未发送排队项保持排队中，成功后保留重试证据',async()=>{
- setup([{...retrying,providerCooldownUntil:new Date(Date.now()+120000).toISOString()}, {...retrying,id:'not-sent',input:{...retrying.input,prompt:'尚未发送'},retryCount:0,nextRetryAt:undefined,failure:undefined,error:undefined,providerCooldownUntil:new Date(Date.now()+120000).toISOString()}, {...completed,attempts:[{sequence:1,startedAt:'2026-11-01T15:00:00Z',endedAt:'2026-11-01T15:00:01Z',sent:true,outcome:'failed',failure:{category:'rate_limit',message:'rate limited',retryable:true,uncertain:false,httpStatus:429}},{sequence:2,startedAt:'2026-11-01T15:01:00Z',sent:true,outcome:'completed'}]}])
- await screen.findByText(/等待重试/);expect(screen.getAllByText(/等待重试/)).toHaveLength(1)
- expect(screen.getByText('排队中', {exact:true})).toBeTruthy()
- expect(screen.queryByRole('region',{name:'自动重试中'})).toBeNull()
- expect(screen.getAllByText(/尝试记录/).length).toBeGreaterThan(0)
- expect(screen.getByText(/第 1 次.*429/)).toBeTruthy()
+it('Google 实际重试项显示等待重试，未发送排队项在渠道冷却时显示限流冷却倒计时，成功后保留重试证据',async()=>{
+ const clock=vi.spyOn(Date,'now').mockReturnValue(1800000000000)
+ try{
+  setup([{...retrying,providerCooldownUntil:new Date(Date.now()+120000).toISOString()}, {...retrying,id:'not-sent',input:{...retrying.input,prompt:'尚未发送'},retryCount:0,nextRetryAt:undefined,failure:undefined,error:undefined,providerCooldownUntil:new Date(Date.now()+120000).toISOString()}, {...retrying,id:'plain-queued',input:{...retrying.input,prompt:'普通排队'},retryCount:0,nextRetryAt:undefined,failure:undefined,error:undefined,providerCooldownUntil:undefined}, {...completed,attempts:[{sequence:1,startedAt:'2026-11-01T15:00:00Z',endedAt:'2026-11-01T15:00:01Z',sent:true,outcome:'failed',failure:{category:'rate_limit',message:'rate limited',retryable:true,uncertain:false,httpStatus:429}},{sequence:2,startedAt:'2026-11-01T15:01:00Z',sent:true,outcome:'completed'}]}])
+  await screen.findByText(/等待重试/);expect(screen.getAllByText(/等待重试/)).toHaveLength(1)
+  expect(screen.getByText('限流冷却中 · 2 分钟后继续', {exact:true})).toBeTruthy()
+  expect(screen.getByText('排队中', {exact:true})).toBeTruthy()
+  expect(screen.queryByRole('region',{name:'自动重试中'})).toBeNull()
+  expect(screen.getAllByText(/尝试记录/).length).toBeGreaterThan(0)
+  expect(screen.getByText(/第 1 次.*429/)).toBeTruthy()
+ }finally{clock.mockRestore()}
+})
+it('未发送排队项在渠道冷却中实时倒计时，到期后切回排队中',async()=>{
+ vi.useFakeTimers()
+ vi.setSystemTime(new Date('2026-11-27T03:38:00.000Z'))
+ try{
+  setup([{...retrying,id:'cooldown-only',input:{...retrying.input,prompt:'被冷却的新任务'},retryCount:0,nextRetryAt:undefined,failure:undefined,error:undefined,providerCooldownUntil:'2026-11-27T03:38:02.000Z'}])
+  await act(async()=>{await Promise.resolve()})
+  expect(screen.getByText('限流冷却中 · 2 秒后继续', {exact:true})).toBeTruthy()
+  await act(async()=>{vi.advanceTimersByTime(1000)})
+  expect(screen.getByText('限流冷却中 · 1 秒后继续', {exact:true})).toBeTruthy()
+  await act(async()=>{vi.advanceTimersByTime(1000)})
+  expect(screen.getByText('排队中', {exact:true})).toBeTruthy()
+ }finally{vi.useRealTimers()}
 })
 it('任务退避比渠道冷却更长时，显示更晚的可尝试时间',async()=>{
  const clock=vi.spyOn(Date,'now').mockReturnValue(1800000000000)

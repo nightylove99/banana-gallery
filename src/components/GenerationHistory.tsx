@@ -16,13 +16,20 @@ import type {GenerationTask} from '@/types'
 const labels:Record<GenerationTask['status'],string>={queued:'排队中',running:'执行中',completed:'已完成',failed:'失败',uncertain:'失败',cancelled:'已取消'}
 const isActive=(status:GenerationTask['status']|undefined)=>status==='queued'||status==='running'
 const dismissedFailuresKey='banana-dismissed-generation-failures'
+function formatCooldownRemaining(ms:number){
+ const totalSeconds=Math.ceil(ms/1000)
+ if(totalSeconds<60)return `${totalSeconds} 秒`
+ const minutes=Math.floor(totalSeconds/60),seconds=totalSeconds%60
+ return seconds>0?`${minutes} 分 ${seconds} 秒`:`${minutes} 分钟`
+}
 function taskStatus(job:GenerationTask,now:number){
  if(job.status==='cancelled')return hasOriginalResult(job)?'原结果获取已停止':hasPriorGeneration(job)?'已停止自动重试':'已取消'
  if(job.status==='queued'){
   if(job.providerNetworkPaused)return '网络中断，恢复后自动继续'
   if(hasOriginalResult(job)){const due=Date.parse(job.nextRetryAt||'');return due>now?`结果暂未取回 · ${Math.ceil((due-now)/1000)} 秒后继续获取`:'等待获取原结果'}
-  if(!job.retryCount&&!job.nextRetryAt)return '排队中'
-  const due=Math.max(Date.parse(job.providerCooldownUntil||'')||0,Date.parse(job.nextRetryAt||'')||0)
+  const cooldownDue=Date.parse(job.providerCooldownUntil||'')||0
+  if(!job.retryCount&&!job.nextRetryAt)return cooldownDue>now?`限流冷却中 · ${formatCooldownRemaining(cooldownDue-now)}后继续`:'排队中'
+  const due=Math.max(cooldownDue,Date.parse(job.nextRetryAt||'')||0)
   return due>now?`等待重试 · ${Math.ceil((due-now)/1000)} 秒后 · 第 ${job.retryCount||1}/3 次`:'等待重试'
  }
  if(job.status==='running'){
@@ -221,7 +228,7 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
   })
   return()=>controller.abort()
  },[wantsFull,revision,refresh,fullRetryKey])
- const clockActive=tasks.some(job=>job.status==='running'&&!!job.requestStartedAt||job.status==='queued'&&(!!job.nextRetryAt||!!job.retryCount))
+ const clockActive=tasks.some(job=>job.status==='running'&&!!job.requestStartedAt||job.status==='queued'&&(!!job.nextRetryAt||!!job.retryCount||Date.parse(job.providerCooldownUntil||'')>now))
  useEffect(()=>{if(!clockActive)return;const timer=setInterval(()=>tickClock(n=>n+1),1000);return()=>clearInterval(timer)},[clockActive])
  const awaitingConfirmation=pendingSubmission||!!pendingRetryId||pendingQueryIds.length>0
  useEffect(()=>{
