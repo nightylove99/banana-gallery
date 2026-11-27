@@ -137,8 +137,8 @@ function mergeHistoryTasks(full: GenerationTask[] | null, recent: GenerationTask
  return [...merged.values()]
 }
 
-type Props={works?:ReactNode;hasWork?:(job:GenerationTask)=>boolean;revision:number;requestFull?:boolean;fullRetryKey?:number;onHistoryMeta?:(meta:GenerationHistoryMeta)=>void;onResult:(job:GenerationTask)=>void;onPreview:(job:GenerationTask)=>void;onPreviewReference?:(filename:string,label:string)=>void;onDraft:(job:GenerationTask)=>void;onContinue:(job:GenerationTask)=>Promise<void>;onSaveRecipe:(job:GenerationTask)=>Promise<void>;onTasks?:(tasks:GenerationTask[],options?:{fullHistory?:boolean;recentTasks?:GenerationTask[]})=>void;onRetryGeneration?:(job:GenerationTask)=>Promise<void>;onResumeResult?:(job:GenerationTask)=>Promise<void>;onRetrySave?:(job:GenerationTask)=>Promise<void>;pendingQueryIds?:string[];pendingRetryId?:string}
-export function GenerationHistory({works,hasWork,revision,requestFull=false,fullRetryKey=0,onHistoryMeta,onResult,onPreview,onPreviewReference,onDraft,onContinue,onSaveRecipe,onTasks,onRetryGeneration,onResumeResult,onRetrySave,pendingQueryIds=[],pendingRetryId}:Props){
+type Props={works?:ReactNode;hasWork?:(job:GenerationTask)=>boolean;revision:number;requestFull?:boolean;fullRetryKey?:number;onHistoryMeta?:(meta:GenerationHistoryMeta)=>void;onResult:(job:GenerationTask)=>void;onPreview:(job:GenerationTask)=>void;onPreviewReference?:(filename:string,label:string)=>void;onDraft:(job:GenerationTask)=>void;onContinue:(job:GenerationTask)=>Promise<void>;onSaveRecipe:(job:GenerationTask)=>Promise<void>;onTasks?:(tasks:GenerationTask[],options?:{fullHistory?:boolean;recentTasks?:GenerationTask[]})=>void;onRetryGeneration?:(job:GenerationTask)=>Promise<void>;onResumeResult?:(job:GenerationTask)=>Promise<void>;onRetrySave?:(job:GenerationTask)=>Promise<void>;pendingQueryIds?:string[];pendingRetryId?:string;pendingSubmission?:boolean}
+export function GenerationHistory({works,hasWork,revision,requestFull=false,fullRetryKey=0,onHistoryMeta,onResult,onPreview,onPreviewReference,onDraft,onContinue,onSaveRecipe,onTasks,onRetryGeneration,onResumeResult,onRetrySave,pendingQueryIds=[],pendingRetryId,pendingSubmission=false}:Props){
  const [expanded,setExpanded]=useState(false)
  const listId=useId()
  const standalone=works===undefined
@@ -223,6 +223,7 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
  },[wantsFull,revision,refresh,fullRetryKey])
  const clockActive=tasks.some(job=>job.status==='running'&&!!job.requestStartedAt||job.status==='queued'&&(!!job.nextRetryAt||!!job.retryCount))
  useEffect(()=>{if(!clockActive)return;const timer=setInterval(()=>tickClock(n=>n+1),1000);return()=>clearInterval(timer)},[clockActive])
+ const awaitingConfirmation=pendingSubmission||!!pendingRetryId||pendingQueryIds.length>0
  useEffect(()=>{
   let current:AbortController|undefined, timer:ReturnType<typeof setTimeout>|undefined
   let etag:string|undefined, failures=0, serverError=''
@@ -283,7 +284,9 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
     setError(cause instanceof Error?cause.message:'读取历史失败')
    } finally {
     if(!controller.signal.aborted&&!document.hidden){
-     timer=setTimeout(read,Math.min(30_000,2000*2**Math.max(0,failures-1)))
+     const active=awaitingConfirmation||recentTasksRef.current.some(job=>!job.deletedAt&&(isActive(job.status)||job.workSavePending))
+     const interval=failures ? Math.min(30_000,2000*2**(failures-1)) : active ? 2_000 : 12_000
+     timer=setTimeout(read,interval)
     }
    }
   }
@@ -303,7 +306,7 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
    window.removeEventListener('online',onOnline)
    window.removeEventListener('focus',onOnline)
   }
- },[revision,refresh,standalone,openDrawer])
+ },[revision,refresh,standalone,openDrawer,awaitingConfirmation])
  const runJob=async(job:GenerationTask,type:string,work:()=>Promise<unknown>)=>{
   if(bulkRef.current||busyRef.current.has(job.id))return
   busyRef.current.set(job.id,type);setRowBusy(previous=>({...previous,[job.id]:type}))

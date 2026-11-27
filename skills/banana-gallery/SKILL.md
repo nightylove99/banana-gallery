@@ -54,4 +54,4 @@ Without `--base-dir`, references are relative to the manifest's directory. `stat
 
 Give every new generation a stable `--key` (batch state persists its per-item keys). After a timeout or missing receipt, check `status --key ORIGINAL_KEY` first, or `status TASK_ID` if the ID is known. If the server confirms the key is absent, retry only with the **same key and identical input**. Do not work around a conflict or an uncertain result by submitting a new key. A failed task with an uncertain result may still have been processed upstream; do not treat it as permission to submit again. Report each saved `#workCode`; distinguish unresolved tasks from work confirmed in the gallery. For direct HTTP reference uploads, reuse the same `Idempotency-Key` to recover a lost upload response (see the API v1 guide).
 
-For direct HTTP integration, see [the API v1 guide](../../doc/api-v1.md) in the same checkout.
+When monitoring a known task, use its ID or key rather than repeatedly listing history. For direct HTTP integration, see [the API v1 guide](../../doc/api-v1.md) in the same checkout.

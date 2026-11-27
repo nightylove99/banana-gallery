@@ -21,7 +21,7 @@ import {
   canBulkChangeGenerationTask, generationHistoryTabs, matchesGenerationHistorySearch, matchesGenerationHistoryTab,
   type GenerationBulkPreview,
 } from '../src/lib/generation-task-bulk'
-import { createGenerationTaskPage, limitGenerationHistory, generationTaskSummary, publicGenerationFailure } from './generation/task-query'
+import { createGenerationTaskPage, findGenerationTask, GenerationWorkIndex, limitGenerationHistory, generationTaskSummary, publicGenerationFailure } from './generation/task-query'
 import { galleryImageSummary } from './gallery/image-summary'
 import { resourceFiles } from './gallery/resource-files'
 import { createOrganizationRouter } from './routes/organization'
@@ -35,6 +35,7 @@ import { version } from '../package.json' with { type: 'json' }
 import fs from 'fs'
 import path from 'path'
 import { createHash, randomUUID } from 'crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { createGoogleGenAI, type GenAIAuthStrategy } from './genai-auth.js'
@@ -702,8 +703,8 @@ export function createApp({
     return () => controller.abort()
   }
 
-  async function sendThumbnail(res: express.Response, filePath: string, size?: 'preview' | 'standard') {
-    const cached = await thumbnailCache.get(filePath, size)
+  async function sendThumbnail(res: express.Response, filePath: string, size?: 'preview' | 'standard', version?: string) {
+    const cached = await thumbnailCache.get(filePath, size, version)
     await new Promise<void>((resolve, reject) => {
       res.sendFile(cached, error => error ? reject(error) : resolve())
     })
@@ -742,8 +743,11 @@ export function createApp({
       if (req.query.size !== undefined) {
         const size = req.query.size
         if (size !== 'preview' && size !== 'standard') return res.status(400).json({ error: '缩略图尺寸无效' })
-        if (req.query.v !== undefined && req.query.v !== await thumbnailVersion(filePath)) return res.status(409).json({ error: '图片版本已变化，请刷新图库' })
-        try { return await sendThumbnail(res, filePath, size) }
+        try {
+          const version = req.query.v === undefined ? undefined : await thumbnailVersion(filePath)
+          if (version !== undefined && req.query.v !== version) return res.status(409).json({ error: '图片版本已变化，请刷新图库' })
+          return await sendThumbnail(res, filePath, size, version)
+        }
         catch (error) {
           if (res.headersSent || res.destroyed) throw error
           const busy = (error as NodeJS.ErrnoException).code === 'ENOENT'
@@ -804,13 +808,13 @@ export function createApp({
     const directoryRevision = await fs.promises.stat(originalDirectory, { bigint: true })
       .then(stat => `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`)
       .catch(() => 'unavailable')
-    const indexRevision = repository.snapshotRevision()
+    const indexRevision = repository.galleryRevision()
     if (galleryState?.indexRevision === indexRevision && galleryState.directoryRevision === directoryRevision &&
         Date.now() < galleryState.expiresAt) return galleryState.state
 
-    const snapshot = repository.readOnlySnapshot()
+    const snapshot = repository.readOnlyGallerySnapshot()
     const refresh: GalleryStateRefresh = {
-      indexRevision: snapshot.revision,
+      indexRevision: snapshot.galleryRevision,
       directoryRevision,
       expiresAt: Infinity,
       state: computeGalleryState(snapshot.images),
@@ -876,11 +880,11 @@ export function createApp({
         ? (items: GalleryImage[]) => items.map(galleryImageSummary)
         : withThumbnailVersions
     if (v1 || req.query.limit !== undefined || req.query.cursor !== undefined) {
-      const snapshot = jsonRepository?.readOnlySnapshot()
+      const snapshot = jsonRepository?.readOnlyGallerySnapshot()
       const fallbackImages = snapshot ? [] : await listActiveImages()
       try {
         const page = snapshot
-          ? galleryPages.page(snapshot.revision, JSON.stringify([scope.workspaceId, groupId]),
+          ? galleryPages.page(snapshot.galleryRevision, JSON.stringify([scope.workspaceId, groupId]),
             () => activeImages(snapshot.images, snapshot.resources.groups), params)
           : createGalleryPage(fallbackImages, params)
         return res.json({ ...page, items: await project(page.items) })
@@ -1183,7 +1187,7 @@ export function createApp({
       }
       next()
     }, uploadRateLimiter, handleDiskUpload(parse, (req, res, keepFiles) =>
-      writeCoordinator.run(() => handle(req, res, sessionScope(req.authSession!), keepFiles)),
+      handle(req, res, sessionScope(req.authSession!), keepFiles),
     ))
   }
 
@@ -1225,11 +1229,13 @@ export function createApp({
       ...metadata?.updates,
     }
 
-    const images = await galleryRepository.listImages(scope)
-    await assetStorage.finalizeImage(req.file.filename)
-    images.unshift(entry)
-    await galleryRepository.saveImages(images, scope)
-    keepFiles()
+    await writeCoordinator.run(async () => {
+      const images = await galleryRepository.listImages(scope)
+      await assetStorage.finalizeImage(entry.filename)
+      images.unshift(entry)
+      await galleryRepository.saveImages(images, scope)
+      keepFiles()
+    })
     warmImageThumbnail(entry.filename)
     res.json(recipe ? publicRecipe(entry) : withWorkCode(entry))
   })
@@ -1264,51 +1270,71 @@ export function createApp({
       if (metadata.requestId && !/^[\w-]{1,128}$/.test(metadata.requestId)) {
         return res.status(400).json({ error: '导入请求标识无效' })
       }
-      const images = await galleryRepository.listImages(scope)
       const originalContentHash = sha256(await fs.promises.readFile(imageFile.path))
       const originalReferenceHashes = await Promise.all(referenceFiles.map(async file => sha256(await fs.promises.readFile(file.path))))
       const importFingerprint = createHash('sha256').update(JSON.stringify({contentHash:originalContentHash,referenceHashes:originalReferenceHashes,prompt:metadata.prompt,assetType:metadata.assetType,tags:metadata.tags,sourceUrl:metadata.sourceUrl,capturedAt:metadata.capturedAt})).digest('hex')
-      const previous = metadata.requestId ? images.find(image=>image.importRequestId===metadata.requestId) : metadata.capturedAt ? images.find(image=>image.importFingerprint===importFingerprint) : undefined
-      if (previous) {
-        if(previous.importFingerprint!==importFingerprint)return res.status(409).json({error:'同一导入标识对应不同内容，请重新打开保存面板'})
-        if(previous.deletedAt)return res.status(409).json({error:'这次导入的记录已在回收站，请先恢复或重新打开面板另存'})
-        return res.json(previous)
+      const originalPath = imageFile.path
+      const originalReferencePaths = referenceFiles.map(file => file.path)
+      const prepare = async () => {
+        await normalizeIncomingPngFiles([imageFile, ...referenceFiles])
+        const { width, height } = await inspectIncomingImage(imageFile.path)
+        const contentHash = imageFile.path === originalPath ? originalContentHash : sha256(await fs.promises.readFile(imageFile.path))
+        const referenceHashes = await Promise.all(referenceFiles.map(async (file, index) => file.path === originalReferencePaths[index]
+          ? originalReferenceHashes[index] : sha256(await fs.promises.readFile(file.path))))
+        return { width, height, contentHash, referenceHashes }
       }
-      await normalizeIncomingPngFiles([imageFile, ...referenceFiles])
-      const { width, height } = await inspectIncomingImage(imageFile.path)
-      const contentHash = sha256(await fs.promises.readFile(imageFile.path))
-      const referenceHashes = await Promise.all(referenceFiles.map(async file => sha256(await fs.promises.readFile(file.path))))
-      if (metadata.checkDuplicates && !metadata.allowDuplicate) {
-        const candidates = await importCandidates(images, { imageHash: contentHash, referenceHashes, prompt: metadata.prompt, sourceUrl: metadata.sourceUrl }, assetStorage)
-        if (candidates.length) return res.json({ requiresConfirmation: true, candidates })
+      // A competing request may have committed while this one was preparing;
+      // an existing receipt/conflict still takes precedence over validation.
+      const prepared = await prepare().then(value => ({ value }), (error: unknown) => ({ error }))
+      const entry = await writeCoordinator.run(async () => {
+        const images = await galleryRepository.listImages(scope)
+        const previous = metadata.requestId ? images.find(image=>image.importRequestId===metadata.requestId) : metadata.capturedAt ? images.find(image=>image.importFingerprint===importFingerprint) : undefined
+        if (previous) {
+          if(previous.importFingerprint!==importFingerprint) res.status(409).json({error:'同一导入标识对应不同内容，请重新打开保存面板'})
+          else if(previous.deletedAt) res.status(409).json({error:'这次导入的记录已在回收站，请先恢复或重新打开面板另存'})
+          else res.json(previous)
+          return
+        }
+        if ('error' in prepared) throw prepared.error
+        const { width, height, contentHash, referenceHashes } = prepared.value
+        if (metadata.checkDuplicates && !metadata.allowDuplicate) {
+          const candidates = await importCandidates(images, { imageHash: contentHash, referenceHashes, prompt: metadata.prompt, sourceUrl: metadata.sourceUrl }, assetStorage)
+          if (candidates.length) {
+            res.json({ requiresConfirmation: true, candidates })
+            return
+          }
+        }
+
+        const referenceFilenames = referenceFiles.map((file) => file.filename)
+
+        const entry: GalleryImage = {
+          id: randomUUID(),
+          filename: imageFile.filename,
+          prompt: metadata.prompt,
+          referenceImages: referenceFilenames,
+          tags: metadata.tags,
+          favorited: false,
+          createdAt: metadata.capturedAt ? new Date(metadata.capturedAt).toISOString() : new Date().toISOString(),
+          width,
+          height,
+          assetType: metadata.assetType,
+          contentHash, referenceHashes, importFingerprint, ...(metadata.requestId ? {importRequestId:metadata.requestId} : {}),
+          sourceFile: 'gemini-web', sourceType: 'gemini-web',
+          ...(metadata.sourceUrl ? { sourceUrl: metadata.sourceUrl } : {}),
+          capturedAt: metadata.capturedAt ? new Date(metadata.capturedAt).toISOString() : new Date().toISOString(),
+        }
+
+        await assetStorage.finalizeImage(entry.filename)
+        await assetStorage.finalizeReferences(referenceFilenames)
+        images.unshift(entry)
+        await galleryRepository.saveImages(images, scope)
+        keepFiles()
+        return entry
+      })
+      if (entry) {
+        warmImageThumbnail(entry.filename)
+        res.json(withWorkCode(entry))
       }
-
-      const referenceFilenames = referenceFiles.map((file) => file.filename)
-
-      const entry: GalleryImage = {
-        id: randomUUID(),
-        filename: imageFile.filename,
-        prompt: metadata.prompt,
-        referenceImages: referenceFilenames,
-        tags: metadata.tags,
-        favorited: false,
-        createdAt: metadata.capturedAt ? new Date(metadata.capturedAt).toISOString() : new Date().toISOString(),
-        width,
-        height,
-        assetType: metadata.assetType,
-        contentHash, referenceHashes, importFingerprint, ...(metadata.requestId ? {importRequestId:metadata.requestId} : {}),
-        sourceFile: 'gemini-web', sourceType: 'gemini-web',
-        ...(metadata.sourceUrl ? { sourceUrl: metadata.sourceUrl } : {}),
-        capturedAt: metadata.capturedAt ? new Date(metadata.capturedAt).toISOString() : new Date().toISOString(),
-      }
-
-      await assetStorage.finalizeImage(imageFile.filename)
-      await assetStorage.finalizeReferences(referenceFilenames)
-      images.unshift(entry)
-      await galleryRepository.saveImages(images, scope)
-      keepFiles()
-      warmImageThumbnail(entry.filename)
-      res.json(withWorkCode(entry))
     },
     true,
   )
@@ -1328,40 +1354,46 @@ export function createApp({
       return res.status(400).json({ error: '幂等请求标识无效或不一致' })
     }
 
-    type ReferenceAppendEntry = GalleryImage & { referenceAppendReceipts?: string[] }
-    const images: ReferenceAppendEntry[] = await galleryRepository.listImages(scope)
-    const index = images.findIndex(item => item.id === req.params.id)
-    if (index === -1) {
-      return res.status(404).json({ error: 'Not found' })
+    const prepare = async () => {
+      for (const file of uploadedFiles) {
+        const filename = referenceFilename(file)
+        const target = assetStorage.getReferencePath(filename)
+        await fs.promises.rename(file.path, target)
+        Object.assign(file, { path: target, filename })
+      }
+      await normalizeIncomingPngFiles(uploadedFiles)
     }
+    const prepared = await prepare().then(() => undefined, (error: unknown) => ({ error }))
+    return writeCoordinator.run(async () => {
+      type ReferenceAppendEntry = GalleryImage & { referenceAppendReceipts?: string[] }
+      const images: ReferenceAppendEntry[] = await galleryRepository.listImages(scope)
+      const index = images.findIndex(item => item.id === req.params.id)
+      if (index === -1) {
+        return res.status(404).json({ error: 'Not found' })
+      }
 
-    const { referenceAppendReceipts = [], ...image } = images[index]
-    const receipt = typeof key === 'string' ? sha256(Buffer.from(JSON.stringify([image.id, key]))) : undefined
-    // This handler runs under the write coordinator. Persist the receipt with the
-    // append so a concurrent retry or a restart cannot publish the files again.
-    if (receipt && referenceAppendReceipts.includes(receipt)) {
-      return res.json(withWorkCode(image))
-    }
+      const { referenceAppendReceipts = [], ...image } = images[index]
+      const receipt = typeof key === 'string' ? sha256(Buffer.from(JSON.stringify([image.id, key]))) : undefined
+      // This handler runs under the write coordinator. Persist the receipt with the
+      // append so a concurrent retry or a restart cannot publish the files again.
+      if (receipt && referenceAppendReceipts.includes(receipt)) {
+        return res.json(withWorkCode(image))
+      }
 
-    if (uploadedFiles.length === 0) return res.status(400).json({ error: 'No files' })
-    for (const file of uploadedFiles) {
-      const filename = referenceFilename(file)
-      const target = assetStorage.getReferencePath(filename)
-      await fs.promises.rename(file.path, target)
-      Object.assign(file, { path: target, filename })
-    }
-    await normalizeIncomingPngFiles(uploadedFiles)
-    const filenames = uploadedFiles.map(file => file.filename)
-    const updated = { ...image, referenceImages: [...image.referenceImages, ...filenames] }
-    images[index] = { ...images[index], ...updated }
-    if (receipt) images[index].referenceAppendReceipts = [...referenceAppendReceipts, receipt]
-    await assetStorage.finalizeReferences(filenames)
-    await galleryRepository.saveImages(images, scope)
-    keepFiles()
-    res.json(withWorkCode(updated))
+      if (uploadedFiles.length === 0) return res.status(400).json({ error: 'No files' })
+      if (prepared) throw prepared.error
+      const filenames = uploadedFiles.map(file => file.filename)
+      const updated = { ...image, referenceImages: [...image.referenceImages, ...filenames] }
+      images[index] = { ...images[index], ...updated }
+      if (receipt) images[index].referenceAppendReceipts = [...referenceAppendReceipts, receipt]
+      await assetStorage.finalizeReferences(filenames)
+      await galleryRepository.saveImages(images, scope)
+      keepFiles()
+      res.json(withWorkCode(updated))
+    })
   })
 
-  mutations.post('/api/import', async (req, res) => {
+  app.post('/api/import', async (req, res) => {
     const scope = requireSessionScope(req, res)
     if (!scope) return
 
@@ -1390,13 +1422,16 @@ export function createApp({
     }
 
     const entries = parseObsidianMarkdown(fs.readFileSync(note, 'utf-8'))
-    const images = await galleryRepository.listImages(scope)
     const sourceFile = path.basename(note)
-    const known = new Set(images.map(image => image.importFingerprint))
-    const legacyImages = images.filter(image => image.sourceFile === sourceFile && !image.importFingerprint)
-    const legacyHashes = new Map<string, Set<string>>()
-    const staged: Array<{ path: string; filename: string; mimetype: string; size: number }> = []
-    const importedImages: GalleryImage[] = []
+    type StagedFile = { path: string; filename: string; mimetype: string; size: number }
+    type StagedEntry = GalleryImage & { contentHash: string }
+    const staged: StagedFile[] = []
+    const published = new Set<string>()
+    const candidates = new Map<string, {
+      prompt: string
+      originalHash: string
+      prepared: { entry: StagedEntry } | { error: unknown }
+    }>()
 
     try {
       for (const { prompt, imageFilename } of entries) {
@@ -1405,57 +1440,68 @@ export function createApp({
         const { buffer, width, height, format } = attachment
         const originalHash = sha256(buffer)
         const importFingerprint = sha256(Buffer.from(JSON.stringify(['obsidian', note, prompt, originalHash])))
-        if (known.has(importFingerprint)) continue
-
-        // Old imports recorded only the note's basename. Require the complete
-        // prompt and matching stored bytes before treating one as a duplicate.
-        let hashes = legacyHashes.get(prompt)
-        if (!hashes) {
-          hashes = new Set()
-          for (const image of legacyImages.filter(image => image.prompt === prompt)) {
-            const bytes = await fs.promises.readFile(assetStorage.getImagePath(image.filename)).catch(() => undefined)
-            if (bytes) hashes.add(sha256(bytes))
-          }
-          legacyHashes.set(prompt, hashes)
-        }
-        if (hashes.has(originalHash)) continue
+        if (candidates.has(importFingerprint)) continue
 
         const filename = `${randomUUID()}.${format === 'jpeg' ? 'jpg' : format}`
         const file = { filename, path: assetStorage.getImagePath(filename), mimetype: `image/${format}`, size: buffer.length }
-        staged.push(file)
-        await fs.promises.writeFile(file.path, buffer, { flag: 'wx' })
-        await normalizeIncomingPngFiles([file])
-        const contentHash = file.filename === filename ? originalHash : sha256(await fs.promises.readFile(file.path))
-        if (hashes.has(contentHash)) {
-          await fs.promises.rm(file.path, { force: true })
-          staged.pop()
-          continue
+        const prepare = async (): Promise<StagedEntry> => {
+          staged.push(file)
+          await fs.promises.writeFile(file.path, buffer, { flag: 'wx' })
+          await normalizeIncomingPngFiles([file])
+          const contentHash = file.filename === filename ? originalHash : sha256(await fs.promises.readFile(file.path))
+          return {
+            id: randomUUID(), filename: file.filename, prompt, referenceImages: [], tags: [], favorited: false,
+            createdAt: new Date().toISOString(), width, height, assetType: 'recipe', sourceFile, contentHash, importFingerprint,
+          }
+        }
+        // A legacy duplicate can be skipped even if its new copy cannot be normalized.
+        const prepared = await prepare().then(entry => ({ entry }), (error: unknown) => ({ error }))
+        candidates.set(importFingerprint, { prompt, originalHash, prepared })
+      }
+
+      const importedImages = await writeCoordinator.run(async () => {
+        const images = await galleryRepository.listImages(scope)
+        const known = new Set(images.map(image => image.importFingerprint))
+        const legacyImages = images.filter(image => image.sourceFile === sourceFile && !image.importFingerprint)
+        const legacyHashes = new Map<string, Set<string>>()
+        const imported: GalleryImage[] = []
+        for (const [fingerprint, { prompt, originalHash, prepared }] of candidates) {
+          if (known.has(fingerprint)) continue
+
+          // Old imports recorded only the note's basename. Require the
+          // complete prompt and matching stored bytes before skipping a duplicate.
+          let hashes = legacyHashes.get(prompt)
+          if (!hashes) {
+            hashes = new Set()
+            for (const image of legacyImages.filter(image => image.prompt === prompt)) {
+              const bytes = await fs.promises.readFile(assetStorage.getImagePath(image.filename)).catch(() => undefined)
+              if (bytes) hashes.add(sha256(bytes))
+            }
+            legacyHashes.set(prompt, hashes)
+          }
+          if (hashes.has(originalHash)) continue
+          if ('error' in prepared) throw prepared.error
+          if (!hashes.has(prepared.entry.contentHash)) imported.push(prepared.entry)
         }
 
-        known.add(importFingerprint)
-        importedImages.push({
-          id: randomUUID(), filename: file.filename, prompt, referenceImages: [], tags: [], favorited: false,
-          createdAt: new Date().toISOString(), width, height, assetType: 'recipe', sourceFile, contentHash, importFingerprint,
-        })
-      }
-    } catch (error) {
-      cleanupUploadedFiles(staged.map(file => file.path))
-      throw error
-    }
+        if (imported.length) {
+          try {
+            for (const entry of imported) await assetStorage.finalizeImage(entry.filename)
+            await galleryRepository.saveImages([...images, ...imported], scope)
+          } catch (error) {
+            await Promise.allSettled(imported.map(entry => assetStorage.deleteImage(entry.filename)))
+            throw error
+          }
+          for (const entry of imported) published.add(entry.filename)
+        }
+        return imported
+      })
 
-    if (staged.length) {
-      try {
-        for (const file of staged) await assetStorage.finalizeImage(file.filename)
-        await galleryRepository.saveImages([...images, ...importedImages], scope)
-      } catch (error) {
-        await Promise.allSettled(staged.map(file => assetStorage.deleteImage(file.filename)))
-        throw error
-      }
-      for (const file of staged) {
-        warmImageThumbnail(file.filename)
-      }
+      for (const entry of importedImages) warmImageThumbnail(entry.filename)
+      res.json({ imported: importedImages.length, skipped: entries.length - importedImages.length, total: entries.length })
+    } finally {
+      cleanupUploadedFiles(staged.filter(file => !published.has(file.filename)).map(file => file.path))
     }
-    res.json({ imported: staged.length, skipped: entries.length - staged.length, total: entries.length })
   })
 
   async function collectExpiredReferenceUploads() {
@@ -1612,22 +1658,27 @@ export function createApp({
     return { prompt, provider, model, aspectRatio, imageSize, quality, referenceFilenames, referenceNotes, sourceAssetId, sourceTaskId }
   }
 
-  function generationWorkCodes(images: readonly GalleryImage[]) {
-    const ids = new Set<string>()
-    const idsByFilename = new Map<string, string | null>()
-    for (const image of images.filter(isAvailableWork)) {
-      ids.add(image.id)
-      idsByFilename.set(image.filename, idsByFilename.has(image.filename) ? null : image.id)
-    }
-    const codes = new Map<string, string>()
-    return (job: GenerationTask) => {
-      if (!job.result) return undefined
-      const id = job.workAssetId ? (ids.has(job.workAssetId) ? job.workAssetId : undefined) : idsByFilename.get(job.result.filename)
-      if (id === undefined || id === null) return undefined
-      const code = codes.get(id) ?? workCode(id)
-      codes.set(id, code)
-      return code
-    }
+  const generationWorkCodes = (images: readonly GalleryImage[]) => new GenerationWorkIndex(images).codeFor
+  type GenerationSnapshot = ReturnType<JsonGalleryRepository['readOnlySnapshot']>
+  let generationWorkMapping: { galleryRevision: string; index: GenerationWorkIndex } | undefined
+  function readGenerationWorkMapping({ galleryRevision, images }: GenerationSnapshot) {
+    const previous = generationWorkMapping
+    if (previous?.galleryRevision === galleryRevision) return previous.index
+    const candidate = new GenerationWorkIndex(images)
+    const index = previous?.index.hasSameMapping(candidate) ? previous.index : candidate
+    generationWorkMapping = { galleryRevision, index }
+    return index
+  }
+
+  async function readGenerationTask(scope: GenerationTaskScope, selector: { id: string } | { key: string }) {
+    const snapshot = jsonRepository?.readOnlySnapshot()
+    const jobs = snapshot ? snapshot.resources.generationTasks : await taskQueue.list(scope)
+    const job = findGenerationTask(jobs, scope.workspaceId, selector)
+    if (!job) return undefined
+    const code = job.result && (snapshot
+      ? readGenerationWorkMapping(snapshot).codeFor(job)
+      : generationWorkCodes(await galleryRepository.listImages(scope))(job))
+    return { job, code }
   }
 
   const publicTaskResponse = (req: express.Request) => req.authKind === 'agent' || isAgentApiV1(req)
@@ -1652,9 +1703,9 @@ export function createApp({
     const scope = requireSessionScope(req, res)
     if (!scope) return
     res.set('Cache-Control', 'private, no-store')
-    const job = (await taskQueue.list(scope)).find(task => task.key === req.params.key)
-    if (!job) return res.status(404).json({ error: '未找到该提交标识对应的任务', code: 'TASK_KEY_NOT_FOUND' })
-    const code = job.result && generationWorkCodes(await galleryRepository.listImages(scope))(job)
+    const entry = await readGenerationTask(scope, { key: req.params.key })
+    if (!entry) return res.status(404).json({ error: '未找到该提交标识对应的任务', code: 'TASK_KEY_NOT_FOUND' })
+    const { job, code } = entry
     if (publicTaskResponse(req)) return res.json(agentTask(job, code))
     res.json({
       id: job.id,
@@ -1671,10 +1722,10 @@ export function createApp({
     const scope = requireSessionScope(req, res)
     if (!scope) return
     res.set('Cache-Control', 'private, no-store')
-    const job = (await taskQueue.list(scope)).find(task => task.id === req.params.id && !task.deletedAt && !task.purgePending)
-    if (!job) return res.status(404).json({ error: '任务不存在或已移入回收站' })
+    const entry = await readGenerationTask(scope, { id: req.params.id })
+    if (!entry) return res.status(404).json({ error: '任务不存在或已移入回收站' })
+    const { job, code } = entry
     const result = job.result
-    const code = result && generationWorkCodes(await galleryRepository.listImages(scope))(job)
     const cooldowns = await taskQueue.providerCooldowns(scope)
     const providerCooldownUntil = isImageGenerationProviderName(job.input.provider) ? cooldowns[job.input.provider] : undefined
     if (publicTaskResponse(req)) return res.json({ ...agentTask(job, code), providerCooldownUntil })
@@ -1692,12 +1743,78 @@ export function createApp({
     })
   })
 
-  let generationListCache: {
-    revision: string
-    workspaceId: string
-    tasks: Array<GenerationTask & { workCode?: string }>
-    digest?: string
+  function selectGenerationList(jobs: readonly Readonly<GenerationTask>[], limit: number | undefined) {
+    const page = limit === undefined ? undefined : limitGenerationHistory(jobs, limit)
+    return {
+      jobs: page?.jobs ?? jobs,
+      summary: page && { total: page.total, hasMore: page.hasMore },
+    }
+  }
+
+  function prepareGenerationListView(
+    { jobs, summary }: ReturnType<typeof selectGenerationList>,
+    codeFor: GenerationWorkIndex['codeFor'],
+    workspaceId: string,
+    limit: number | undefined,
+  ) {
+    const tasks = jobs.map(job => ({ ...job, executing: undefined, providerCooldownUntil: undefined, workCode: codeFor(job) }))
+    const providers = new Set(tasks.map(job => job.input.provider))
+    const digest = createHash('sha256').update(JSON.stringify([workspaceId, limit, tasks, summary])).digest('hex')
+    return { tasks, summary, providers, digest }
+  }
+
+  type GenerationListView = ReturnType<typeof prepareGenerationListView>
+  type GenerationListSelection = ReturnType<typeof selectGenerationList> & {
+    projection?: { workMapping: GenerationWorkIndex; view: GenerationListView }
+  }
+  type GenerationListCache = {
+    jobs: readonly Readonly<GenerationTask>[]
+    views: Map<number | undefined, GenerationListSelection>
+  }
+  let generationListSource: {
+    galleryRevision: string
+    taskRevision: string
+    legacyTasks?: ReadOnlyGalleryResources['generationTasks']
   } | undefined
+  const generationListCache = new Map<string, GenerationListCache>()
+  const generationCacheEntries = 8
+
+  function cachedGenerationListView(snapshot: GenerationSnapshot, workspaceId: string, limit: number | undefined) {
+    const { galleryRevision, taskRevision, resources } = snapshot
+    const workMapping = readGenerationWorkMapping(snapshot)
+    const previous = generationListSource
+    // Inline queues have no independent revision. Check their contents only
+    // when the main index changes so upgrades and external edits stay visible.
+    if (!previous || previous.taskRevision !== taskRevision || previous.galleryRevision !== galleryRevision) {
+      const legacyTasks = taskRevision === 'missing' ? resources.generationTasks : undefined
+      if (previous?.taskRevision !== taskRevision || !isDeepStrictEqual(previous.legacyTasks, legacyTasks)) {
+        generationListCache.clear()
+      }
+      generationListSource = { galleryRevision, taskRevision, legacyTasks }
+    }
+    let cache = generationListCache.get(workspaceId)
+    if (!cache) {
+      const jobs = (resources.generationTasks ?? []).filter(job => job.scope.workspaceId === workspaceId)
+      cache = { jobs, views: new Map() }
+    }
+    generationListCache.delete(workspaceId)
+    generationListCache.set(workspaceId, cache)
+    if (generationListCache.size > generationCacheEntries) generationListCache.delete(generationListCache.keys().next().value!)
+
+    const views = cache.views
+    const selection: GenerationListSelection = views.get(limit) ?? selectGenerationList(cache.jobs, limit)
+    views.delete(limit)
+    views.set(limit, selection)
+    if (views.size > generationCacheEntries) views.delete(views.keys().next().value)
+    if (selection.projection?.workMapping !== workMapping) {
+      selection.projection = {
+        workMapping,
+        view: prepareGenerationListView(selection, workMapping.codeFor, workspaceId, limit),
+      }
+    }
+    return selection.projection.view
+  }
+
   app.get(['/api/generation-tasks', '/api/v1/tasks'], async (req, res) => {
     const scope = requireSessionScope(req, res); if (!scope) return
     const publicResponse = publicTaskResponse(req)
@@ -1727,50 +1844,36 @@ export function createApp({
       limit = Number(rawLimit)
     }
     const error = taskQueue.lastError
-    let jobs: Array<GenerationTask & { workCode?: string }>
+    let view: GenerationListView
     let cooldowns: Awaited<ReturnType<GenerationTaskQueue['providerCooldowns']>>
     if (jsonRepository) {
       const snapshot = jsonRepository.readOnlySnapshot()
-      if (generationListCache?.revision !== snapshot.revision || generationListCache.workspaceId !== scope.workspaceId) {
-        const scoped = (snapshot.resources.generationTasks || []).filter(job => job.scope.workspaceId === scope.workspaceId)
-        const codeFor = generationWorkCodes(scoped.some(job => job.result) ? snapshot.images : [])
-        const tasks = scoped.map(job => ({ ...job, workCode: codeFor(job) }))
-        generationListCache = {
-          revision: snapshot.revision, workspaceId: scope.workspaceId, tasks,
-        }
-      }
-      jobs = generationListCache.tasks
+      view = cachedGenerationListView(snapshot, scope.workspaceId, limit)
       const cooldown = snapshot.resources.generationProviderStates?.google?.cooldownUntil
       cooldowns = cooldown && Date.parse(cooldown) > Date.now() ? { google: new Date(cooldown).toISOString() } : {}
     } else {
       cooldowns = await taskQueue.providerCooldowns(scope)
       const scoped = await taskQueue.list(scope)
       const codeFor = generationWorkCodes(scoped.some(job => job.result) ? await galleryRepository.listImages(scope) : [])
-      jobs = scoped.map(job => ({ ...job, workCode: codeFor(job) }))
+      view = prepareGenerationListView(selectGenerationList(scoped, limit), codeFor, scope.workspaceId, limit)
     }
-    const executing = new Set(jobs.filter(job => taskQueue.isExecuting(job.id)).map(job => job.id))
-    if (limit === undefined && generationListCache) {
-      const state = createHash('sha256').update(JSON.stringify([scope.workspaceId, error, cooldowns, [...executing]])).digest('hex')
-      const digest = generationListCache.digest ??= createHash('sha256').update(JSON.stringify(jobs)).digest('hex')
-      const etag = `"tasks-${digest}-${state}"`
+    const executing = new Set<string>()
+    for (const job of view.tasks) if (taskQueue.isExecuting(job.id)) executing.add(job.id)
+    if (jsonRepository || view.summary) {
+      const visibleCooldowns = view.summary ? Object.entries(cooldowns).filter(([provider]) => view.providers.has(provider)) : cooldowns
+      const state = createHash('sha256').update(JSON.stringify([error, visibleCooldowns, [...executing]])).digest('hex')
+      const prefix = view.summary ? 'tasks-limited' : 'tasks'
+      const etag = `"${prefix}-${view.digest}-${state}"`
       res.set('ETag', etag)
       // The polling client sends its validator explicitly, even when bypassing the browser cache.
       if (req.get('If-None-Match') === etag || req.fresh) return res.status(304).end()
     }
-    const page = limit === undefined ? undefined : limitGenerationHistory(jobs, limit)
-    const tasks = (page?.jobs ?? jobs).map(job => ({
+    const tasks = view.tasks.map(job => ({
       ...job,
       executing: executing.has(job.id) || undefined,
       providerCooldownUntil: isImageGenerationProviderName(job.input.provider) ? cooldowns[job.input.provider] : undefined,
     }))
-    const body = { tasks, error, canPurge: true }
-    if (!page) return res.json(body)
-    const serialized = JSON.stringify({ ...body, total: page.total, hasMore: page.hasMore })
-    const digest = createHash('sha256').update(JSON.stringify([scope.workspaceId, limit])).update(serialized).digest('hex')
-    const etag = `"tasks-limited-${digest}"`
-    res.set('ETag', etag)
-    if (req.get('If-None-Match') === etag || req.fresh) return res.status(304).end()
-    res.type('json').send(serialized)
+    return res.json({ tasks, error, canPurge: true, ...view.summary })
   })
   app.post(['/api/generation-tasks', '/api/v1/tasks'], generateRateLimiter, async (req, res) => {
     const scope = requireSessionScope(req, res); if (!scope) return

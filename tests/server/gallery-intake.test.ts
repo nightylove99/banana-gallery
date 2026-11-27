@@ -1,9 +1,10 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
+import { existsSync } from 'node:fs'
 import path from 'node:path'
 import sharp from 'sharp'
 import request from 'supertest'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { createApp } from '../../server/app'
 
 const roots: string[] = []
@@ -123,4 +124,79 @@ it.each(['/api/images', '/api/external/gemini-web/import'])('rejects a header-re
   expect(await fs.readdir(imagesDir)).toEqual([])
   expect(await fs.readdir(referencesDir)).toEqual([])
   expect(await fs.readFile(dataFile, 'utf8')).toBe(before)
+})
+
+it.each(['/api/images', '/api/external/gemini-web/import'])('validates incoming bytes outside the shared write lock on %s', async route => {
+  const { app, imagesDir, dataFile } = await fixture()
+  const source = await makeImage('red').png().toBuffer()
+  const observed: boolean[] = []
+  const original = fs.open
+  const open = vi.spyOn(fs, 'open').mockImplementation((file, ...options) => {
+    if (typeof file === 'string' && path.dirname(file) === imagesDir) {
+      observed.push(existsSync(dataFile + '.lock'))
+    }
+    return original(file, ...options)
+  })
+  try {
+    let upload = request(app).post(route)
+    if (route !== '/api/images') upload = upload.field('metadata', '{"prompt":"test"}')
+    await upload.attach('image', source, 'main.png').expect(200)
+    expect(observed).toEqual([false])
+  } finally {
+    open.mockRestore()
+  }
+})
+
+it('prepares local attachments without the write lock and publishes concurrent imports once', async () => {
+  const { app, root, imagesDir, dataFile } = await fixture()
+  const vault = path.join(root, 'vault')
+  await fs.mkdir(vault)
+  const attachment = path.join(vault, 'example.png')
+  const note = path.join(root, 'recipes.md')
+  await makeImage('green').png().toFile(attachment)
+  await fs.writeFile(note, entry('example', 'example.png'))
+  const canonicalAttachment = await fs.realpath(attachment)
+  const observed: boolean[] = []
+  const original = fs.open
+  const open = vi.spyOn(fs, 'open').mockImplementation((file, ...options) => {
+    if (file === canonicalAttachment) observed.push(existsSync(dataFile + '.lock'))
+    return original(file, ...options)
+  })
+  try {
+    const send = () => request(app).post('/api/import').send({ markdownPath: note, vaultImagesPath: vault }).expect(200)
+    // Inspect an uncontended intake, then race importers for a new entry.
+    expect((await send()).body.imported).toBe(1)
+    expect(observed).toEqual([false])
+    await fs.writeFile(note, entry('second entry', 'example.png'))
+    const results = await Promise.all([send(), send()])
+    expect(results.map(result => result.body.imported).sort()).toEqual([0, 1])
+    expect(await fs.readdir(imagesDir)).toHaveLength(2)
+  } finally {
+    open.mockRestore()
+  }
+})
+
+it('validates a replacement reference before locking and still checks the edit version', async () => {
+  const { app, referencesDir, dataFile } = await fixture()
+  const png = await makeImage('blue').png().toBuffer()
+  const { body: work } = await request(app).post('/api/images').attach('image', png, 'main.png').expect(200)
+  const observed: boolean[] = []
+  const original = fs.open
+  const open = vi.spyOn(fs, 'open').mockImplementation((file, ...options) => {
+    if (typeof file === 'string' && path.dirname(file) === referencesDir) {
+      observed.push(existsSync(dataFile + '.lock'))
+    }
+    return original(file, ...options)
+  })
+  try {
+    const edit = () => request(app).put('/api/images/' + work.id + '/references')
+      .field('expectedVersion', '0').field('baseReferences', '[]').field('order', '[{"upload":0}]')
+      .attach('references', png, 'new.png')
+    const { body: updated } = await edit().expect(200)
+    expect(observed).toEqual([false])
+    await edit().expect(409)
+    expect(await fs.readdir(referencesDir)).toEqual(updated.referenceImages)
+  } finally {
+    open.mockRestore()
+  }
 })

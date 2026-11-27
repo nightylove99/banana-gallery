@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
-import type { GenerationFailure, GenerationTask } from '../../src/types'
+import type { GalleryImage, GenerationFailure, GenerationTask } from '../../src/types'
 import { safeGenerationDetail } from '../ai/generation-failure'
+import { isAvailableWork, workCode } from '../gallery/work-code'
 
 type Status = GenerationTask['status']
 const statuses: ReadonlySet<string> = new Set<Status>(['queued', 'running', 'completed', 'failed', 'uncertain', 'cancelled'])
@@ -59,7 +60,7 @@ function readCursor(cursor: string, signature: string) {
   }
 }
 
-export function limitGenerationHistory<T extends GenerationTask>(jobs: T[], limit: number) {
+export function limitGenerationHistory<T extends GenerationTask>(jobs: readonly T[], limit: number) {
   const active: T[] = []
   const history: Array<{ job: T; time: Timestamp; id: string }> = []
   for (const job of jobs) {
@@ -71,6 +72,49 @@ export function limitGenerationHistory<T extends GenerationTask>(jobs: T[], limi
     jobs: [...active, ...history.slice(0, limit).map(row => row.job)],
     total: jobs.length,
     hasMore: history.length > limit,
+  }
+}
+
+export function findGenerationTask(
+  jobs: readonly Readonly<GenerationTask>[] | undefined,
+  workspaceId: string,
+  selector: { id: string } | { key: string },
+) {
+  return jobs?.find(job => job.scope.workspaceId === workspaceId && ('key' in selector
+    ? job.key === selector.key
+    : job.id === selector.id && !job.deletedAt && !job.purgePending))
+}
+
+export class GenerationWorkIndex {
+  private readonly ids = new Set<string>()
+  private readonly idsByFilename = new Map<string, string | null>()
+  private readonly codes = new Map<string, string>()
+
+  constructor(images: readonly Readonly<GalleryImage>[]) {
+    for (const image of images) {
+      if (!isAvailableWork(image)) continue
+      this.ids.add(image.id)
+      // Older results without workAssetId only match a unique available filename.
+      this.idsByFilename.set(image.filename, this.idsByFilename.has(image.filename) ? null : image.id)
+    }
+  }
+
+  hasSameMapping(other: GenerationWorkIndex) {
+    if (this.ids.size !== other.ids.size || this.idsByFilename.size !== other.idsByFilename.size) return false
+    for (const id of this.ids) if (!other.ids.has(id)) return false
+    for (const [filename, id] of this.idsByFilename) if (other.idsByFilename.get(filename) !== id) return false
+    return true
+  }
+
+  codeFor = (job: Readonly<GenerationTask>) => {
+    if (!job.result) return undefined
+    const id = job.workAssetId
+      ? (this.ids.has(job.workAssetId) ? job.workAssetId : undefined)
+      : this.idsByFilename.get(job.result.filename)
+    if (id === undefined || id === null) return undefined
+    const code = this.codes.get(id) ?? workCode(id)
+    this.codes.set(id, code)
+    return code
   }
 }
 

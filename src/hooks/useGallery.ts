@@ -64,12 +64,11 @@ export function useGallery(initialQuery: GalleryQuery = {}) {
     return result
   }, [store])
   const loadImages = useCallback(() => store.reload(), [store])
-  const replaceImage = useCallback((image: GalleryImage) => {
-    if (image.deletedAt) {
-      store.remove(image.id)
-      void store.refreshTrashCount()
-    } else store.replace(image)
+  const replaceImages = useCallback((images: readonly GalleryImage[]) => {
+    store.replaceMany(images)
+    if (images.some(image => image.deletedAt)) void store.refreshTrashCount()
   }, [store])
+  const replaceImage = useCallback((image: GalleryImage) => replaceImages([image]), [replaceImages])
   const addImage = store.add
 
   return {
@@ -93,5 +92,6 @@ export function useGallery(initialQuery: GalleryQuery = {}) {
     removeImage,
     addImage,
     replaceImage,
+    replaceImages,
   }
 }

@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import request from 'supertest'
+import sharp from 'sharp'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createApp } from '../../server/app'
@@ -216,14 +217,16 @@ it('does not leave files when finalizing a reference upload fails', async () => 
   }
 })
 
-it('does not leave files if the write coordinator fails before running the handler', async () => {
+it('does not leave prepared files if the write coordinator rejects publication', async () => {
   const app = createLocalSecurityApp()
+  const image = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } }).jpeg().toBuffer()
   const lock = vi.spyOn(GalleryWriteCoordinator.prototype, 'run')
     .mockRejectedValueOnce(new Error('write lock failure'))
   try {
     await request(app).post('/api/images')
-      .attach('image', Buffer.from('test bytes'), 'file.jpg')
+      .attach('image', image, 'file.jpg')
       .expect(500)
+    expect(lock).toHaveBeenCalledTimes(1)
     expectNoUploadedFiles()
   } finally {
     lock.mockRestore()

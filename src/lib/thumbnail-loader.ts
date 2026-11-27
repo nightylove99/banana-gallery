@@ -200,15 +200,27 @@ export class ThumbnailLoader {
     try {
       const entry = await Promise.race([job.promise,aborted]); this.check()
       if (signal?.aborted) throw abortError()
-      entry.refs++; entry.used=this.now()
-      let released=false
-      return { url:entry.url, size:entry.size, release:()=>{
-        if (released) return
-        released=true; entry.refs--
-        if (this.memory.get(entry.key)!==entry) this.revoke(entry)
-        this.trimMemory()
-      } }
+      return this.lease(entry)
     } finally { signal?.removeEventListener('abort',cancel); job.consumers.delete(consumer) }
+  }
+
+  /** A detail placeholder must not compete for bandwidth with the original. */
+  acquireMemory(filename: string, version: string): ThumbnailLease | undefined {
+    if (this.stopped) return
+    const request = { filename, version, size: 'standard', priority: 'foreground' } as const
+    const entry = this.memoryEntry(this.key(request)) ?? this.memoryEntry(this.key({ ...request, size: 'preview' }))
+    if (entry) return this.lease(entry)
+  }
+
+  private lease(entry: Entry): ThumbnailLease {
+    entry.refs++; entry.used=this.now()
+    let released=false
+    return { url:entry.url, size:entry.size, release:()=>{
+      if (released) return
+      released=true; entry.refs--
+      if (this.memory.get(entry.key)!==entry) this.revoke(entry)
+      this.trimMemory()
+    } }
   }
 
   private pump() {

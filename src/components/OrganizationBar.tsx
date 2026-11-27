@@ -22,10 +22,10 @@ interface Props {
   onSelected: Dispatch<SetStateAction<Map<string, number>>>
   selecting: boolean
   onSelecting: (value: boolean) => void
-  onChanged: (image: GalleryImage) => void
+  onChanged: (images: GalleryImage[]) => void
   groups: ResultGroup[]
   groupId: string
-  reloadGroups: () => Promise<void>
+  reloadGroups: (options?: { afterWrite?: boolean }) => Promise<void>
 }
 
 interface BatchNotice {
@@ -90,25 +90,33 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
   const execute = (action: BatchAction, retry?: BatchResult[]) => run(async isCurrent => {
     const targets = [...selected].map(([id, version]) => ({ id, version }))
     const refreshFailures: BatchResult[] = []
+    const changed = new Map<string, GalleryImage>()
     if (retry) {
       targets.length = 0
       for (const { id } of retry) {
         try {
           const image = await fetchImage(id, 'no-store')
-          onChanged(image)
+          changed.set(id, image)
           targets.push({ id, version: image.version || 0 })
         } catch (error) {
           refreshFailures.push({ id, ok: false, error: errorMessage(error, '无法读取条目') })
         }
       }
     }
-    const { results } = targets.length ? await batchUpdate(targets, action) : { results: [] }
-    const successful = new Set(results.filter(result => result.ok).map(result => result.id))
-    for (const result of results) {
-      if (!result.ok || !result.image) continue
-      const workCode = result.image.workCode ?? selectedById.get(result.id)?.workCode
-      onChanged(result.image.assetType === 'work' && workCode ? { ...result.image, workCode } : result.image)
+    let results: BatchResult[] = []
+    try {
+      if (targets.length) ({ results } = await batchUpdate(targets, action))
+      for (const result of results) {
+        if (!result.ok || !result.image) continue
+        const workCode = result.image.workCode ?? changed.get(result.id)?.workCode ?? selectedById.get(result.id)?.workCode
+        const image = result.image.assetType === 'work' && workCode ? { ...result.image, workCode } : result.image
+        changed.set(result.id, image)
+      }
+    } finally {
+      // Keep successfully refreshed retry items even if submitting the batch fails.
+      if (changed.size) onChanged([...changed.values()])
     }
+    const successful = new Set(results.filter(result => result.ok).map(result => result.id))
     if (!isCurrent()) return
     onSelected(previous => {
       const next = new Map(previous)
@@ -127,7 +135,7 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
   const removeFromCollection = (current: ResultGroup) => run(async isCurrent => {
     await updateGroup(current, { imageIds: current.imageIds.filter(id => !selected.has(id)) })
     if (isCurrent()) onSelected(previous => new Map([...previous].filter(([id]) => !selected.has(id))))
-    await reloadGroups()
+    await reloadGroups({ afterWrite: true })
     toast.success('已移出当前收藏夹')
   }, '更新收藏夹失败')
 
@@ -240,7 +248,7 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
     />}
     {modal === 'naming' && <NamingSuggestionsModal images={selectedImages} onClose={() => setModal(null)} returnFocus={() => moreButton.current?.focus()}
       onChanged={image => {
-        onChanged(image)
+        onChanged([image])
         onSelected(previous => {
           const next = new Map(previous)
           if (previous.has(image.id)) next.set(image.id, image.version || 0)

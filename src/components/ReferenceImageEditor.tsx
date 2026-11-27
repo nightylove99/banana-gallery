@@ -140,7 +140,7 @@ export function ReferenceImageEditor({ image, ref, onSaved, onPreview }: Props) 
               move(draft.findIndex(ref => ref.key === draggedKey.current), index)
               draggedKey.current = null
             }}>
-            <ReferenceImageThumbnail src={item.url} index={index} onPreview={onPreview} />
+            <ReferenceImageThumbnail src={item.url} thumbnailSrc={typeof item.value === 'string' ? item.url + '?thumbnail=true' : undefined} index={index} onPreview={onPreview} />
             {editing ? <input aria-label={`编辑参考图 ${index+1} 用途`} value={item.note || ''} maxLength={500} onChange={event => setDraft(items => items.map(ref => ref.key === item.key ? {...ref,note:event.target.value} : ref))} placeholder="用途备注" className="mt-1 w-full rounded bg-zinc-900 p-1 text-xs"/> : <ReferenceImageNote note={item.note} />}
             {editing && <div className="mt-1 space-y-0.5">
               <div className="flex justify-between">

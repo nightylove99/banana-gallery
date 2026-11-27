@@ -18,7 +18,7 @@ import { getEmptyState, getHeaderTitle } from '@/lib/gallery-view'
 import { assetTitle, galleryQueryFromParams, galleryQueryToParams, type GalleryQuery } from '@/lib/gallery-query'
 import type { GalleryAssetType, GalleryImage, PersonalPreferences, ViewFilter } from '@/types'
 import { toast } from 'sonner'
-import { createRecipeFromImage, fetchImage, restoreImage, imageAssetUrl } from '@/api'
+import { createRecipeFromImage, fetchImage, restoreImage } from '@/api'
 function readPreference<T>(key: string, fallback: T): T { try { const raw = window.localStorage.getItem(key); return raw ? JSON.parse(raw) : fallback } catch { return fallback } }
 function writePreference(key: string, value: unknown) { try { window.localStorage.setItem(key, JSON.stringify(value)) } catch { /* Preference failure does not block gallery use. */ } }
 export default function GalleryPage() {
@@ -242,12 +242,6 @@ export default function GalleryPage() {
   }
   const deleteCard = (id: string) => runCardAction(`delete:${id}`, () => removeWithUndo(id), '移入回收站失败，请重试')
   const selectedIndex = visibleImages.findIndex(image => image.id === selectedImage?.id)
-  useEffect(() => {
-    if (!selectedImage) return
-    const neighbors = [visibleImages[selectedIndex-1], visibleImages[selectedIndex+1]].filter(Boolean)
-    const preloads = neighbors.map(image => { const preload=new Image(); preload.src=imageAssetUrl(image.filename); return preload })
-    return () => { for (const preload of preloads) preload.src='' }
-  }, [selectedImage, selectedIndex, visibleImages])
   const emptyState = getEmptyState(gallery.assetType, gallery.filter)
   const selectionMode = selecting || selected.size > 0
   const singleSelected = selected.size === 1 ? gallery.allImages.find(image => selected.has(image.id)) : null
@@ -343,7 +337,7 @@ export default function GalleryPage() {
         selected={selected} onSelected={setSelected} selecting={selecting} onSelecting={value => {
           if (!value) restoreSelectionFocus.current = true
           setSelecting(value)
-        }} onChanged={gallery.replaceImage} groups={groups.filter(group => (group.assetType || 'recipe') === gallery.assetType)}
+        }} onChanged={gallery.replaceImages} groups={groups.filter(group => (group.assetType || 'recipe') === gallery.assetType)}
         groupId={gallery.query.groupId || ''} reloadGroups={reloadGroups} />
       <div ref={scrollContainer} className={`flex-1 overflow-y-auto ${selecting || selected.size > 0 ? 'pb-[calc(5.25rem+max(0.75rem,env(safe-area-inset-bottom)))] sm:pb-[calc(3.25rem+max(0.75rem,env(safe-area-inset-bottom)))]' : ''}`} onScroll={() => { if (!selectedImage) capturePosition() }}>
         {gallery.query.groupId && !activeGroup && !groupsLoading && !groupsError && <button onClick={openOverview} className="m-5 rounded-lg border border-zinc-700 px-3 py-2 text-sm text-zinc-200">返回概览</button>}

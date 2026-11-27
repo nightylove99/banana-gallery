@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { SessionProvider } from '../../src/auth/useSession'
@@ -9,6 +9,8 @@ import { RequireAuth } from '../../src/auth/RequireAuth'
 import GalleryPage from '../../src/pages/GalleryPage'
 import TrashPage from '../../src/pages/TrashPage'
 import type { GalleryImage } from '../../src/types'
+import type { GalleryAnchor } from '../../src/components/GalleryGrid'
+import { useGalleryPosition } from '../../src/hooks/useGalleryPosition'
 const prefix = 'banana-gallery-view:["positions","positions"]'
 const query = 'view=all&assetType=recipe'
 const images: GalleryImage[] = Array.from({length:240},(_,i)=>({id:String(i),filename:`${i}.png`,prompt:`image ${i}`,referenceImages:[],tags:[],favorited:false,assetType:'recipe',createdAt:new Date(Date.parse('2026-11-04')-i*1000).toISOString(),width:100,height:150}))
@@ -24,8 +26,10 @@ beforeEach(()=>{
     const container=this.closest('[data-gallery-grid]')?.parentElement
     let top=0
     if(this.dataset.assetId || this.dataset.collectionId){
-      const siblings=Array.from(this.parentElement!.children)
-      top=parseFloat(this.parentElement!.style.top)+Math.floor(siblings.indexOf(this)/4)*358.5-(container?.scrollTop||0)
+      const card = this.dataset.assetId ? this.parentElement! : this
+      const rows = card.parentElement!
+      const siblings = Array.from(rows.children)
+      top=parseFloat(rows.style.top)+Math.floor(siblings.indexOf(card)/4)*358.5-(container?.scrollTop||0)
     }
     return {top,bottom:top+351,left:0,right:1000,width:1000,height:351,x:0,y:top,toJSON:()=>({})} as DOMRect
   })
@@ -43,6 +47,51 @@ beforeEach(()=>{
   })
 })
 afterEach(()=>{cleanup();vi.unstubAllGlobals();vi.restoreAllMocks()})
+it('writes only the latest anchor after scrolling settles, and flushes on lifecycle events', () => {
+  vi.useFakeTimers()
+  try {
+    const frames: FrameRequestCallback[] = []
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+      frames.push(callback)
+      return frames.length
+    })
+    const write = vi.spyOn(window.localStorage, 'setItem')
+    let anchor: GalleryAnchor = { id: 'first', offset: 0 }
+    const grid = { current: { getAnchor: () => anchor, restoreAnchor: () => true, scrollToImage: () => true } }
+    const container = { current: document.createElement('div') }
+    const view = renderHook(() => useGalleryPosition({ storageKey: 'test', query, ready: true, content: images, grid, container }))
+    act(() => frames.shift()!(0))
+    for (let offset = 1; offset <= 3; offset++) {
+      anchor = { id: 'first', offset }
+      act(() => view.result.current.capture())
+      act(() => vi.advanceTimersByTime(200))
+      expect(write).not.toHaveBeenCalled()
+    }
+    act(() => vi.advanceTimersByTime(50))
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(write).toHaveBeenLastCalledWith('test:position:' + query, JSON.stringify(anchor))
+
+    anchor = { id: 'pagehide', offset: 0 }
+    act(() => view.result.current.capture())
+    window.dispatchEvent(new Event('pagehide'))
+    expect(write).toHaveBeenLastCalledWith('test:position:' + query, JSON.stringify(anchor))
+
+    anchor = { id: 'hidden', offset: 0 }
+    act(() => view.result.current.capture())
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(write).toHaveBeenLastCalledWith('test:position:' + query, JSON.stringify(anchor))
+
+    anchor = { id: 'unmount', offset: 0 }
+    act(() => view.result.current.capture())
+    view.unmount()
+    expect(write).toHaveBeenLastCalledWith('test:position:' + query, JSON.stringify(anchor))
+    vi.runOnlyPendingTimers()
+    expect(write).toHaveBeenCalledTimes(4)
+  } finally {
+    vi.useRealTimers()
+  }
+})
 function Probe(){return <span data-testid="url">{useLocation().search}</span>}
 function mount(search=query){return render(<MemoryRouter initialEntries={['/?'+search]}><SessionProvider><RequireAuth><GalleryProvider><GalleryPage/><Probe/></GalleryProvider></RequireAuth></SessionProvider></MemoryRouter>)}
 it('waits for remaining pages before restoring an anchor near a partial page boundary',async()=>{
@@ -58,7 +107,7 @@ it('waits for remaining pages before restoring an anchor near a partial page bou
   await act(async()=>{nextPage!()})
   await waitFor(()=>expect(container.scrollTop).toBe(20+29*358.5))
 })
-it('remembers a scroll immediately and restores independent positions after changing collections',async()=>{
+it('flushes a pending anchor when changing collections and restores its independent position',async()=>{
   const view=mount('view=all&group=earth&assetType=recipe')
   await screen.findByRole('button',{name:'管理收藏夹'})
   await waitFor(()=>expect(view.container.querySelector('#asset-0')).toBeTruthy())
@@ -66,12 +115,34 @@ it('remembers a scroll immediately and restores independent positions after chan
   const c=view.container.querySelector('[data-gallery-grid]')!.parentElement!
   act(()=>{c.scrollTop=358.50;fireEvent.scroll(c)})
   const key=prefix+':position:view=all&group=earth&assetType=recipe'
-  expect(JSON.parse(values.get(key)||'null')).toMatchObject({id:expect.any(String)})
-  const saved=JSON.parse(values.get(key)!)
+  expect(values.has(key)).toBe(false)
   await userEvent.setup().click(screen.getByRole('button',{name:/^全部配方\s*240$/}))
   await waitFor(()=>expect(c.scrollTop).toBe(0))
+  const saved=JSON.parse(values.get(key)!)
+  expect(saved).toMatchObject({id:expect.any(String)})
   await userEvent.setup().click(screen.getByRole('button',{name:/^地球\s*240$/}))
   await waitFor(()=>expect(c.scrollTop).toBe(20+Math.floor(Number(saved.id)/4)*358.5-saved.offset))
+})
+
+it('returns keyboard focus and the previous offset to a virtualized card after closing detail', async () => {
+  const view = mount()
+  const user = userEvent.setup()
+  await waitFor(() => expect(view.container.querySelector('#asset-0')).toBeTruthy())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  const container = view.container.querySelector('[data-gallery-grid]')!.parentElement!
+  const position = 20 + 30 * 358.5 - 65
+  act(() => { container.scrollTop = position; fireEvent.scroll(container) })
+  const card = await screen.findByRole('button', { name: '打开 image 120' })
+  card.focus()
+  await user.keyboard('{Enter}')
+  await screen.findByRole('button', { name: '关闭详情' })
+
+  act(() => { container.scrollTop = 0; fireEvent.scroll(container) })
+  await waitFor(() => expect(view.container.querySelector('#asset-120')).toBeNull())
+  await user.keyboard('{Escape}')
+
+  await waitFor(() => expect(document.activeElement?.id).toBe('asset-120'))
+  expect(container.scrollTop).toBe(position)
 })
 
 function Back() {
@@ -95,10 +166,11 @@ it.each(['sidebar', 'back'])('restores the filtered gallery and scroll anchor af
   const getScroller = () => view.container.querySelector('[data-gallery-grid]')?.parentElement
   const scroller = getScroller()!
   act(() => { scroller.scrollTop = 358.5; fireEvent.scroll(scroller) })
-  const saved = JSON.parse(values.get(prefix + ':position:' + search) || 'null')
-  expect(saved).toMatchObject({ id: expect.any(String) })
+  expect(values.has(prefix + ':position:' + search)).toBe(false)
   await user.click(trash)
   await screen.findByRole('heading', { name: '回收站' })
+  const saved = JSON.parse(values.get(prefix + ':position:' + search) || 'null')
+  expect(saved).toMatchObject({ id: expect.any(String) })
   await user.click(screen.getByRole('button', { name: method === 'sidebar' ? /^配方\s*240$/ : '浏览器返回' }))
   await screen.findByRole('button', { name: '管理收藏夹' })
   expect(screen.getByTestId('url').textContent).toBe('?' + search)

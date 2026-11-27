@@ -26,6 +26,12 @@ interface Snapshot {
 
 type TaskSnapshot = ReturnType<typeof parseGenerationTaskIndex> & { signature: string }
 
+interface ReadOnlyGallerySnapshot {
+  galleryRevision: string
+  images: readonly Readonly<GalleryImage>[]
+  resources: ReadOnlyGalleryResources
+}
+
 function signatureFor(stat: fs.BigIntStats): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
 }
@@ -88,7 +94,15 @@ export class JsonGalleryRepository implements GalleryRepository {
   }
 
   snapshotRevision(): string {
-    return `${fileSignature(this.dataFile)}/${fileSignature(this.taskFile, false)}`
+    return `${this.galleryRevision()}/${this.taskRevision()}`
+  }
+
+  galleryRevision(): string {
+    return fileSignature(this.dataFile)
+  }
+
+  taskRevision(): string {
+    return fileSignature(this.taskFile, false)
   }
 
   async listImages(scope?: GalleryScope): Promise<GalleryImage[]> {
@@ -151,11 +165,24 @@ export class JsonGalleryRepository implements GalleryRepository {
   }
 
   /** Borrowed read-only data for internal projections. Never mutate nested records. */
-  readOnlySnapshot(): { revision: string; images: readonly Readonly<GalleryImage>[]; resources: ReadOnlyGalleryResources } {
+  readOnlyGallerySnapshot(): ReadOnlyGallerySnapshot {
+    const main = this.readMainIndex()
+    return {
+      galleryRevision: main.signature,
+      images: main.images,
+      resources: main.galleryResources,
+    }
+  }
+
+  /** Borrowed read-only data spanning both indexes, including inline legacy tasks. */
+  readOnlySnapshot(): ReadOnlyGallerySnapshot & { revision: string; taskRevision: string } {
     const main = this.readMainIndex()
     const taskIndex = this.readTaskIndex()
+    const taskRevision = taskIndex?.signature ?? 'missing'
     return {
-      revision: `${main.signature}/${taskIndex?.signature ?? 'missing'}`,
+      revision: `${main.signature}/${taskRevision}`,
+      galleryRevision: main.signature,
+      taskRevision,
       images: main.images,
       resources: { ...main.galleryResources, ...(taskIndex?.tasks ?? main.legacyTasks) },
     }
@@ -166,7 +193,7 @@ export class JsonGalleryRepository implements GalleryRepository {
   }
 
   private readMainIndex(): Snapshot {
-    const signature = fileSignature(this.dataFile)
+    const signature = this.galleryRevision()
     if (this.snapshot?.signature === signature) return this.snapshot
     this.snapshot = undefined
     this.legacyPermissions = undefined
@@ -175,7 +202,7 @@ export class JsonGalleryRepository implements GalleryRepository {
   }
 
   private readTaskIndex(): TaskSnapshot | undefined {
-    const signature = fileSignature(this.taskFile, false)
+    const signature = this.taskRevision()
     if (this.taskSnapshot?.signature === signature) return this.taskSnapshot
     this.taskSnapshot = undefined
     if (signature === 'missing') return

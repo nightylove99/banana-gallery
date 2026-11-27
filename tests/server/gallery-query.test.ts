@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import type { GalleryImage } from '../../src/types'
 const image = (id: string, extra: Partial<GalleryImage> = {}): GalleryImage => ({ id, filename: `${id}.png`, prompt: 'LONG English prompt 夕阳', referenceImages: [], tags: ['风景', 'gemini-web'], assetType: 'recipe', createdAt: '2026-09-11T00:00:00Z', favorited: false, width: 1, height: 1, ...extra })
 it('searches complete prompt and common or legacy title/notes with case insensitive AND terms', async () => {
@@ -22,4 +22,18 @@ it('can sort oldest or recently updated without promoting pinned rows', async ()
  for (const sort of ['oldest', 'updated'] as const) {
    expect(filterGalleryImages(rows, {pinFirst:false, sort}).map(row=>row.id)).toEqual(['a','p'])
  }
+})
+
+it('avoids reading search text without terms and parses each eligible sort timestamp once', async () => {
+  const { filterGalleryImages } = await import('../../src/lib/gallery-query')
+  const rows = Array.from({ length: 12 }, (_, i) => image(String(i), { updatedAt: `2027-01-${String(i + 1).padStart(2, '0')}` }))
+  const readPrompt = vi.fn(() => 'searchable prompt')
+  Object.defineProperty(rows[0], 'prompt', { get: readPrompt })
+  const parse = vi.spyOn(Date, 'parse')
+  try {
+    const result = filterGalleryImages(rows, { q: ' \t ', sort: 'updated' })
+    expect(result.map(row => row.id)).toEqual(rows.map(row => row.id).reverse())
+    expect(readPrompt).not.toHaveBeenCalled()
+    expect(parse).toHaveBeenCalledTimes(rows.length)
+  } finally { parse.mockRestore() }
 })

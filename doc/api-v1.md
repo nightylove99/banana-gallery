@@ -64,3 +64,5 @@ Error bodies are `{error, code?}`. Use HTTP status and `code`, not the human-rea
 | `500` / `503` | Write not confirmed, internal error, or service/channel temporarily unavailable. |
 
 After a timeout or missing submission receipt, check `GET /tasks/by-key/:key` first. If a retry is needed, reuse the same key and exact input. Never create a new key to work around an uncertain result.
+
+Use the individual receipt endpoints to monitor a known task. The key lookup can still report a retained deleted receipt; lookup by ID does not expose it. Use the paginated list only to discover or filter tasks.

@@ -144,3 +144,17 @@ it('does not scan Cache Storage or rewrite WebP on repeated memory hits', async 
     expect(disk.put).not.toHaveBeenCalled()
   } finally { await loader.dispose() }
 })
+
+it('leases an existing detail placeholder without fetching uncached media', async () => {
+  const { ThumbnailLoader } = await moduleUnderTest(), fetcher = vi.fn(async () => png())
+  const loader = new ThumbnailLoader('detail', { storage: null, fetch: fetcher })
+  expect(loader.acquireMemory(image.filename, image.version)).toBeUndefined()
+  const preview = await loader.acquire({ ...image, size: 'preview' })
+  preview.release()
+  const placeholder = loader.acquireMemory(image.filename, image.version)
+  expect(placeholder?.url).toBe(preview.url)
+  expect(loader.acquireMemory(image.filename, 'different')).toBeUndefined()
+  expect(fetcher).toHaveBeenCalledTimes(1)
+  placeholder?.release()
+  await loader.dispose()
+})

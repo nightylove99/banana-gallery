@@ -23,11 +23,14 @@ interface ThumbnailJob {
 interface ThumbnailCacheOptions {
  concurrency?:number
  maxBytes?:number
+ evictionDelayMs?:number
  encode?:(source:string,target:string,size:ThumbnailSize)=>Promise<void>
 }
 
 const DEFAULT_MAX_BYTES = 512 * 1024 * 1024
-const EVICTION_DELAY_MS = 500
+const EVICTION_DELAY_MS = 30_000
+const ACCESS_TOUCH_INTERVAL_MS = 60_000
+const MAX_RECENT_TOUCHES = 4096
 
 /** Rebuildable disk cache with foreground-first, bounded thumbnail encoding. */
 export class ThumbnailCache {
@@ -37,6 +40,8 @@ export class ThumbnailCache {
  private readonly directory:string
  private readonly concurrency:number
  private readonly maxBytes:number
+ private readonly evictionDelayMs:number
+ private readonly recentTouches = new Map<string, number>()
  private evictionTimer?: ReturnType<typeof setTimeout>
  private evicting = false
  private evictionRequested = false
@@ -47,6 +52,7 @@ export class ThumbnailCache {
   this.concurrency=Math.max(1,options.concurrency??2)
   this.maxBytes = options.maxBytes !== undefined && Number.isSafeInteger(options.maxBytes) && options.maxBytes >= 0
    ? options.maxBytes : DEFAULT_MAX_BYTES
+  this.evictionDelayMs = options.evictionDelayMs ?? EVICTION_DELAY_MS
   this.encode=options.encode??(async(source,target,size)=>{
    const preview=size==='preview'
    await sharp(await readSharpInput(source),{limitInputPixels:100_000_000}).rotate().resize({width:preview?96:480,height:preview?144:720,fit:'inside',withoutEnlargement:true}).webp({quality:preview?50:75}).toFile(target)
@@ -54,24 +60,38 @@ export class ThumbnailCache {
   this.scheduleEviction()
  }
 
- async get(source:string,size:ThumbnailSize='standard'):Promise<string>{return this.request(source,'foreground',size)}
+ async get(source:string,size:ThumbnailSize='standard',version?:string):Promise<string>{return this.request(source,'foreground',size,version)}
  async warm(source:string,size:ThumbnailSize='standard'):Promise<string>{return this.request(source,'background',size)}
 
- private async request(source:string,priority:ThumbnailPriority,size:ThumbnailSize):Promise<string>{
-  const revision=await thumbnailVersion(source)
+ private async request(source:string,priority:ThumbnailPriority,size:ThumbnailSize,version?:string):Promise<string>{
+  const revision=version ?? await thumbnailVersion(source)
   const key=createHash('sha256').update(`${source}:${revision}:${size==='preview'?'96:webp:50':'480:webp:75'}:v2`).digest('hex')
   const target=path.join(this.directory,`${key}.webp`)
   try {
-   if (priority === 'foreground') {
-    // Track user-visible hits explicitly: filesystem atime can be disabled or coarse.
-    const now = new Date()
-    await fs.utimes(target, now, now)
+   const now = Date.now()
+   const lastTouch = this.recentTouches.get(key)
+   if (priority === 'foreground' && (lastTouch === undefined || now - lastTouch >= ACCESS_TOUCH_INTERVAL_MS)) {
+    // Reserve the touch before awaiting so concurrent hits also share it.
+    this.recentTouches.delete(key)
+    this.recentTouches.set(key, now)
+    if (this.recentTouches.size > MAX_RECENT_TOUCHES) {
+     const oldest = this.recentTouches.keys().next().value
+     if (oldest !== undefined) this.recentTouches.delete(oldest)
+    }
+    try {
+     const time = new Date(now)
+     await fs.utimes(target, time, time)
+    } catch (error) {
+     if (this.recentTouches.get(key) === now) this.recentTouches.delete(key)
+     throw error
+    }
    } else {
     await fs.access(target)
    }
    return target
   } catch (error) {
    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+   this.recentTouches.delete(key)
   }
   const existing=this.pending.get(key)
   if(existing){
@@ -130,7 +150,7 @@ export class ThumbnailCache {
     this.evicting = false
     if (this.evictionRequested) this.scheduleEviction()
    })
-  }, EVICTION_DELAY_MS).unref()
+  }, this.evictionDelayMs).unref()
  }
 
  private async evict() {

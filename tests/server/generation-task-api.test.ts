@@ -6,6 +6,8 @@ import request from 'supertest'
 import {afterEach,expect,it,vi} from 'vitest'
 import {createApp} from '../../server/app'
 import {GenerationTaskQueue} from '../../server/generation/task-queue'
+import * as taskQuery from '../../server/generation/task-query'
+import {GalleryPaginationCache} from '../../server/gallery/pagination'
 import { createOpenAICompatibleRuntimeProvider } from '../../server/ai/openai-compatible-runtime'
 import { loadAppEnv } from '../../server/config/env'
 import type {ImageGenerationProvider} from '../../server/ai/image-generation-provider'
@@ -604,6 +606,100 @@ it('checks unchanged gallery state without per-file stats and notices an externa
  expect((await api.get('/api/gallery/state').expect(200)).body).toMatchObject({count:0,trashCount:1})
  await api.post('/api/trash/source/restore').expect(200)
  expect((await api.get('/api/gallery/state').expect(200)).body).toMatchObject({count:1,trashCount:0})
+})
+
+it('does not invalidate gallery state and pagination on a standalone task write', async () => {
+ const fx = fixture({ generateImage: vi.fn() })
+ const api = request(fx.app)
+ const route = '/api/images?limit=1&fields=summary'
+ const gallery = await api.get('/api/gallery/state').expect(200)
+ const page = await api.get(route).expect(200)
+ const stat = vi.spyOn(fs.promises, 'stat')
+ const galleryPages = vi.spyOn(GalleryPaginationCache.prototype, 'page')
+ try {
+  const repository = new JsonGalleryRepository(path.join(fx.root, 'gallery-data.json'))
+  await api.get(route).expect(200)
+  await repository.saveResources({ generationTasks: [storedJob('new', 'completed')] })
+  expect((await api.get('/api/gallery/state').expect(200)).body).toEqual(gallery.body)
+  expect((await api.get(route).expect(200)).body).toEqual(page.body)
+  expect(galleryPages.mock.calls[1][0]).toBe(galleryPages.mock.calls[0][0])
+  expect(stat.mock.calls.some(([file]) => file === path.join(fx.root, 'images', 'source.png'))).toBe(false)
+ } finally {
+  stat.mockRestore()
+  galleryPages.mockRestore()
+ }
+})
+
+it.each(['standalone', 'legacy'])('reuses limited %s history when only the work metadata or live execution changes', async storage => {
+ const fx = fixture({ generateImage: vi.fn() })
+ const repository = new JsonGalleryRepository(path.join(fx.root, 'gallery-data.json'))
+ const [source] = await repository.listImages()
+ await repository.saveImages([{ ...source, assetType: 'work' }])
+ const jobs = [storedJob('linked', 'completed', {
+  workAssetId: source.id, result: { ...input, filename: source.filename, width: 1, height: 1 },
+ })]
+ if (storage === 'standalone') await repository.saveResources({ generationTasks: jobs })
+ else seedHistory(fx, jobs)
+ const api = request(fx.app)
+ const route = '/api/generation-tasks?limit=60'
+ const first = await api.get(route).expect(200)
+ expect(first.body.tasks[0].workCode).toMatch(/^#/)
+ await api.patch('/api/images/source').send({ favorited: true }).expect(200)
+ const limited = vi.spyOn(taskQuery, 'limitGenerationHistory')
+ const stringify = vi.spyOn(JSON, 'stringify')
+ const executing = vi.spyOn(GenerationTaskQueue.prototype, 'isExecuting').mockReturnValue(false)
+ try {
+  await api.get(route).set('Cache-Control', 'no-cache').set('If-None-Match', first.headers.etag).expect(304)
+  expect(limited).not.toHaveBeenCalled()
+  expect(stringify.mock.calls.some(([value]) => value?.tasks?.[0]?.id === 'linked')).toBe(false)
+  executing.mockReturnValue(true)
+  const running = await api.get(route).set('If-None-Match', first.headers.etag).expect(200)
+  expect(running.body.tasks[0].executing).toBe(true)
+  expect(limited).not.toHaveBeenCalled()
+  await api.delete('/api/images/source').expect(200)
+  const lostWork = await api.get(route).set('If-None-Match', running.headers.etag).expect(200)
+  expect(lostWork.body.tasks[0].workCode).toBeUndefined()
+  expect(limited).not.toHaveBeenCalled()
+ } finally {
+  limited.mockRestore()
+  stringify.mockRestore()
+  executing.mockRestore()
+ }
+})
+
+it('reads a linked task by id or key without cloning history or gallery records', async () => {
+ const fx = fixture({ generateImage: vi.fn() })
+ const repository = new JsonGalleryRepository(path.join(fx.root, 'gallery-data.json'))
+ const [source] = await repository.listImages()
+ await repository.saveImages([{ ...source, assetType: 'work' }])
+ const result = { ...input, filename: source.filename, width: 1, height: 1 }
+ await repository.saveResources({ generationTasks: [
+  storedJob('linked', 'completed', { result }),
+  storedJob('deleted', 'completed', { result, deletedAt: '2026-10-12' }),
+ ] })
+ const list = vi.spyOn(GenerationTaskQueue.prototype, 'list')
+ const listImages = vi.spyOn(JsonGalleryRepository.prototype, 'listImages')
+ const clone = vi.spyOn(globalThis, 'structuredClone')
+ const api = request(fx.app)
+ try {
+  for (const prefix of ['/api/generation-tasks', '/api/v1/tasks']) {
+   const byId = await api.get(`${prefix}/linked`).expect(200)
+   expect(byId.body.workCode).toMatch(/^#/)
+   await api.get(`${prefix}/by-key/linked`).expect(200).expect(({ body }) => expect(body.workCode).toBe(byId.body.workCode))
+   await api.get(`${prefix}/deleted`).expect(404)
+   await api.get(`${prefix}/by-key/deleted`).expect(200).expect(({ body }) => expect(body.deleted).toBe(true))
+  }
+  expect(list).not.toHaveBeenCalled()
+  expect(listImages).not.toHaveBeenCalled()
+  expect(clone.mock.calls.some(([value]) => Array.isArray(value) &&
+   value.some(entry => entry?.id === 'linked' || entry?.id === source.id))).toBe(false)
+  await repository.saveImages([{ ...source, assetType: 'work' }, { ...source, assetType: 'work', id: 'ambiguous' }])
+  await api.get('/api/generation-tasks/linked').expect(200).expect(({ body }) => expect(body.workCode).toBeUndefined())
+ } finally {
+  list.mockRestore()
+  listImages.mockRestore()
+  clone.mockRestore()
+ }
 })
 
 it('does not acknowledge remote cleanup until a failed result receipt write has been retried', async () => {

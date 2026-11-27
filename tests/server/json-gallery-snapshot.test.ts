@@ -23,6 +23,21 @@ it('reads an unchanged index once across gallery and resource reads', async () =
   expect(read.mock.calls.filter(args => args[0] === file)).toHaveLength(1)
 })
 
+it('exposes independent physical revisions for the gallery and the task index', async () => {
+  const { repository } = fixture()
+  const first = repository.readOnlySnapshot()
+  await repository.saveResources({ generationTasks: [] })
+  const afterTask = repository.readOnlySnapshot()
+  expect(afterTask.galleryRevision).toBe(first.galleryRevision)
+  expect(afterTask.taskRevision).not.toBe(first.taskRevision)
+  expect(afterTask.revision).not.toBe(first.revision)
+  await repository.saveImages([{ ...image, favorited: true }])
+  const afterGallery = repository.readOnlySnapshot()
+  expect(afterGallery.galleryRevision).not.toBe(afterTask.galleryRevision)
+  expect(afterGallery.taskRevision).toBe(afterTask.taskRevision)
+  expect(afterGallery.revision).toBe(repository.snapshotRevision())
+})
+
 it('uses a permission index and never exposes the cached mutable snapshot', async () => {
   const { repository } = fixture()
   expect(typeof repository.hasAssetAccess).toBe('function')

@@ -6,6 +6,24 @@ interface GalleryLoader {
   load: typeof fetchGalleryPages
   state: (signal?: AbortSignal) => Promise<GalleryStateResponse | null>
 }
+
+const FOREGROUND_REFRESH_WINDOW_MS = 250
+
+// Gallery responses are JSON records; compare nested values as well as metadata
+// so new fields cannot be missed, without allocating serialized copies of the library.
+function sameGalleryValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length &&
+      left.every((value, index) => sameGalleryValue(value, right[index]))
+  }
+  const leftFields = left as Record<string, unknown>
+  const rightFields = right as Record<string, unknown>
+  return Object.keys(leftFields).every(key => sameGalleryValue(leftFields[key], rightFields[key])) &&
+    Object.keys(rightFields).every(key => rightFields[key] === undefined || Object.hasOwn(leftFields, key))
+}
+
 export class GalleryStore {
   private state: GalleryState = { groups: [], groupsLoading: true, groupsError: '', allImages: [], loading: true, error: null, pendingImages: null, pendingCount: 0, total: 0, loadingMore: false, stats: null }
   private listeners = new Set<() => void>()
@@ -17,7 +35,9 @@ export class GalleryStore {
   private mutations = new Map<string, { epoch: number; image: GalleryImage | null }>()
   private failures = 0
   private nextCheck = 0
+  private lastForegroundRefresh = -Infinity
   private groupRequest = 0
+  private groupsLoad?: Promise<void>
   private stateRequest = 0
   private queuedCountRefresh?: Promise<void>
   constructor(loader: GalleryLoader = { load: fetchGalleryPages, state: fetchGalleryState }) { this.loader = loader }
@@ -37,6 +57,7 @@ export class GalleryStore {
       this.listeners.delete(listener)
       if (!this.listeners.size) {
         clearInterval(this.timer)
+        this.lastForegroundRefresh = -Infinity
         this.activeLoad?.abort()
         this.activeLoad = undefined
         window.removeEventListener('focus', this.onFocus)
@@ -45,29 +66,45 @@ export class GalleryStore {
       }
     }
   }
-  private onFocus = () => { void this.checkForChanges(true); void this.reloadGroups().catch(() => {}) }
+  private onFocus = () => {
+    const now = Date.now()
+    if (document.visibilityState === 'hidden' || now - this.lastForegroundRefresh < FOREGROUND_REFRESH_WINDOW_MS) return
+    this.lastForegroundRefresh = now
+    void this.checkForChanges(true)
+    void this.reloadGroups().catch(() => {})
+  }
   private onThumbnailVersion = () => { if (!this.activeLoad && !this.state.loadingMore && !this.state.loading) void this.reload().catch(() => {}) }
-  private onVisibility = () => { if (document.visibilityState !== 'hidden') this.onFocus() }
+  private onVisibility = () => {
+    if (document.visibilityState === 'hidden') this.lastForegroundRefresh = -Infinity
+    else this.onFocus()
+  }
   private publish(updates: Partial<GalleryState>) {
     this.state = { ...this.state, ...updates }
-    const currentIds = new Set(this.state.allImages.map(image => image.id))
-    this.state.pendingCount = this.state.pendingImages?.filter(image => !currentIds.has(image.id)).length || 0
+    if (this.state.pendingImages) {
+      const currentIds = new Set(this.state.allImages.map(image => image.id))
+      this.state.pendingCount = this.state.pendingImages.filter(image => !currentIds.has(image.id)).length
+    } else this.state.pendingCount = 0
     for (const listener of this.listeners) listener()
   }
-  reloadGroups = async () => {
+  reloadGroups = ({ afterWrite = false }: { afterWrite?: boolean } = {}) => {
+    // A read started before a confirmed write cannot satisfy its refresh.
+    if (this.groupsLoad && !afterWrite) return this.groupsLoad
     const request = ++this.groupRequest
-    try {
-      const groups = await fetchGroups()
+    this.groupsLoad = fetchGroups().then(groups => {
       if (!Array.isArray(groups)) throw new Error('收藏夹响应无效')
       if (request === this.groupRequest) this.publish({ groups, groupsError: '', groupsLoading: false })
-    } catch (error) {
+    }).catch(error => {
       if (request === this.groupRequest) this.publish({ groupsError: '收藏夹暂时无法读取，请重试', groupsLoading: false })
       throw error
-    }
+    }).finally(() => {
+      if (request === this.groupRequest) this.groupsLoad = undefined
+    })
+    return this.groupsLoad
   }
   setGroups = (update: ResultGroup[] | ((groups: ResultGroup[]) => ResultGroup[])) => {
     // A completed local edit takes precedence over an older collection read.
     this.groupRequest++
+    this.groupsLoad = undefined
     this.publish({ groups: typeof update === 'function' ? update(this.state.groups) : update, groupsLoading: false, groupsError: '' })
   }
   private async readServerState(signal?: AbortSignal) {
@@ -131,14 +168,15 @@ export class GalleryStore {
       const incoming = await this.loader.load(undefined, signal)
       if (signal.aborted || epoch !== this.epoch) return
       this.revision = revision; this.failures = 0; this.nextCheck = 0
-      if (JSON.stringify(incoming) === JSON.stringify(this.state.allImages)) this.publish({ error: null, pendingImages: null, pendingCount: 0 })
-      else {
+      if (incoming.length === this.state.allImages.length && incoming.every((image, index) => sameGalleryValue(image, this.state.allImages[index]))) {
+        if (this.state.error || this.state.pendingImages) this.publish({ error: null, pendingImages: null })
+      } else {
         const currentIds = new Set(this.state.allImages.map(image => image.id))
         const additions = incoming.filter(image => !currentIds.has(image.id))
         // Imports can appear immediately without replacing entries being edited or viewed.
         const allImages = additions.length ? [...additions, ...this.state.allImages] : this.state.allImages
         const incomingById = new Map(incoming.map(image => [image.id, image]))
-        const hasExistingChanges = this.state.allImages.some(image => JSON.stringify(image) !== JSON.stringify(incomingById.get(image.id)))
+        const hasExistingChanges = this.state.allImages.some(image => !sameGalleryValue(image, incomingById.get(image.id)))
         this.publish({ error: null, allImages, total: allImages.length, pendingImages: hasExistingChanges ? incoming : null, pendingCount: 0 })
       }
     } catch (error) {
@@ -152,23 +190,37 @@ export class GalleryStore {
   applyPending = () => {
     if (this.state.pendingImages) this.publish({ allImages: this.state.pendingImages, total: this.state.pendingImages.length, pendingImages: null, pendingCount: 0 })
   }
-  replace = (image: GalleryImage) => {
-    const previous = this.state.allImages.find(item => item.id === image.id)
-    if (image.thumbnailVersion === undefined && previous?.filename === image.filename && previous.thumbnailVersion !== undefined) {
-      image = { ...image, thumbnailVersion: previous.thumbnailVersion }
+  private applyImageChanges(changes: Map<string, GalleryImage | null>) {
+    if (!changes.size) return
+    const allImages: GalleryImage[] = []
+    for (const previous of this.state.allImages) {
+      let replacement = changes.get(previous.id)
+      if (replacement === null) continue
+      if (replacement && replacement.thumbnailVersion === undefined && previous.filename === replacement.filename && previous.thumbnailVersion !== undefined) {
+        replacement = { ...replacement, thumbnailVersion: previous.thumbnailVersion }
+        changes.set(previous.id, replacement)
+      }
+      allImages.push(replacement ?? previous)
     }
-    this.epoch++
-    this.mutations.set(image.id, { epoch: this.epoch, image })
-    this.publish({ allImages: this.state.allImages.map(item => item.id === image.id ? image : item), pendingImages: this.state.pendingImages?.map(item => item.id === image.id ? image : item) || null })
+    const epoch = ++this.epoch
+    for (const [id, image] of changes) this.mutations.set(id, { epoch, image })
+    const pendingImages = this.state.pendingImages?.flatMap(image => {
+      const replacement = changes.get(image.id)
+      return replacement === null ? [] : replacement ?? image
+    }) ?? null
+    this.publish({ allImages, pendingImages })
+  }
+  replace = (image: GalleryImage) => this.replaceMany([image])
+  replaceMany = (images: readonly GalleryImage[]) => {
+    this.applyImageChanges(new Map(images.map(image => [image.id, image.deletedAt ? null : image])))
   }
   add = (image: GalleryImage) => {
     this.epoch++
     this.mutations.set(image.id, { epoch: this.epoch, image })
     this.publish({ allImages: [image, ...this.state.allImages.filter(item => item.id !== image.id)], pendingImages: this.state.pendingImages ? [image, ...this.state.pendingImages.filter(item => item.id !== image.id)] : null })
   }
-  remove = (id: string) => {
-    this.epoch++
-    this.mutations.set(id, { epoch: this.epoch, image: null })
-    this.publish({ allImages: this.state.allImages.filter(image => image.id !== id), pendingImages: this.state.pendingImages?.filter(image => image.id !== id) || null })
+  remove = (id: string) => this.removeMany([id])
+  removeMany = (ids: readonly string[]) => {
+    this.applyImageChanges(new Map(ids.map(id => [id, null])))
   }
 }

@@ -599,14 +599,32 @@ it('历史默认收起，只显示排队等活跃任务', async () => {
  expect(screen.getByText('限流任务')).toBeTruthy()
 })
 
+it.each([
+ ['idle', [completed], false, 12_000],
+ ['queued', [retrying], false, 2_000],
+ ['pending work save', [{...completed, workSavePending:true}], false, 2_000],
+ ['unconfirmed submission', [completed], true, 2_000],
+] as const)('polls generation history at the %s cadence', async (_label, tasks, pendingSubmission, interval) => {
+ vi.useFakeTimers()
+ try {
+  const fetch = vi.fn(async () => Response.json({tasks}))
+  vi.stubGlobal('fetch', fetch)
+  render(<GenerationHistory revision={0} pendingSubmission={pendingSubmission} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}} onSaveRecipe={async()=>{}}/>)
+  await act(async () => { await vi.advanceTimersByTimeAsync(interval - 1) })
+  expect(fetch).toHaveBeenCalledTimes(1)
+  await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+  expect(fetch).toHaveBeenCalledTimes(2)
+ } finally { cleanup();vi.useRealTimers() }
+})
+
 it('轮询使用上次的 ETag，304 后保留已读取的历史', async () => {
  vi.useFakeTimers()
  try {
   const {fetch} = setup([completed])
   fetch.mockResolvedValueOnce(Response.json({tasks:[completed],error:null}, {headers:{ETag:'"tasks-test-0"'}}))
-  await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
   fetch.mockResolvedValueOnce(new Response(null, {status:304}))
-  await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
   expect(fetch).toHaveBeenLastCalledWith('/api/generation-tasks?limit=60', expect.objectContaining({headers:{'If-None-Match':'"tasks-test-0"'}}))
   expect(screen.getByText('已经出图')).toBeTruthy()
   expect(screen.queryByRole('alert')).toBeNull()
@@ -747,7 +765,7 @@ it('aborts a stuck poll on refresh, backs off failures, and refreshes on visibil
   expect(fetch).toHaveBeenCalledTimes(3)
   await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
   expect(fetch).toHaveBeenCalledTimes(4)
-  await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
   expect(fetch).toHaveBeenCalledTimes(5)
  } finally { vi.useRealTimers() }
 })
@@ -813,7 +831,7 @@ it('passes only the recent response as recentTasks on scheduled polls after load
   await act(async () => {})
   expect(onTasks).toHaveBeenLastCalledWith([completed, older], { fullHistory: true })
 
-  await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
   expect(fetch).toHaveBeenCalledTimes(3)
   expect(fetch).toHaveBeenLastCalledWith('/api/generation-tasks?limit=60', expect.anything())
   expect(onTasks).toHaveBeenLastCalledWith([completed, older, latest], { recentTasks: [latest, completed] })

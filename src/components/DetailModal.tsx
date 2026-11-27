@@ -21,6 +21,7 @@ import { ReferenceImagePreview } from './ReferenceImagePreview'
 import { alternateDetailAction, iconAction, mainDetailAction, relatedDetailAction, secondaryAction } from './detail-action-styles'
 import { formatImageGenerationSource } from '@/lib/image-generation-providers'
 import { assetTitle, assetNotes, assetSource, gallerySourceLabel } from '@/lib/gallery-query'
+import { getThumbnailLoader } from '@/lib/thumbnail-loader'
 import type { GalleryImage } from '@/types'
 
 type ZoomImage = {
@@ -371,11 +372,7 @@ export function DetailModal({
                   })
                 }}
               >
-                <img
-                  src={imgSrc}
-                  alt={image.prompt.slice(0, 80)}
-                  className="max-h-full max-w-full object-contain shadow-2xl"
-                />
+                <DetailOriginalImage key={`${imgSrc}:${image.thumbnailVersion ?? ''}`} src={imgSrc} image={image} />
               </button>
             </div>
 
@@ -685,6 +682,42 @@ export function DetailModal({
       </Dialog>
     </>
   )
+}
+
+function DetailOriginalImage({ src, image }: { src: string; image: GalleryImage }) {
+  const [loading, setLoading] = useState(true)
+  const [placeholder, setPlaceholder] = useState<string>()
+  const { filename, thumbnailVersion } = image
+  useEffect(() => {
+    if (!loading || !thumbnailVersion) return
+    const lease = getThumbnailLoader()?.acquireMemory(filename, thumbnailVersion)
+    if (!lease) return
+    let cancelled = false
+    queueMicrotask(() => {
+      if (!cancelled) setPlaceholder(lease.url)
+    })
+    return () => {
+      cancelled = true
+      lease.release()
+    }
+  }, [filename, loading, thumbnailVersion])
+
+  return <>
+    <img
+      src={src}
+      alt={image.prompt.slice(0, 80)}
+      fetchPriority="high"
+      className="max-h-full max-w-full object-contain shadow-2xl"
+      onLoad={() => setLoading(false)}
+      onError={() => setLoading(false)}
+    />
+    {loading && placeholder && <img
+      src={placeholder}
+      alt=""
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+    />}
+  </>
 }
 
 function getZoomImageClass(zoomImage: ZoomImage | null) {

@@ -1,5 +1,5 @@
 import { CopyWorkCodeButton } from './CopyWorkCodeButton'
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { ArrowUpRight, Check, Ellipsis, FolderPlus, Heart, Sparkles, Trash2 } from 'lucide-react'
 import { generateFromAssetHref } from '@/lib/generate-state'
 import { cn } from '@/lib/utils'
@@ -23,12 +23,12 @@ interface ImageCardProps {
   loading?: 'eager' | 'lazy'
   fetchPriority?: 'high' | 'low' | 'auto'
   initiallyLoaded?: boolean
-  onImageLoad?: () => void
+  onImageLoad?: (image: GalleryImage) => void
   preview?: boolean
   prepare?: boolean
 }
 
-export function ImageCard({
+export const ImageCard = memo(function ImageCard({
   image, onOpen, onToggleFavorite, fit = 'cover', selected, onSelect, onAddToCollection,
   onExtractRecipe, onDelete, extracting, deleting, compact, loading = 'lazy',
   fetchPriority = 'auto', initiallyLoaded = false, onImageLoad, preview = false, prepare = true,
@@ -80,7 +80,7 @@ export function ImageCard({
           alt={imageLabel}
           loading={loading}
           fetchPriority={fetchPriority}
-          onLoad={() => { setLoaded(true); onImageLoad?.() }}
+          onLoad={() => { setLoaded(true); onImageLoad?.(image) }}
           onError={() => { setLoadError(true); setLoaded(true) }}
           className={cn(
             'block h-full w-full',
@@ -140,4 +140,4 @@ export function ImageCard({
       </>}
     </div>
   )
-}
+})

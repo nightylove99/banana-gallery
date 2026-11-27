@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import sharp from 'sharp'
 import { expect,it,vi } from 'vitest'
-import { ThumbnailCache } from '../../server/storage/thumbnails'
+import { ThumbnailCache, thumbnailVersion } from '../../server/storage/thumbnails'
 import { createApp } from '../../server/app'
 it('creates cached bounded thumbnails without changing originals and rebuilds missing cache',async()=>{
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'banana-thumbnails-'))
@@ -148,7 +148,7 @@ it('evicts the least recently accessed cache entry when the disk byte budget is 
     const directory = path.join(root, 'cache')
     const sources = ['a', 'b', 'c'].map(name => path.join(root, name + '.png'))
     await Promise.all(sources.map(source => fs.writeFile(source, '1234')))
-    const cache = new ThumbnailCache(directory, { maxBytes: 8, encode: (source, target) => fs.copyFile(source, target) })
+    const cache = new ThumbnailCache(directory, { maxBytes: 8, evictionDelayMs: 30, encode: (source, target) => fs.copyFile(source, target) })
     const a = await cache.get(sources[0])
     const b = await cache.get(sources[1])
     await fs.utimes(a, 1, 1)
@@ -187,6 +187,31 @@ it('leaves an encoder slot free for visible images while warming in the backgrou
   } finally {
     release()
     await Promise.allSettled(jobs)
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+it('reuses an already resolved source revision and throttles foreground cache touches', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'banana-thumbnail-hot-hit-'))
+  const stat = vi.spyOn(fs, 'stat')
+  const touch = vi.spyOn(fs, 'utimes')
+  try {
+    const source = path.join(root, 'original.png')
+    await fs.writeFile(source, 'fixture')
+    const cache = new ThumbnailCache(path.join(root, 'cache'), { encode: (source, target) => fs.copyFile(source, target) })
+    const version = await thumbnailVersion(source)
+    const cached = await cache.get(source, 'standard', version)
+    stat.mockClear()
+    touch.mockClear()
+    await cache.get(source, 'standard', version)
+    await cache.get(source, 'standard', version)
+    expect(stat).not.toHaveBeenCalledWith(source, { bigint: true })
+    expect(touch).toHaveBeenCalledTimes(1)
+    await fs.unlink(cached)
+    expect(await cache.get(source, 'standard', version)).toBe(cached)
+  } finally {
+    stat.mockRestore()
+    touch.mockRestore()
     await fs.rm(root, { recursive: true, force: true })
   }
 })

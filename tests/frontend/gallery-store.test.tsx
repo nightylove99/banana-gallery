@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { waitFor } from '@testing-library/react'
 import type { GalleryImage } from '../../src/types'
 const image = (id: string): GalleryImage => ({ id, filename: `${id}.png`, prompt: id, referenceImages: [], tags: [], favorited: false, assetType: 'recipe', createdAt: '2026-09-11', width: 1, height: 1 })
-afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers() })
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
 it('shares one initial fetch and automatically displays imported items', async () => {
   const { GalleryStore } = await import('../../src/lib/gallery-store')
   let images = [image('one')]; let revision = 'a'
@@ -163,4 +163,98 @@ it('refreshes the server trash badge without replacing the active gallery', asyn
   await store.refreshTrashCount()
   expect(store.getSnapshot().trashCount).toBe(3)
   expect(load).toHaveBeenCalledOnce()
+})
+
+it('ignores object property order but notices nested metadata and reference order changes', async () => {
+  const { GalleryStore } = await import('../../src/lib/gallery-store')
+  const original = {
+    ...image('one'),
+    referenceImages: ['front.png', 'back.png'],
+    generation: { aspectRatio: '1:1', title: 'title' },
+  }
+  let incoming: GalleryImage = original; let revision = 'a'
+  const store = new GalleryStore({ load: async () => [incoming], state: async () => ({ revision, count: 1, trashCount: 0 }) })
+  await store.reload()
+  incoming = { ...original, generation: { title: 'title', aspectRatio: '1:1' } }; revision = 'b'
+  await store.checkForChanges(true)
+  expect(store.getSnapshot().allImages[0]).toBe(original)
+  expect(store.getSnapshot().pendingImages).toBeNull()
+  incoming = { ...original, generation: { ...original.generation, aspectRatio: '2:3' } }; revision = 'c'
+  await store.checkForChanges(true)
+  expect(store.getSnapshot().pendingImages).toEqual([incoming])
+  store.applyPending()
+  incoming = { ...incoming, referenceImages: [...incoming.referenceImages].reverse() }; revision = 'd'
+  await store.checkForChanges(true)
+  expect(store.getSnapshot().pendingImages).toEqual([incoming])
+})
+
+it('publishes mixed batch replacements and removals once, retaining thumbnail versions and pending edits', async () => {
+  const { GalleryStore } = await import('../../src/lib/gallery-store')
+  const first = { ...image('one'), thumbnailVersion: 'cached' }
+  const second = image('two'); const third = image('three')
+  let incoming: GalleryImage[] = [first, second, third]; let revision = 'a'
+  vi.stubGlobal('fetch', async () => Response.json([]))
+  const store = new GalleryStore({ load: async () => incoming, state: async () => ({ revision, count: incoming.length, trashCount: 0 }) })
+  await store.reload()
+  incoming = [first, second, { ...third, title: 'external title' }]; revision = 'b'
+  await store.checkForChanges(true)
+  const listener = vi.fn()
+  const unsubscribe = store.subscribe(listener)
+  try {
+    await waitFor(() => expect(store.getSnapshot().groupsLoading).toBe(false))
+    listener.mockClear()
+    const edited = { ...image('one'), title: 'local title' }
+    store.replaceMany([edited, { ...second, deletedAt: '2026-09-12' }])
+    expect(listener).toHaveBeenCalledOnce()
+    const updated = { ...edited, thumbnailVersion: 'cached' }
+    expect(store.getSnapshot().allImages).toEqual([updated, third])
+    expect(store.getSnapshot().pendingImages).toEqual([updated, incoming[2]])
+  } finally { unsubscribe() }
+})
+
+it('shares an in-flight group reload and allows the next group read after a local edit', async () => {
+  const { GalleryStore } = await import('../../src/lib/gallery-store')
+  const group = { id: 'new', name: 'New', imageIds: ['one'], version: 0, createdAt: '2026-09-11', updatedAt: '2026-09-11' }
+  let finishOld!: (response: Response) => void
+  const fetch = vi.fn((): Promise<Response> => Promise.resolve(Response.json([group])))
+  fetch.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+  vi.stubGlobal('fetch', fetch)
+  const store = new GalleryStore()
+  const old = store.reloadGroups()
+  const same = store.reloadGroups()
+  expect(fetch).toHaveBeenCalledOnce()
+  expect(same).toBe(old)
+  store.setGroups([group])
+  await store.reloadGroups()
+  finishOld(Response.json([]))
+  await old
+  expect(store.getSnapshot().groups).toEqual([group])
+  expect(fetch).toHaveBeenCalledTimes(2)
+})
+
+it('coalesces separate visibility and focus events on a foreground return', async () => {
+  const { GalleryStore } = await import('../../src/lib/gallery-store')
+  vi.useFakeTimers()
+  const fetch = vi.fn(async () => Response.json([]))
+  vi.stubGlobal('fetch', fetch)
+  const state = vi.fn(async () => ({ revision: 'a', count: 1, trashCount: 0 }))
+  const store = new GalleryStore({ load: async () => [image('one')], state })
+  await store.reload()
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  const unsubscribe = store.subscribe(() => {})
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    fetch.mockClear(); state.mockClear()
+    visibility.mockReturnValue('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(30)
+    window.dispatchEvent(new Event('focus'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(state).toHaveBeenCalledOnce()
+    expect(fetch).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(500)
+    window.dispatchEvent(new Event('focus'))
+    expect(state).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenCalledTimes(2)
+  } finally { unsubscribe() }
 })

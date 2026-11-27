@@ -13,7 +13,7 @@ const images: GalleryImage[] = Array.from({ length: 3 }, (_, i) => ({
   favorited: false, createdAt: '2026-09-11', assetType: 'recipe', width: 1, height: 1,
 }))
 
-function Harness({ onChanged = () => {} }: { onChanged?: (image: GalleryImage) => void }) {
+function Harness({ onChanged = () => {} }: { onChanged?: (images: GalleryImage[]) => void }) {
   const [selected, onSelected] = useState(new Map<string, number>())
   const [selecting, onSelecting] = useState(true)
   return <OrganizationBar images={images} allImages={images} loadingMore={false} selected={selected}
@@ -41,11 +41,14 @@ it('adds tags from the dock and retries only the failed item with its refreshed 
   await user.click(dock.getByRole('button', { name: '标签' }))
   await user.type(dock.getByLabelText('批量标签'), 'portrait')
   await user.click(dock.getByRole('button', { name: '添加' }))
-  await waitFor(() => expect(changed).toHaveBeenCalledTimes(2))
+  await waitFor(() => expect(changed).toHaveBeenCalledOnce())
+  expect(changed.mock.calls[0][0].map((image: GalleryImage) => image.id)).toEqual(['0', '2'])
   expect(screen.getByText('已选 1 项')).toBeTruthy()
   expect(screen.getByRole('alert').textContent).toContain('失败 1 项')
   await user.click(screen.getByRole('button', { name: '重试失败项' }))
   await waitFor(() => expect(screen.getByText('已选 0 项')).toBeTruthy())
+  expect(changed).toHaveBeenCalledTimes(2)
+  expect(changed.mock.calls[1][0]).toEqual([{ ...images[1], tags: ['portrait'], version: 3 }])
   expect(requests).toMatchObject([
     { targets: images.map(image => ({ id: image.id, version: 0 })), action: { type: 'addTags', tags: ['portrait'] } },
     { targets: [{ id: '1', version: 2 }], action: { type: 'addTags', tags: ['portrait'] } },

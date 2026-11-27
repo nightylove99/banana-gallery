@@ -48,6 +48,9 @@ it('samples the real app against a disposable copy without changing the source g
     expect(generation_history_poll.initial200.tasks).toBe(1)
     expect(generation_history_poll.conditional304.responseBytes.p95).toBe(0)
     expect(generation_history_poll.afterPatch304.responseBytes.p95).toBe(0)
+    expect(generation_history_poll.limit60.initial200.tasks).toBe(1)
+    expect(generation_history_poll.limit60.conditional304.responseBytes.p95).toBe(0)
+    expect(generation_history_poll.limit60.afterPatch304.responseBytes.p95).toBe(0)
     expect(storage_summary.scanned).toEqual({ originals: { files: 1, bytes: 8 }, references: { files: 1, bytes: 9 } })
     for (const scene of Object.values(result.scenarios)) {
       expect(scene.eventLoopDelayMs.p99).toBeGreaterThanOrEqual(scene.eventLoopDelayMs.p95)

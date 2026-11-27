@@ -30,7 +30,7 @@ const time = (value?: string) => value ? Date.parse(value) || 0 : 0
 const compareId = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 export function filterGalleryImages(images: readonly GalleryImage[], query: GalleryQuery, { includeWorkCode = false } = {}): GalleryImage[] {
   const words = (query.q || '').normalize('NFC').toLocaleLowerCase().trim().split(/\s+/).filter(Boolean)
-  return images.filter(image => {
+  const sorted = images.filter(image => {
     if (image.deletedAt || (query.assetType && image.assetType !== query.assetType) || (query.favorites && !image.favorited) || (query.pinned && !image.pinned)) return false
     if (query.inbox === 'unnamed' && assetTitle(image).trim()) return false
     if (query.inbox === 'untagged' && image.tags.some(tag => !['gemini-web', 'generated', 'imported'].includes(tag))) return false
@@ -38,16 +38,21 @@ export function filterGalleryImages(images: readonly GalleryImage[], query: Gall
     if (query.tags?.some(tag => !image.tags.includes(tag))) return false
     if (query.source && assetSource(image) !== query.source) return false
     if (query.model && assetModel(image) !== query.model) return false
-    const day = image.createdAt.slice(0, 10)
-    if ((query.dateFrom && day < query.dateFrom) || (query.dateTo && day > query.dateTo)) return false
+    if (query.dateFrom || query.dateTo) {
+      const day = image.createdAt.slice(0, 10)
+      if ((query.dateFrom && day < query.dateFrom) || (query.dateTo && day > query.dateTo)) return false
+    }
+    if (!words.length) return true
     const haystack = [image.prompt, assetTitle(image), assetNotes(image), includeWorkCode ? image.workCode : undefined, ...image.tags].join('\n').normalize('NFC').toLocaleLowerCase()
     return words.every(word => haystack.includes(word))
-  }).sort((a, b) => {
-    const pinned = Number(!!b.pinned) - Number(!!a.pinned)
+  }).map(image => ({ image, timestamp: time(query.sort === 'updated' ? image.updatedAt || image.createdAt : image.createdAt) }))
+  const direction = query.sort === 'oldest' ? 1 : -1
+  sorted.sort((a, b) => {
+    const pinned = Number(!!b.image.pinned) - Number(!!a.image.pinned)
     if (query.pinFirst !== false && pinned) return pinned
-    const date = query.sort === 'oldest' ? time(a.createdAt) - time(b.createdAt) : query.sort === 'updated' ? time(b.updatedAt || b.createdAt) - time(a.updatedAt || a.createdAt) : time(b.createdAt) - time(a.createdAt)
-    return date || compareId(a.id, b.id)
+    return direction * (a.timestamp - b.timestamp) || compareId(a.image.id, b.image.id)
   })
+  return sorted.map(({ image }) => image)
 }
 export function galleryQueryFromParams(params: URLSearchParams): GalleryQuery {
   const assetType = params.get('assetType')

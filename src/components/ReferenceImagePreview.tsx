@@ -5,8 +5,9 @@ import type { ReactNode } from 'react'
 type ReferencePreview = { src: string; alt: string; width?: number; height?: number }
 export type PreviewReferenceImage = (image: ReferencePreview) => void
 
-export function ReferenceImageThumbnail({ src, index, onPreview }: {
+export function ReferenceImageThumbnail({ src, thumbnailSrc, index, onPreview }: {
   src: string
+  thumbnailSrc?: string
   index: number
   onPreview: PreviewReferenceImage
 }) {
@@ -15,7 +16,7 @@ export function ReferenceImageThumbnail({ src, index, onPreview }: {
       const img = event.currentTarget.querySelector('img')
       onPreview({ src, alt: '参考图', width: img?.naturalWidth, height: img?.naturalHeight })
     }}>
-    <img src={src} alt={`Reference ${index + 1}`} draggable={false} className="h-full w-full object-cover" />
+    <img src={thumbnailSrc ?? src} alt={`Reference ${index + 1}`} draggable={false} className="h-full w-full object-cover" />
     <span className="absolute left-1 top-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-white">{index + 1}</span>
   </button>
 }
@@ -45,7 +46,7 @@ export function ReferenceImagePreview({ image, onPreview }: {
   return <ReferenceImageSection count={image.referenceImages.length}>
     {image.referenceImages.length ? <div className="grid grid-cols-3 gap-2">
       {image.referenceImages.map((filename, index) => <div key={`${index}:${filename}`}>
-        <ReferenceImageThumbnail src={referenceAssetUrl(filename)} index={index} onPreview={onPreview} />
+        <ReferenceImageThumbnail src={referenceAssetUrl(filename)} thumbnailSrc={referenceAssetUrl(filename) + '?thumbnail=true'} index={index} onPreview={onPreview} />
         <ReferenceImageNote note={image.referenceNotes?.[index]} />
       </div>)}
     </div> : <p className="py-3 text-center text-xs text-zinc-500">暂无参考图</p>}

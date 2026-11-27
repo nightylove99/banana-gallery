@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from 'react'
 import type { GalleryAnchor, GalleryGridHandle } from '@/components/GalleryGrid'
 
+const SAVE_AFTER_SCROLL_MS = 250
+
 function read<T>(key: string | null, fallback: T): T {
   try { return key ? JSON.parse(window.localStorage.getItem(key) || 'null') ?? fallback : fallback } catch { return fallback }
 }
@@ -14,6 +16,13 @@ export function useGalleryPosition({ storageKey, query, ready, content, grid, co
   const key = storageKey ? `${storageKey}:position:${query}` : null
   const anchor = useRef<GalleryAnchor | null>(null)
   const restored = useRef(false)
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const flush = useCallback(() => {
+    if (saveTimer.current === undefined) return
+    clearTimeout(saveTimer.current)
+    saveTimer.current = undefined
+    write(key, anchor.current)
+  }, [key])
   useLayoutEffect(() => {
     restored.current = false
     anchor.current = read<GalleryAnchor | null>(key, null)
@@ -21,13 +30,22 @@ export function useGalleryPosition({ storageKey, query, ready, content, grid, co
     if (!anchor.current && read(storageKey && `${storageKey}:query`, '') === query) anchor.current = read(storageKey && `${storageKey}:anchor`, null)
     const element = containerRef.current
     if (element) element.scrollTop = 0
-    return () => { if (restored.current) write(key, anchor.current) }
-  }, [key, storageKey, query, containerRef])
+    const onVisibilityChange = () => { if (document.visibilityState === 'hidden') flush() }
+    window.addEventListener('pagehide', flush)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      flush()
+    }
+  }, [key, storageKey, query, containerRef, flush])
   const capture = useCallback(() => {
     if (!restored.current) return
     anchor.current = grid.current?.getAnchor() ?? null
-    write(key, anchor.current)
-  }, [grid, key])
+    if (!key) return
+    clearTimeout(saveTimer.current)
+    saveTimer.current = setTimeout(flush, SAVE_AFTER_SCROLL_MS)
+  }, [grid, key, flush])
   useEffect(() => {
     if (!ready || restored.current) return
     const frame = requestAnimationFrame(() => {
@@ -37,6 +55,6 @@ export function useGalleryPosition({ storageKey, query, ready, content, grid, co
     })
     return () => cancelAnimationFrame(frame)
   }, [ready, key, content, grid, containerRef])
-  const requestRestore = () => { restored.current = false }
+  const requestRestore = useCallback(() => { restored.current = false }, [])
   return { capture, requestRestore }
 }

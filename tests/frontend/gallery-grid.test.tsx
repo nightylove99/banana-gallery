@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act,cleanup,fireEvent,render,screen } from '@testing-library/react'
 import {afterEach,expect,it,vi} from 'vitest'
-import {createRef} from 'react'
+import {createRef, Profiler} from 'react'
 import {GalleryGrid,type GalleryGridHandle} from '../../src/components/GalleryGrid'
 import type {GalleryImage} from '../../src/types'
 afterEach(()=>{cleanup();vi.restoreAllMocks()})
@@ -51,6 +51,77 @@ it('coalesces repeated scroll measurements into one animation frame',()=>{
  expect(view.container.querySelector('#asset-0')).not.toBeNull()
  act(()=>{frames[0](16)})
  expect(view.container.querySelector('#asset-0')).toBeNull()
+})
+
+it('does not commit a render for slow scroll measurements inside the same virtual rows', () => {
+ const frames: FrameRequestCallback[] = []
+ vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+   frames.push(callback)
+   return frames.length
+ })
+ const onRender = vi.fn()
+ const images = galleryImages(5000)
+ render(<div data-testid="scroll">
+   <Profiler id="grid" onRender={onRender}>
+     <GalleryGrid images={images} loading={false} emptyTitle="empty" emptyDescription="" onOpen={() => {}} onToggleFavorite={() => {}} />
+   </Profiler>
+ </div>)
+ const container = screen.getByTestId('scroll')
+ onRender.mockClear()
+ for (const top of [1, 2, 3]) {
+   container.scrollTop = top
+   fireEvent.scroll(container)
+   act(() => frames.shift()!(16))
+ }
+ expect(onRender).not.toHaveBeenCalled()
+})
+
+it('keeps overlapping cards memoized when a slow scroll expands the window', () => {
+ const frames: FrameRequestCallback[] = []
+ vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+   frames.push(callback)
+   return frames.length
+ })
+ const now = vi.spyOn(performance, 'now').mockReturnValue(1000)
+ const images = galleryImages(5000)
+ const prompt = vi.fn(() => 'prepared card')
+ Object.defineProperty(images[20], 'prompt', { get: prompt })
+ const name = vi.fn(() => 'My collection')
+ const collections = [{ group: { id: 'group', get name() { return name() }, imageIds: [], version: 0, createdAt: '', updatedAt: '' }, count: 0, assetType: 'recipe' as const }]
+ const view = render(<div data-testid="scroll">
+   <GalleryGrid images={images} collections={collections} loading={false} emptyTitle="empty" emptyDescription="" onOpen={() => {}} onToggleFavorite={() => {}} />
+ </div>)
+ expect(view.container.querySelector('#asset-40')).toBeNull()
+ expect(prompt).toHaveBeenCalled()
+ expect(name).toHaveBeenCalled()
+ prompt.mockClear()
+ name.mockClear()
+
+ now.mockReturnValue(2000)
+ const container = screen.getByTestId('scroll')
+ container.scrollTop = 350
+ fireEvent.scroll(container)
+ act(() => frames.shift()!(16))
+
+ expect(view.container.querySelector('#asset-40')).not.toBeNull()
+ expect(prompt).not.toHaveBeenCalled()
+ expect(name).not.toHaveBeenCalled()
+})
+
+it('focuses an initially unmounted card after jumping with a saved offset', () => {
+ const frames: FrameRequestCallback[] = []
+ vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+   frames.push(callback)
+   return frames.length
+ })
+ const ref = createRef<GalleryGridHandle>()
+ const view = render(<div data-testid="scroll">
+   <GalleryGrid ref={ref} images={galleryImages(5000)} loading={false} emptyTitle="empty" emptyDescription="" onOpen={() => {}} onToggleFavorite={() => {}} />
+ </div>)
+ act(() => { ref.current!.scrollToImage('2000', 100, true) })
+ act(() => frames.shift()!(16))
+ expect(document.activeElement).toBe(view.container.querySelector('#asset-2000'))
+ expect(screen.getByTestId('scroll').scrollTop).toBe(20 + 500 * 358.5 - 100)
 })
 
 it('does not replay the cold-load fade after a loaded thumbnail is remounted',()=>{

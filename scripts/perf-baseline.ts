@@ -308,13 +308,13 @@ export async function runPerfBaseline(
           readResourcesTripleMs: performance.now() - tripleStart,
         }
       }, signal)
-      const historyPoll = await sampleScene(runs, async () => {
-        const initial = await request('/api/generation-tasks')
+      const sampleHistoryPoll = (route: string) => sampleScene(runs, async () => {
+        const initial = await request(route)
         if (!initial.etag) throw new Error('Missing history ETag')
         const conditionalHeaders = { 'if-none-match': initial.etag }
-        const unchanged = await request('/api/generation-tasks', 304, conditionalHeaders)
+        const unchanged = await request(route, 304, conditionalHeaders)
         await patch(!target.favorited)
-        const afterPatch = await request('/api/generation-tasks', 304, conditionalHeaders)
+        const afterPatch = await request(route, 304, conditionalHeaders)
         if (initial.etag !== afterPatch.etag) throw new Error('Favorite PATCH unexpectedly changed the history ETag')
         await patch(target.favorited)
         const { tasks }: { tasks: unknown[] } = JSON.parse(initial.body.toString())
@@ -325,6 +325,24 @@ export async function runPerfBaseline(
           afterPatchMs: afterPatch.ms, afterPatchBytes: afterPatch.bytes,
         }
       }, signal)
+      const historyPoll = await sampleHistoryPoll('/api/generation-tasks')
+      const historyPollLimit60 = await sampleHistoryPoll('/api/generation-tasks?limit=60')
+      const summarizeHistoryPoll = (history: typeof historyPoll) => ({
+        initial200: {
+          tasks: history.samples[0].tasks,
+          latencyMs: summarize(history.samples.map(sample => sample.initialMs)),
+          responseBytes: summarize(history.samples.map(sample => sample.initialBytes)),
+        },
+        conditional304: {
+          latencyMs: summarize(history.samples.map(sample => sample.unchangedMs)),
+          responseBytes: summarize(history.samples.map(sample => sample.unchangedBytes)),
+        },
+        afterPatch304: {
+          latencyMs: summarize(history.samples.map(sample => sample.afterPatchMs)),
+          responseBytes: summarize(history.samples.map(sample => sample.afterPatchBytes)),
+        },
+        eventLoopDelayMs: history.eventLoopDelayMs,
+      })
       const storage = await sampleScene(runs, async () => {
         const { ms, body } = await request('/api/personal/storage')
         const { originals, references }: StorageSummary = JSON.parse(body.toString())
@@ -352,20 +370,8 @@ export async function runPerfBaseline(
           eventLoopDelayMs: favorite.eventLoopDelayMs,
         },
         generation_history_poll: {
-          initial200: {
-            tasks: historyPoll.samples[0].tasks,
-            latencyMs: summarize(historyPoll.samples.map(sample => sample.initialMs)),
-            responseBytes: summarize(historyPoll.samples.map(sample => sample.initialBytes)),
-          },
-          conditional304: {
-            latencyMs: summarize(historyPoll.samples.map(sample => sample.unchangedMs)),
-            responseBytes: summarize(historyPoll.samples.map(sample => sample.unchangedBytes)),
-          },
-          afterPatch304: {
-            latencyMs: summarize(historyPoll.samples.map(sample => sample.afterPatchMs)),
-            responseBytes: summarize(historyPoll.samples.map(sample => sample.afterPatchBytes)),
-          },
-          eventLoopDelayMs: historyPoll.eventLoopDelayMs,
+          ...summarizeHistoryPoll(historyPoll),
+          limit60: summarizeHistoryPoll(historyPollLimit60),
         },
         storage_summary: {
           latencyMs: summarize(storage.samples.map(sample => sample.ms)),
