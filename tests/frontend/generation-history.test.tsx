@@ -482,17 +482,36 @@ it('shows the cause and next action with expandable provider details',async()=>{
  expect(details.open).toBe(true)
  expect(card.textContent).toContain('429');expect(card.textContent).toContain('safe-id')
 })
-it('Google 实际重试项显示等待重试，未发送排队项在渠道冷却时显示限流冷却倒计时，成功后保留重试证据',async()=>{
+it('同渠道多个排队项只保留一张卡读秒，其余静态显示排队，成功后保留重试证据',async()=>{
  const clock=vi.spyOn(Date,'now').mockReturnValue(1800000000000)
  try{
-  setup([{...retrying,providerCooldownUntil:new Date(Date.now()+120000).toISOString()}, {...retrying,id:'not-sent',input:{...retrying.input,prompt:'尚未发送'},retryCount:0,nextRetryAt:undefined,failure:undefined,error:undefined,providerCooldownUntil:new Date(Date.now()+120000).toISOString()}, {...retrying,id:'plain-queued',input:{...retrying.input,prompt:'普通排队'},retryCount:0,nextRetryAt:undefined,failure:undefined,error:undefined,providerCooldownUntil:undefined}, {...completed,attempts:[{sequence:1,startedAt:'2026-11-01T15:00:00Z',endedAt:'2026-11-01T15:00:01Z',sent:true,outcome:'failed',failure:{category:'rate_limit',message:'rate limited',retryable:true,uncertain:false,httpStatus:429}},{sequence:2,startedAt:'2026-11-01T15:01:00Z',sent:true,outcome:'completed'}]}])
-  await screen.findByText(/等待重试/);expect(screen.getAllByText(/等待重试/)).toHaveLength(1)
-  expect(screen.getByText('限流冷却中 · 2 分钟后继续 · 可离开页面', {exact:true})).toBeTruthy()
+  setup([
+   {...retrying,id:'retrying-1',createdAt:'2026-10-01T06:14:00Z',providerCooldownUntil:new Date(Date.now()+120000).toISOString()},
+   {...retrying,id:'retrying-2',input:{...retrying.input,prompt:'第二张限流'},createdAt:'2026-10-01T06:14:05Z',retryCount:2,maxRetries:4,nextRetryAt:new Date(Date.now()+130000).toISOString(),providerCooldownUntil:new Date(Date.now()+120000).toISOString()},
+   {...retrying,id:'not-sent',input:{...retrying.input,prompt:'尚未发送'},createdAt:'2026-10-01T06:14:10Z',retryCount:0,nextRetryAt:undefined,failure:undefined,error:undefined,providerCooldownUntil:new Date(Date.now()+120000).toISOString()},
+   {...completed,attempts:[{sequence:1,startedAt:'2026-11-01T15:00:00Z',endedAt:'2026-11-01T15:00:01Z',sent:true,outcome:'failed',failure:{category:'rate_limit',message:'rate limited',retryable:true,uncertain:false,httpStatus:429}},{sequence:2,startedAt:'2026-11-01T15:01:00Z',sent:true,outcome:'completed'}]},
+  ])
+  expect(await screen.findByText(/等待重试 · 约 120 秒后自动重试（第 1\/3 次）/)).toBeTruthy()
+  expect(screen.getByText('排队等待重试（第 2/4 次）', {exact:true})).toBeTruthy()
   expect(screen.getByText('排队中', {exact:true})).toBeTruthy()
+  expect(screen.queryByText(/限流冷却中/)).toBeNull()
   expect(screen.queryByRole('region',{name:'自动重试中'})).toBeNull()
   expect(screen.getAllByText(/尝试记录/).length).toBeGreaterThan(0)
   expect(screen.getByText(/第 1 次.*429/)).toBeTruthy()
  }finally{clock.mockRestore()}
+})
+it('同渠道已有任务执行中时，只有执行中卡片读秒，排队重试卡片不读秒',async()=>{
+ const now=Date.now()
+ setup([
+  {...uncertain,id:'active-run',status:'running',error:undefined,createdAt:'2026-10-01T06:13:00Z',requestStartedAt:new Date(now-12_000).toISOString()},
+  {...retrying,id:'waiting-retry',createdAt:'2026-10-01T06:14:00Z',retryCount:2,maxRetries:4,nextRetryAt:new Date(now+18_000).toISOString()},
+  {...retrying,id:'waiting-plain',createdAt:'2026-10-01T06:14:05Z',retryCount:0,nextRetryAt:undefined,providerCooldownUntil:new Date(now+18_000).toISOString()},
+ ])
+ expect(await screen.findByText(/执行中 · 已等待 12 秒/)).toBeTruthy()
+ expect(screen.getByText('排队等待重试（第 2/4 次）', {exact:true})).toBeTruthy()
+ expect(screen.getByText('排队中', {exact:true})).toBeTruthy()
+ expect(screen.queryByText(/后自动重试/)).toBeNull()
+ expect(screen.queryByText(/限流冷却中/)).toBeNull()
 })
 it('未发送排队项在渠道冷却中实时倒计时，到期后切回排队中',async()=>{
  vi.useFakeTimers()

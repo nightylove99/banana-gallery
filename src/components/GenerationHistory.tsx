@@ -29,11 +29,43 @@ function retryNumber(job: GenerationTask) {
  const count = job.retryCount || 1
  return `第 ${count}/${job.maxRetries ?? Math.max(3, count)} 次`
 }
-function taskStatus(job:GenerationTask,now:number){
+function activeTimerTaskIds(tasks: readonly GenerationTask[], now: number): Set<string> {
+ const active = new Set<string>()
+ const byProvider = new Map<string, GenerationTask[]>()
+ for (const job of tasks) {
+  if (job.deletedAt || (job.status !== 'running' && job.status !== 'queued')) continue
+  const list = byProvider.get(job.input.provider)
+  if (list) list.push(job)
+  else byProvider.set(job.input.provider, [job])
+ }
+ for (const group of byProvider.values()) {
+  const running = group
+   .filter(job => job.status === 'running')
+   .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+  if (running.length > 0) {
+   active.add(running[0].id)
+   continue
+  }
+  const waiting = group
+   .filter(job => job.status === 'queued' && !job.providerNetworkPaused && retryDueAt(job) > now)
+   .sort((a, b) =>
+    Number(!!b.retryNowRequested) - Number(!!a.retryNowRequested) ||
+    retryDueAt(a) - retryDueAt(b) ||
+    a.createdAt.localeCompare(b.createdAt) ||
+    a.id.localeCompare(b.id),
+   )
+  if (waiting.length > 0) active.add(waiting[0].id)
+ }
+ return active
+}
+function taskStatus(job:GenerationTask,now:number,showTimer=true){
  if(job.status==='cancelled')return hasOriginalResult(job)?'原结果获取已停止':hasPriorGeneration(job)?'已停止自动重试':'已取消'
  if(job.status==='queued'){
   if(job.providerNetworkPaused)return '网络中断，恢复后自动继续'
-  if(hasOriginalResult(job)){const due=Date.parse(job.nextRetryAt||'');return due>now?`结果暂未取回 · ${Math.ceil((due-now)/1000)} 秒后继续获取`:'等待获取原结果'}
+  if(hasOriginalResult(job)){const due=Date.parse(job.nextRetryAt||'');return showTimer&&due>now?`结果暂未取回 · ${Math.ceil((due-now)/1000)} 秒后继续获取`:'等待获取原结果'}
+  if(!showTimer){
+   return job.retryCount || job.nextRetryAt ? `排队等待重试（${retryNumber(job)}）` : '排队中'
+  }
   const remaining = retryDueAt(job) - now
   if (!job.retryCount && !job.nextRetryAt) {
    return remaining > 0 ? `限流冷却中 · ${formatCooldownRemaining(remaining)}后继续 · 可离开页面` : '排队中'
@@ -46,8 +78,8 @@ function taskStatus(job:GenerationTask,now:number){
  }
  if(job.status==='running'){
   const started=Date.parse(job.requestStartedAt||'')
-  if(isQueryAttempt(job))return Number.isFinite(started)?`正在获取原结果 · 原请求已等待 ${Math.max(0,Math.floor((now-started)/1000))} 秒`:'正在获取原结果'
-  return Number.isFinite(started)?`执行中${job.retryCount?` · ${retryNumber(job)}重试`:""} · 已等待 ${Math.max(0,Math.floor((now-started)/1000))} 秒`:(job.upstreamTaskId?'查询原任务':'准备请求')
+  if(isQueryAttempt(job))return showTimer&&Number.isFinite(started)?`正在获取原结果 · 原请求已等待 ${Math.max(0,Math.floor((now-started)/1000))} 秒`:'正在获取原结果'
+  return showTimer&&Number.isFinite(started)?`执行中${job.retryCount?` · ${retryNumber(job)}重试`:""} · 已等待 ${Math.max(0,Math.floor((now-started)/1000))} 秒`:(job.upstreamTaskId?'查询原任务':Number.isFinite(started)?`执行中${job.retryCount?` · ${retryNumber(job)}重试`:""}`:'准备请求')
  }
  if(job.status==='completed'){
   const duration = generationTaskDuration(job)
@@ -437,6 +469,7 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
  })
  const anyBusy=bulkBusy||Object.keys(rowBusy).length>0
  const submittedKeys=new Set(tasks.map(job=>job.key))
+ const timerTaskIds=activeTimerTaskIds(tasks, now)
  const renderRetryButton=(job:GenerationTask)=>{
   if(!onRetryGeneration||!canGenerateAgain(job))return null
   const pending=pendingRetryId===job.id
@@ -457,7 +490,7 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
  <div className="flex gap-3">
  {job.result&&<button onClick={()=>onPreview(job)} className="shrink-0" aria-label="查看大图" title="查看大图"><img src={imageAssetUrl(job.result.filename)+'?thumbnail=true'} alt="生成结果缩略图" loading="lazy" className="h-32 w-24 object-contain sm:h-36 sm:w-28"/></button>}
  <div className="flex min-w-0 flex-1 flex-col gap-2"><p className="flex flex-wrap items-baseline gap-x-1 gap-y-1 break-words text-xs text-zinc-400">
-   <span className="min-w-0">{taskStatus(job, now)}</span>
+   <span className={job.status==='running'?'min-w-0 font-medium text-indigo-300':'min-w-0'}>{taskStatus(job, now, timerTaskIds.has(job.id))}</span>
    <span className="min-w-0">· {new Date(job.createdAt).toLocaleString()}</span>
    {job.workCode && <span>· <CopyWorkCodeButton code={job.workCode} className="align-baseline text-zinc-300 hover:text-white" /></span>}
    <span className="min-w-0">· {standalone
