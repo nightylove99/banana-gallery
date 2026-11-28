@@ -1,12 +1,12 @@
 import express, { type Request, type RequestHandler } from 'express'
-import { ProviderConfigError, SERVICE_ACCOUNT_MAX_BYTES, type ProviderConfig } from '../personal/provider-config.ts'
+import { ProviderConfigError, SERVICE_ACCOUNT_MAX_BYTES, type ConfigurableGenerationProvider, type ProviderConfig } from '../personal/provider-config.ts'
 import type { ProviderConfigStatus } from '../../src/types'
 
 export function createProviderConfigRouter(options: {
   store: ProviderConfig
   canManage: (req: Request) => boolean
   status: () => Omit<ProviderConfigStatus, 'canManage'>
-  refresh: () => void
+  refresh: (providers: readonly ConfigurableGenerationProvider[], req: Request) => Promise<void>
 }) {
   const router = express.Router()
   router.use((req, res, next) => {
@@ -22,12 +22,11 @@ export function createProviderConfigRouter(options: {
   const sendStatus: RequestHandler = (req, res) => {
     res.json({ ...options.status(), canManage: options.canManage(req) })
   }
-  function save(write: (body: unknown) => void): RequestHandler {
-    return (req, res, next) => {
+  function save(write: (body: unknown) => ConfigurableGenerationProvider[]): RequestHandler {
+    return async (req, res, next) => {
       if (!req.is('application/json')) return res.status(415).json({ error: '请以 JSON 格式提交生图凭据' })
       try {
-        write(req.body)
-        options.refresh()
+        await options.refresh(write(req.body), req)
         sendStatus(req, res, next)
       } catch (error) {
         if (error instanceof ProviderConfigError) return res.status(400).json({ error: error.message })

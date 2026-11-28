@@ -20,7 +20,8 @@ export function configureHttpProxy(env: NodeJS.ProcessEnv = process.env, log = c
   const noProxy = configuredNoProxy.includes('*') ? '*' : [
     loopback, ...configuredNoProxy,
   ].filter(Boolean).join(',')
-  const agent = new EnvHttpProxyAgent({ httpProxy, httpsProxy, noProxy })
+  // Retain the short default and bound even longer upstream Keep-Alive hints.
+  const agent = new EnvHttpProxyAgent({ httpProxy, httpsProxy, noProxy, keepAliveTimeout: 4_000, keepAliveMaxTimeout: 30_000 })
   // Keep Node's fetch and FormData together; only change the transport.
   setGlobalDispatcher(agent)
   for (const origin of origins) log(`[proxy] 已启用 HTTP(S) 代理: ${origin}`)

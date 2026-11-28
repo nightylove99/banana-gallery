@@ -1,5 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { channel } from 'node:diagnostics_channel'
 import type { GenerationResponseEvidence } from '../../src/types.ts'
-import { ImageGenerationResponseError, safeGenerationDetail } from './generation-failure.ts'
+import { ImageGenerationResponseError, parseRetryAfter, safeGenerationDetail } from './generation-failure.ts'
 import type { GenerateContentParameters, GenerateContentResponse } from '@google/genai'
 
 import type {
@@ -15,7 +17,32 @@ export interface AppAI {
 }
 
 export const DEFAULT_GEMINI_IMAGE_MODEL = 'gemini-nano-banana-2.1'
-const DEFAULT_GOOGLE_REQUEST_TIMEOUT_MS = 300_000
+const DEFAULT_GOOGLE_REQUEST_TIMEOUT_MS = 150_000
+
+// The SDK's ApiError keeps the status and JSON body but discards HTTP headers.
+// Pair the native fetch response with its own generation call, without replacing
+// global fetch or reading the request's auth headers or body.
+interface GoogleRetryHint { status?: number; delayMs?: number }
+const retryHints = new AsyncLocalStorage<GoogleRetryHint>()
+const googleRequests = new WeakMap<object, GoogleRetryHint>()
+
+channel('undici:request:create').subscribe(message => {
+  const hint = retryHints.getStore()
+  if (!hint) return
+  const { request } = message as { request: { method: string; path: string } }
+  if (request.method === 'POST' && /:generateContent(?:\?|$)/.test(request.path)) googleRequests.set(request, hint)
+})
+channel('undici:request:headers').subscribe(message => {
+  const { request, response } = message as { request: object; response: { statusCode: number; headers: Buffer[] } }
+  const hint = googleRequests.get(request)
+  if (!hint || ![429, 503].includes(response.statusCode)) return
+  for (let index = 0; index < response.headers.length; index += 2) {
+    if (response.headers[index].toString().toLowerCase() !== 'retry-after') continue
+    hint.status = response.statusCode
+    hint.delayMs = parseRetryAfter(response.headers[index + 1]?.toString() ?? null)
+    break
+  }
+})
 
 export class GoogleImageGenerationUnavailableError extends Error {
   constructor() {
@@ -61,10 +88,11 @@ export class GoogleGeminiImageGenerationProvider implements ImageGenerationProvi
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), this.requestTimeoutMs)
     timeout.unref()
+    const retryHint: GoogleRetryHint = {}
     let response: GenerateContentResponse
     try {
       // The Node SDK forwards this signal to fetch, including consumption of the response body.
-      response = await this.ai.models.generateContent({
+      response = await retryHints.run(retryHint, () => this.ai.models.generateContent({
         model: this.model,
         contents,
         config: {
@@ -76,10 +104,15 @@ export class GoogleGeminiImageGenerationProvider implements ImageGenerationProvi
             imageSize: input.imageSize,
           },
         },
-      })
+      }))
     } catch (cause) {
       input.signal?.throwIfAborted()
-      if (!controller.signal.aborted) throw cause
+      if (!controller.signal.aborted) {
+        if (cause instanceof Error && 'status' in cause && cause.status === retryHint.status && retryHint.delayMs !== undefined) {
+          Object.assign(cause, { retryAfterMs: retryHint.delayMs })
+        }
+        throw cause
+      }
       throw new Error(`Google image request timeout (${this.requestTimeoutMs} ms)`, { cause })
     } finally {
       clearTimeout(timeout)

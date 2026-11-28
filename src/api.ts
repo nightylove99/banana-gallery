@@ -23,13 +23,15 @@ export class ApiHttpError extends Error {
   readonly status: number
   readonly code?: string
   readonly referenceFilenames?: string[]
+  readonly retryAfterMs?: number
 
-  constructor(status: number, message: string, code?: string, referenceFilenames?: string[]) {
+  constructor(status: number, message: string, code?: string, referenceFilenames?: string[], retryAfterMs?: number) {
     super(message)
     this.name = 'ApiHttpError'
     this.status = status
     this.code = code
     this.referenceFilenames = referenceFilenames
+    this.retryAfterMs = retryAfterMs
   }
 }
 
@@ -88,11 +90,16 @@ export async function readApiJson<T>(response: Response, fallback: string): Prom
   }
   checkAccess(response)
   if (response.status === 204) return undefined as T
+  const retryAfter = response.status === 429 ? response.headers.get('Retry-After')?.trim() : undefined
+  const delay = retryAfter && /^\d+$/.test(retryAfter)
+    ? Number(retryAfter) * 1000
+    : Date.parse(retryAfter ?? '') - Date.now()
+  const retryAfterMs = Number.isSafeInteger(delay) && delay >= 0 ? delay : undefined
   if (response.redirected || !isJson(response)) {
-    throw new ApiHttpError(response.ok ? 502 : response.status, '服务返回了非预期页面，请稍后重试')
+    throw new ApiHttpError(response.ok ? 502 : response.status, '服务返回了非预期页面，请稍后重试', undefined, undefined, retryAfterMs)
   }
   const data = await response.json().catch(() => {
-    throw new ApiHttpError(response.ok ? 502 : response.status, '服务返回的数据不完整，请稍后重试')
+    throw new ApiHttpError(response.ok ? 502 : response.status, '服务返回的数据不完整，请稍后重试', undefined, undefined, retryAfterMs)
   })
   if (!response.ok) {
     throw new ApiHttpError(
@@ -100,6 +107,7 @@ export async function readApiJson<T>(response: Response, fallback: string): Prom
       typeof data?.error === 'string' ? data.error : fallback,
       typeof data?.code === 'string' ? data.code : undefined,
       Array.isArray(data?.referenceFilenames) ? data.referenceFilenames.filter((name: unknown) => typeof name === 'string') : undefined,
+      retryAfterMs,
     )
   }
   return data as T

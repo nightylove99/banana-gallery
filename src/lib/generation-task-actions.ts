@@ -1,6 +1,14 @@
 import { isTrustedGenerationResultUrl } from './generation-result-url'
-import type { GenerationTask } from '../types'
+import type { GenerationFailure, GenerationTask } from '../types'
 import { isRetiredGenerationProvider, isRetiredSeedreamRequest } from './image-generation-providers'
+
+export function isProviderOverload(failure: Pick<GenerationFailure, 'category' | 'httpStatus' | 'providerCode'> | undefined) {
+  return failure?.category === 'rate_limit' ||
+    failure?.category === 'unavailable' && (
+      failure.httpStatus === 503 ||
+      /^(UNAVAILABLE|ServiceUnavailable|ServerOverloaded)$/i.test(failure.providerCode ?? '')
+    )
+}
 
 /** An existing resumable upstream job must never become a fresh generation. */
 export function hasOriginalResult(job: GenerationTask) {

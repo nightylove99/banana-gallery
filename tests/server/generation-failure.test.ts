@@ -64,3 +64,55 @@ it('keeps sanitized network cause codes, names and messages within the detail li
   expect(detail).not.toMatch(/example\.test|hidden|private/)
   expect(detail.length).toBeLessThanOrEqual(500)
 })
+
+it.each([
+  { quotaValue: '0' },
+  { quota_limit_value: '0' },
+  { limit: 0 },
+  [{ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaValue: '0' }] }],
+])('does not retry a zero quota 429: %j', details => {
+  const error = new Error(JSON.stringify({ error: {
+    code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded', details,
+  } }))
+  expect(describe(error)).toMatchObject({ category: 'quota', retryable: false, uncertain: false, message: expect.stringContaining('为 0') })
+})
+
+it('keeps positive decimal limits transient and distinguishes daily limits and balance', () => {
+  expect(describe(Object.assign(new Error('Quota exceeded: limit: 0.5'), { status: 429 })).category).toBe('rate_limit')
+  expect(describe(Object.assign(new Error('Daily quota exceeded'), { status: 429 })).message).toContain('每日')
+  expect(describe(Object.assign(new Error('Insufficient balance'), { status: 429 })).message).toContain('余额')
+})
+
+it.each(['Client network socket disconnected before secure TLS connection was established', 'ENOTFOUND', 'ECONNREFUSED', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'])('recognizes a request that was not delivered: %s', cause => {
+  expect(describe(new TypeError('fetch failed', { cause: Object.assign(new Error(cause), { code: cause }) })))
+    .toMatchObject({ category: 'network', uncertain: false, message: expect.stringContaining('尚未送达') })
+})
+
+it('recognizes Google UNAVAILABLE without requiring an HTTP status', () => {
+  expect(describe(Object.assign(new Error('temporary issue'), { providerCode: 'UNAVAILABLE' })))
+    .toMatchObject({ category: 'unavailable', providerCode: 'UNAVAILABLE' })
+})
+
+it('selects the latest valid retry hint even if another source is malformed', () => {
+  const error = Object.assign(new Error('limited'), {
+    status: 429,
+    headers: new Headers({ 'Retry-After': '20' }),
+    retryAfterMs: Number.NaN,
+    details: [
+      { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: `${'9'.repeat(400)}s` },
+      { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '21.5s' },
+    ],
+  })
+  expect(describe(error).retryAfterMs).toBe(21_500)
+})
+
+it('reads zero quota values directly from JSON and SDK error fields', () => {
+  const fromJson = new Error(JSON.stringify({ error: { code: 429, message: 'Quota exceeded', quotaValue: '0' } }))
+  const fromSdk = Object.assign(new Error('Quota exceeded'), { status: 429, quota_limit_value: '0' })
+  for (const error of [fromJson, fromSdk]) expect(describe(error).category).toBe('quota')
+})
+
+it('does not mistake a service unavailable error class for missing credentials', () => {
+  const error = Object.assign(new Error('busy'), { name: 'ServiceUnavailableError', status: 503 })
+  expect(describe(error).category).toBe('unavailable')
+})

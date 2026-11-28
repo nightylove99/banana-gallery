@@ -118,3 +118,62 @@ test('Google per-request timeout aborts the installed SDK HTTP response body', a
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
 })
+
+test('Google image requests time out after 150 seconds by default', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let signal: AbortSignal | undefined
+  const provider = new GoogleGeminiImageGenerationProvider({ models: {
+    generateContent: ({ config }) => new Promise((resolve, reject) => {
+      signal = config?.abortSignal
+      signal?.addEventListener('abort', () => reject(signal?.reason), { once: true })
+      t.after(() => resolve({}))
+    }),
+  } })
+  const pending = provider.generateImage({ prompt: 'timeout', referenceImages: [], aspectRatio: '1:1' })
+  const rejected = assert.rejects(pending, /timeout \(150000 ms\)/)
+  // Attach a rejection handler before advancing the clock.
+  void rejected.catch(() => undefined)
+  await Promise.resolve()
+  t.mock.timers.tick(149_999)
+  assert.equal(signal?.aborted, false)
+  t.mock.timers.tick(1)
+  assert.equal(signal?.aborted, true)
+  await rejected
+})
+
+test('Google HTTP errors keep the latest of the Retry-After header and RetryInfo without leaking across concurrent calls', async () => {
+  const server = createServer(async (req, res) => {
+    const body = await Array.fromAsync(req)
+    const isRateLimit = Buffer.concat(body).toString().includes('burst')
+    const status = isRateLimit ? 429 : 503
+    const retryAfter = isRateLimit ? 24 : 28
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) })
+    res.end(JSON.stringify({ error: {
+      code: status,
+      status: isRateLimit ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE',
+      message: 'Upstream busy',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: isRateLimit ? '10s' : '33s' }],
+    } }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const { port } = server.address() as AddressInfo
+    const sdk = new GoogleGenAI({ apiKey: 'test-key', httpOptions: { baseUrl: `http://127.0.0.1:${port}` } })
+    const provider = new GoogleGeminiImageGenerationProvider(sdk)
+    const requests = ['burst', 'overloaded'].map(async prompt => {
+      try {
+        await provider.generateImage({ prompt, referenceImages: [], aspectRatio: '1:1', noAutomaticRetry: true })
+      } catch (error) {
+        const { httpStatus, retryAfterMs } = describeImageGenerationFailure(error)
+        return { httpStatus, retryAfterMs }
+      }
+    })
+    assert.deepEqual(await Promise.all(requests), [
+      { httpStatus: 429, retryAfterMs: 24_000 },
+      { httpStatus: 503, retryAfterMs: 33_000 },
+    ])
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})

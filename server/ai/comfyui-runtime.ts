@@ -27,6 +27,7 @@ interface Options {
 const LOCAL_PORT = 18488
 const DEFAULT_REMOTE_PORT = 8188
 const DEFAULT_START_TIMEOUT_MS = 180_000
+const OUTAGE_LOG_INTERVAL_MS = 30 * 60_000
 function portAvailable(): Promise<boolean> {
   return new Promise(resolve => {
     const server = net.createServer()
@@ -54,6 +55,9 @@ export class ComfyUIRuntime {
   private cached: ComfyUIStatus = { available: false, reason: '本地 Qwen 连接尚未启用' }
   private checkedAt = 0
   private statusRequest?: Promise<ComfyUIStatus>
+  private reportedAvailable?: boolean
+  private lastOutageLogAt = 0
+  private skippedOutageLogs = 0
   private readonly socket = fileURLToPath(new URL('../../.banana-gallery.qwen.sock', import.meta.url))
   constructor(options: Options = {}) {
     this.options = options
@@ -82,10 +86,30 @@ export class ComfyUIRuntime {
       void this.outputStore?.retry().catch(() => this.options.warn?.('远端清理记录暂不可读'))
       void this.kreaOutputStore?.retry().catch(() => this.options.warn?.('Krea 远端清理记录暂不可读'))
       void this.status(true).then(status => {
+        if (this.stopped) return
+        this.reportAvailability(status.available)
         if (!status.available && this.child && !this.startingService && !this.serviceAttempted && Date.now() >= this.nextServiceAttempt) void this.startService()
       })
     }, 5000)
     this.monitor.unref()
+  }
+  private reportAvailability(available: boolean) {
+    if (available) {
+      if (this.reportedAvailable === false) this.options.warn?.(`本地 Qwen（${this.host}）服务已恢复`)
+      this.reportedAvailable = true
+      this.skippedOutageLogs = 0
+      return
+    }
+    const now = Date.now()
+    if (this.reportedAvailable === false && now - this.lastOutageLogAt < OUTAGE_LOG_INTERVAL_MS) {
+      this.skippedOutageLogs++
+      return
+    }
+    const skipped = this.skippedOutageLogs ? `（已跳过 ${this.skippedOutageLogs} 次重复告警）` : ''
+    this.options.warn?.(`本地 Qwen（${this.host}）服务尚未恢复；保留图库与其他供应商运行${skipped}`)
+    this.reportedAvailable = false
+    this.lastOutageLogAt = now
+    this.skippedOutageLogs = 0
   }
   private async connect() {
     if (this.stopped || this.child || this.connecting) return
@@ -166,7 +190,7 @@ export class ComfyUIRuntime {
       await new Promise<void>((resolve, reject) => {
         (this.options.execFile ?? execFile)('ssh', ['-S', this.socket, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=8', this.host, startCmd], { timeout: this.options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS, signal: this.controller.signal }, error => error ? reject(error) : resolve())
       })
-    } catch { if (!this.stopped) this.options.warn?.(`本地 Qwen（${this.host}）服务尚未恢复；保留图库与其他供应商运行`) }
+    } catch { /* Availability monitoring reports ongoing outages, regardless of SSH reconnects. */ }
     finally { this.startingService = false }
   }
   stop() {

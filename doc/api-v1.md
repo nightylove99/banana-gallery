@@ -30,9 +30,9 @@ Archive delivery runs after the generated work is saved and does not change the 
 | `GET /tasks` | Compact page `{items, total, nextCursor}`. Filters: repeated `status`, `provider`, `from` (inclusive) / `to` (exclusive) as RFC3339 timestamps, `limit` (1–100, default 20), and `cursor`. Keep filters unchanged when following a cursor. |
 | `GET /tasks/:id`, `GET /tasks/by-key/:key` | Detailed public task receipt. The key lookup still identifies a retained trashed task with `deleted: true`. |
 
-Task receipts include `id`, `key`, `status`, `provider`, `model`, timestamps, and `workCode` once a work is available. Detail may include `result: {imageUrl, width, height}` and `workSavePending`. Failure exposes a category and retry/uncertainty flags, not upstream messages, request IDs, runner metadata, or debug paths. A task may be `failed` with `failure.uncertain: true` when the upstream result could not be confirmed; this does not establish that the provider never processed it. Check the task and its `workCode` before reporting a work as saved. Origin-relative image URLs use the same authentication; do not forward the token to other origins.
+Task receipts include `id`, `key`, `status`, `provider`, `model`, timestamps, and `workCode` once a work is available. Receipts may include `maxRetries` (the number of extra attempts, excluding the first), and detail may include `nextRetryAt`, `providerCooldownUntil`, `result: {imageUrl, width, height}` and `workSavePending`. Failure exposes a category and retry/uncertainty flags, not upstream messages, request IDs, runner metadata, or debug paths. A task may be `failed` with `failure.uncertain: true` when the upstream result could not be confirmed; this does not establish that the provider never processed it. Check the task and its `workCode` before reporting a work as saved. Origin-relative image URLs use the same authentication; do not forward the token to other origins.
 
-Google Gemini and OpenAI-compatible models reflect changes made in the owner’s local web settings without restarting. Query `GET /models` again after a channel or model change; credentials are never part of the Agent API.
+Google Gemini and OpenAI-compatible models reflect changes made in the owner’s local web settings without restarting. Updating credentials, the Vertex region, or the OpenAI-compatible base URL also clears that channel’s shared cooldown. Query `GET /models` again after a channel or model change; credentials are never part of the Agent API.
 
 ## Typical requests
 
@@ -64,5 +64,7 @@ Error bodies are `{error, code?}`. Use HTTP status and `code`, not the human-rea
 | `500` / `503` | Write not confirmed, internal error, or service/channel temporarily unavailable. |
 
 After a timeout or missing submission receipt, check `GET /tasks/by-key/:key` first. If a retry is needed, reuse the same key and exact input. Never create a new key to work around an uncertain result.
+
+An entry-point `429` rejects that submission before enqueueing; honor `Retry-After` or wait for a queue slot, then reuse the same key and exact input. An upstream `429` or `503` after acceptance can retry automatically up to four times; other transient service or network failures can retry a fresh generation up to twice. If an original upstream result can be retrieved, subsequent attempts only query that result. Hard quota, authentication, invalid input and content blocks do not auto-retry. The web UI can try a waiting task early; Agent tokens cannot bypass cooldowns.
 
 Use the individual receipt endpoints to monitor a known task. The key lookup can still report a retained deleted receipt; lookup by ID does not expose it. Use the paginated list only to discover or filter tasks.

@@ -1,17 +1,54 @@
-import { canResumeResult, hasOriginalResult } from '../../src/lib/generation-task-actions.ts'
+import { canResumeResult, hasOriginalResult, isProviderOverload } from '../../src/lib/generation-task-actions.ts'
 import { describeImageGenerationFailure, safeGenerationDetail } from '../ai/generation-failure.ts'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import type { GalleryResources, GenerationExecution, GenerationFailure, GenerationTask, GenerationTaskInput, GenerationTaskScope, GenerateResult } from '../../src/types'
+import type { GalleryResources, GenerationExecution, GenerationFailure, GenerationProviderState, GenerationTask, GenerationTaskInput, GenerationTaskScope, GenerateResult } from '../../src/types'
 import type { GalleryRepository, GalleryScope, ReadOnlyGalleryResources } from '../gallery/gallery-repository'
 import { JsonGalleryRepository } from '../gallery/json-gallery-repository'
 import type { GalleryWriteCoordinator } from '../gallery/write-coordinator'
 import { createQwenExecution, createKreaExecution } from '../ai/qwen-execution.ts'
-import { isImageGenerationProviderName, isLocalImageProvider } from '../../src/lib/image-generation-providers.ts'
+import { IMAGE_GENERATION_MODEL_DEFINITIONS, isImageGenerationProviderName, isLocalImageProvider } from '../../src/lib/image-generation-providers.ts'
 const liveRunners = new Set<string>()
 const DEFAULT_PROVIDER_CONCURRENCY = 3
 const DEFAULT_ACTIVE_LIMIT = 20
 export const LOCAL_ACTIVE_LIMIT = 100
+
+type Provider = GenerationTaskInput['provider']
+type ProviderStates = NonNullable<GalleryResources['generationProviderStates']>
+const OVERLOAD_DELAYS = [8_000, 18_000, 35_000, 60_000]
+const TRANSIENT_DELAYS = [5_000, 15_000]
+const MAX_COOLDOWN_MS = 90_000
+const cooldownTime = (state?: Readonly<GenerationProviderState>) => Date.parse(state?.cooldownUntil || '') || 0
+const isCloudProvider = (provider: string): provider is Provider =>
+  isImageGenerationProviderName(provider) && provider !== 'demo' && !isLocalImageProvider(provider)
+
+function providerStateEntries(states?: Readonly<ProviderStates>) {
+  return Object.entries(states || {}).filter((entry): entry is [Provider, GenerationProviderState] =>
+    isCloudProvider(entry[0]) && !!entry[1])
+}
+
+export function activeGenerationProviderCooldowns(states?: Readonly<ProviderStates>) {
+  const now = Date.now()
+  const active: Partial<Record<Provider, string>> = {}
+  for (const [provider, state] of providerStateEntries(states)) {
+    if (cooldownTime(state) > now) active[provider] = state.cooldownUntil
+  }
+  return active
+}
+
+function mergeProviderStates(resources: readonly GalleryResources[]): ProviderStates {
+  const merged: ProviderStates = {}
+  for (const { generationProviderStates } of resources) {
+    for (const [provider, state] of providerStateEntries(generationProviderStates)) {
+      const previous = merged[provider]
+      merged[provider] = {
+        cooldownUntil: cooldownTime(previous) > cooldownTime(state) ? previous!.cooldownUntil : state.cooldownUntil,
+        consecutiveRateLimits: Math.max(previous?.consecutiveRateLimits || 0, state.consecutiveRateLimits || 0),
+      }
+    }
+  }
+  return merged
+}
 
 type TaskErrorCode = 'QUEUE_FULL' | 'TASK_KEY_CONFLICT' | 'REFERENCE_UNAVAILABLE' | 'SOURCE_TASK_UNAVAILABLE'
 export class TaskError extends Error {
@@ -72,6 +109,7 @@ export class GenerationTaskQueue {
   private workSaveRetries = new Map<string, { failures: number; nextAt: number }>()
   private executing = new Map<string, RunningExecution>()
   private pendingWrites = new Map<string, () => Promise<void>>()
+  private providerStateVersions = new Map<Provider, number>()
   lastError: string | null = null
   constructor(options: Options) { this.options = options }
   private async read(scope: GalleryScope): Promise<GalleryResources> {
@@ -204,7 +242,7 @@ export class GenerationTaskQueue {
     })
   }
   async cancel(scope: GenerationTaskScope, id: string) {
-    const job = await this.change(scope, id, job => { if (job.status === 'cancelled') return; if (job.status !== 'queued') throw new TaskError('任务已经开始，当前模型不支持可靠取消；请等待结果', 409); if (hasOriginalResult(job)) throw new TaskError('正在获取原结果，不会重新生成，不能通过取消排队撤销原任务', 409); job.status = 'cancelled' })
+    const job = await this.change(scope, id, job => { if (job.status === 'cancelled') return; if (job.status !== 'queued') throw new TaskError('任务已经开始，当前模型不支持可靠取消；请等待结果', 409); if (hasOriginalResult(job)) throw new TaskError('正在获取原结果，不会重新生成，不能通过取消排队撤销原任务', 409); job.status = 'cancelled'; delete job.retryNowRequested; delete job.nextRetryAt })
     return job
   }
   async resumeQuery(scope: GenerationTaskScope, id: string, key: string, expectedVersion: number) {
@@ -244,37 +282,88 @@ export class GenerationTaskQueue {
     this.schedule(); return job
   }
   isExecuting(id: string) { return this.executing.has(id) || this.pendingWrites.has(id) }
-  async providerCooldowns(scope: GenerationTaskScope): Promise<Partial<Record<GenerationTaskInput['provider'], string>>> {
+  async retryNow(scope: GenerationTaskScope, id: string) {
+    if (this.disposed) throw new TaskError('服务正在停止，请稍后重试', 503)
+    this.scopes.set(scope.workspaceId, scope)
+    const job = await this.change(scope, id, async (current, resources) => {
+      if (current.status !== 'queued' || current.deletedAt || current.purgePending ||
+          current.providerNetworkPaused || hasOriginalResult(current) || this.isExecuting(id)) {
+        throw new TaskError('当前任务不能提前重试', 409)
+      }
+      if (current.retryNowRequested) return
+      const sets = await this.providerResources(scope, resources)
+      const provider = current.input.provider
+      const cooldown = isCloudProvider(provider)
+        ? Math.max(...sets.map(set => cooldownTime(set.resources.generationProviderStates?.[provider])))
+        : 0
+      if (Math.max(cooldown, Date.parse(current.nextRetryAt || '') || 0) <= Date.now()) {
+        throw new TaskError('当前任务没有等待重试或冷却', 409)
+      }
+      delete current.nextRetryAt
+      current.retryNowRequested = true
+    })
+    await this.start()
+    this.schedule()
+    return job
+  }
+  async providerCooldowns(scope: GenerationTaskScope) {
     this.scopes.set(scope.workspaceId, scope)
     const repository = this.options.repository
     if (repository instanceof JsonGalleryRepository) {
-      const cooldown = repository.readOnlySnapshot().resources.generationProviderStates?.google?.cooldownUntil
-      return cooldown && Date.parse(cooldown) > Date.now() ? { google: new Date(cooldown).toISOString() } : {}
+      return activeGenerationProviderCooldowns(repository.readOnlySnapshot().resources.generationProviderStates)
     }
-    let until = 0
-    for (const entry of this.scopes.values()) until = Math.max(until, Date.parse((await this.read(entry)).generationProviderStates?.google?.cooldownUntil || '') || 0)
-    return until > Date.now() ? { google: new Date(until).toISOString() } : {}
+    const resources = await Promise.all([...this.scopes.values()].map(entry => this.read(entry)))
+    return activeGenerationProviderCooldowns(mergeProviderStates(resources))
+  }
+  // JSON uses one shared index; other repository implementations may store per scope.
+  private async providerResources(scope: GalleryScope, resources: GalleryResources) {
+    const sets = [{ scope, resources }]
+    if (!(this.options.repository instanceof JsonGalleryRepository)) {
+      for (const other of this.scopes.values()) if (other.workspaceId !== scope.workspaceId) {
+        sets.push({ scope: other, resources: await this.read(other) })
+      }
+    }
+    return sets
+  }
+  async clearProviderCooldowns(scope: GenerationTaskScope, providers: readonly Provider[]) {
+    if (!providers.length) return
+    for (const provider of providers) {
+      this.providerStateVersions.set(provider, (this.providerStateVersions.get(provider) ?? 0) + 1)
+    }
+    await this.options.coordinator.run(async () => {
+      for (const set of await this.providerResources(scope, await this.read(scope))) {
+        const states = set.resources.generationProviderStates
+        if (!states || !providers.some(provider => Object.hasOwn(states, provider))) continue
+        for (const provider of providers) delete states[provider]
+        await this.save(set.scope, set.resources)
+      }
+    })
+    if (this.started) this.schedule()
   }
   // Called only within the write coordinator, together with the task mutation.
-  private async googleState(scope: GenerationTaskScope, resources: GalleryResources, failure?: GenerationFailure) {
-    const sets: Array<{ scope: GalleryScope; resources: GalleryResources }> = [{ scope, resources }]
-    if (!(this.options.repository instanceof JsonGalleryRepository)) {
-      for (const other of this.scopes.values()) if (other.workspaceId !== scope.workspaceId) sets.push({ scope: other, resources: await this.read(other) })
-    }
-    const states = sets.map(s => s.resources.generationProviderStates?.google)
-    const previousUntil = Math.max(0, ...states.map(s => Date.parse(s?.cooldownUntil || '') || 0))
-    const count = failure ? Math.max(0, ...states.map(s => s?.consecutiveRateLimits || 0)) + 1 : 0
-    const base = this.options.retryDelayMs?.(count) ?? Math.min(30_000 * 2 ** Math.min(Math.max(count - 1, 0), 5), 600_000)
-    const delay = Math.max(base * (1 + Math.random() * .25), failure?.retryAfterMs || 0)
-    const until = failure ? Math.max(previousUntil, Date.now() + delay) : previousUntil
+  private async updateProviderState(scope: GenerationTaskScope, resources: GalleryResources, provider: Provider, failure?: GenerationFailure) {
+    const sets = await this.providerResources(scope, resources)
+    const previous = mergeProviderStates(sets.map(set => set.resources))[provider]
+    if (!failure && !previous?.consecutiveRateLimits && !cooldownTime(previous)) return 0
+    const count = failure ? (previous?.consecutiveRateLimits || 0) + 1 : 0
+    const now = Date.now()
+    const until = failure ? Math.min(now + MAX_COOLDOWN_MS, Math.max(
+      cooldownTime(previous), now + this.retryDelay(count, OVERLOAD_DELAYS, MAX_COOLDOWN_MS, failure),
+    )) : 0
     for (const set of sets) {
-      set.resources.generationProviderStates = { ...set.resources.generationProviderStates, google: { cooldownUntil: new Date(until).toISOString(), consecutiveRateLimits: count } }
+      set.resources.generationProviderStates = {
+        ...set.resources.generationProviderStates,
+        [provider]: { cooldownUntil: new Date(until).toISOString(), consecutiveRateLimits: count },
+      }
       if (set.resources !== resources) await this.save(set.scope, set.resources)
     }
     return until
   }
-  private retryDelay(retryCount: number) {
-    return this.options.retryDelayMs?.(retryCount) ?? Math.min(30_000 * 2 ** Math.max(0, retryCount - 1), 10 * 60_000)
+  private retryDelay(retryCount: number, delays: number[], cap: number, failure: GenerationFailure) {
+    const base = delays[Math.max(0, Math.min(retryCount - 1, delays.length - 1))]
+    const delay = this.options.retryDelayMs?.(retryCount) ?? Math.min(cap, Math.round(base * (1 + Math.random() * .25)))
+    const retryAfter = failure.retryAfterMs
+    return Math.ceil(Math.max(delay, retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter < 8.64e15 - Date.now() ? retryAfter : 0))
   }
   private armRetryWake(delayMs: number) {
     if (this.disposed) return
@@ -285,24 +374,31 @@ export class GenerationTaskQueue {
     this.retryWake = setTimeout(() => { this.retryWake = undefined; this.retryWakeAt = Infinity; this.schedule() }, Math.min(2_147_483_647, Math.max(5, delayMs)))
     this.retryWake.unref?.()
   }
-  private nextClaim(jobs: readonly GenerationTask[], cooldownUntil: number) {
+  private nextClaim(jobs: readonly GenerationTask[], states?: Readonly<ProviderStates>) {
     const queued = jobs.filter(job => job.status === 'queued')
     if (queued.length === 0) return
-    // A finished adapter waiting on storage does not occupy a provider slot.
-    const running = jobs.filter(job => job.status === 'running' && !this.pendingWrites.has(job.id))
-    const occupied = new Set(running.map(job => job.id))
-    for (const id of this.executing.keys()) occupied.add(id)
-    const occupiedJobs = jobs.filter(job => occupied.has(job.id))
-    const providerCount = (provider: GenerationTask['input']['provider']) => occupiedJobs.filter(job => isLocalImageProvider(provider) ? isLocalImageProvider(job.input.provider) : job.input.provider === provider).length
+    const occupied = jobs.filter(job => job.status === 'running' || this.executing.has(job.id))
     const now = Date.now()
-    for (const job of queued) {
-      const eligible = Math.max(Date.parse(job.nextRetryAt || '') || 0, job.input.provider === 'google' ? cooldownUntil : 0)
-      if (eligible > now) this.armRetryWake(eligible - now)
-    }
-    const googleBlocked = cooldownUntil > now
-    const concurrencyLimit = (provider: string) =>
-      (isImageGenerationProviderName(provider) ? this.options.maxConcurrentByProvider?.[provider] : undefined) ?? DEFAULT_PROVIDER_CONCURRENCY
-    return queued.filter(job => (job.input.provider !== 'google' || !googleBlocked) && providerCount(job.input.provider) < concurrencyLimit(job.input.provider) && !this.isExecuting(job.id) && (!job.nextRetryAt || Date.parse(job.nextRetryAt) <= now)).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))[0]
+    return queued.filter(job => {
+      if (this.isExecuting(job.id)) return false
+      const provider = job.input.provider
+      const supported = isImageGenerationProviderName(provider)
+      const state = isCloudProvider(provider) ? states?.[provider] : undefined
+      const probeOnly = (state?.consecutiveRateLimits || 0) > 0
+      const eligible = job.retryNowRequested ? 0 : Math.max(Date.parse(job.nextRetryAt || '') || 0, cooldownTime(state))
+      if (eligible > now) {
+        this.armRetryWake(eligible - now)
+        return false
+      }
+      const limit = probeOnly ? 1 : (supported ? this.options.maxConcurrentByProvider?.[provider] : undefined) ?? DEFAULT_PROVIDER_CONCURRENCY
+      const providerCount = occupied.filter(other =>
+        // Keep the half-open slot reserved until the probe's result is persisted.
+        (probeOnly || !this.pendingWrites.has(other.id)) &&
+        (isLocalImageProvider(provider) ? isLocalImageProvider(other.input.provider) : other.input.provider === provider)
+      ).length
+      return providerCount < limit
+    }).sort((a, b) => Number(!!b.retryNowRequested) - Number(!!a.retryNowRequested) ||
+      a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))[0]
   }
   private async claim(sharedScope?: GalleryScope): Promise<GenerationTask | null> {
     return this.options.coordinator.run(async () => {
@@ -310,8 +406,8 @@ export class GenerationTaskQueue {
       const sets: Array<{ scope: GalleryScope; resources: GalleryResources }> = []
       for (const scope of sharedScope ? [sharedScope] : this.scopes.values()) sets.push({ scope, resources: await this.read(scope) })
       const jobs = [...new Map(sets.flatMap(set => set.resources.generationTasks || []).map(job => [job.id, job])).values()]
-      const cooldownUntil = Math.max(0, ...sets.map(s => Date.parse(s.resources.generationProviderStates?.google?.cooldownUntil || '') || 0))
-      const next = this.nextClaim(jobs, cooldownUntil)
+      const states = sharedScope ? sets[0].resources.generationProviderStates : mergeProviderStates(sets.map(set => set.resources))
+      const next = this.nextClaim(jobs, states)
       if (!next) return null
       const set = sharedScope ? sets[0] : sets.find(set => set.scope.workspaceId === next.scope.workspaceId)!
       const claimed = set.resources.generationTasks!.find(job => job.id === next.id)!
@@ -320,13 +416,14 @@ export class GenerationTaskQueue {
       claimed.attemptCount = (claimed.attemptCount || 0) + 1
       claimed.attempts = [...(claimed.attempts || []), { sequence: claimed.attemptCount, startedAt: new Date().toISOString(), sent: false, outcome: 'running' as const }].slice(-8)
       delete claimed.nextRetryAt
+      delete claimed.retryNowRequested
       await this.save(set.scope, set.resources); return claimed
     })
   }
   private ownsAttempt(current: GenerationTask, job: GenerationTask) {
     return current.status === 'running' && current.runnerId === this.runnerId && current.attemptCount === job.attemptCount && !current.purgePending
   }
-  private async applyCompletion(current: GenerationTask, resources: GalleryResources, receipt: Pick<GenerationReceipt, 'result' | 'completedAt'>, sequence?: number) {
+  private async applyCompletion(current: GenerationTask, resources: GalleryResources, receipt: Pick<GenerationReceipt, 'result' | 'completedAt'>, sequence?: number, updateCooldown = true) {
     current.status = 'completed'
     current.result = receipt.result
     current.completedAt = receipt.completedAt
@@ -339,18 +436,19 @@ export class GenerationTaskQueue {
       attempt.endedAt = receipt.completedAt
       delete attempt.failure
     }
-    if (current.input.provider === 'google') await this.googleState(current.scope, resources)
+    if (updateCooldown && isCloudProvider(current.input.provider)) await this.updateProviderState(current.scope, resources, current.input.provider)
   }
   private async removeReceipt(id: string) {
     try { await this.options.removeReceipt?.(id) }
     catch { console.warn('[generation] 已保存到图库索引，但未能清理落盘回执') }
   }
-  private async complete(job: GenerationTask, output: ExecutionOutput) {
+  private async complete(job: GenerationTask, output: ExecutionOutput, stateVersion: number | undefined, endedAt: number) {
     const { afterReceiptSaved, completedAt = new Date().toISOString(), ...result } = output
-    await this.change(job.scope, job.id, async (current, resources) => {
+    const current = await this.change(job.scope, job.id, async (current, resources) => {
       if (!this.ownsAttempt(current, job)) throw new TaskError('任务所有者已变化', 409)
-      await this.applyCompletion(current, resources, { result, completedAt }, job.attemptCount)
+      await this.applyCompletion(current, resources, { result, completedAt }, job.attemptCount, this.isCurrentProviderVersion(job, stateVersion))
     })
+    this.logAttempt(current, endedAt, 'success')
     await this.removeReceipt(job.id)
     if (afterReceiptSaved) this.options.coordinator.detached(async () => {
       try { await afterReceiptSaved() } catch { console.warn('[local-image] Mac 图片已保存，远端副本清理未完成') }
@@ -393,17 +491,20 @@ export class GenerationTaskQueue {
   private runTask(job: GenerationTask) {
     if (this.disposed) return
     const controller = new AbortController()
+    const provider = job.input.provider
+    const stateVersion = isCloudProvider(provider) ? this.providerStateVersions.get(provider) : undefined
     const active = () => this.executing.get(job.id) === run && !controller.signal.aborted
-    const settle = (write: () => Promise<void>) => {
+    const settle = (write: (endedAt: number) => Promise<void>) => {
       if (!active()) return
       clearTimeout(run.timeout)
       this.executing.delete(job.id)
-      this.pendingWrites.set(job.id, write)
+      const endedAt = Date.now()
+      this.pendingWrites.set(job.id, () => write(endedAt))
       this.schedule()
     }
     const timeout = setTimeout(() => {
       const error = new TaskError('等待生成结果超时', 504, true)
-      settle(() => this.handleFailure(job, error))
+      settle(endedAt => this.handleFailure(job, error, stateVersion, endedAt))
       controller.abort(error)
     }, this.options.timeoutMs ?? 20 * 60_000)
     timeout.unref?.()
@@ -434,33 +535,58 @@ export class GenerationTaskQueue {
       })
     })
     void execution.then(
-      output => settle(() => this.complete(job, output)),
-      error => settle(() => this.handleFailure(job, error)),
+      output => settle(endedAt => this.complete(job, output, stateVersion, endedAt)),
+      error => settle(endedAt => this.handleFailure(job, error, stateVersion, endedAt)),
     )
   }
-  private async handleFailure(job: GenerationTask, error: unknown) {
-    await this.change(job.scope, job.id, async (current, resources) => {
+  private isCurrentProviderVersion(job: GenerationTask, stateVersion: number | undefined) {
+    const provider = job.input.provider
+    return !isCloudProvider(provider) || this.providerStateVersions.get(provider) === stateVersion
+  }
+  private logAttempt(job: GenerationTask, endedAt: number, outcome: 'success' | GenerationFailure['category'], retryAt = 0) {
+    const attempt = job.attempts?.at(-1)
+    if (!attempt || (!attempt.sent && !hasOriginalResult(job))) return
+    const { provider, model } = job.input
+    const loggedProvider = isImageGenerationProviderName(provider) ? provider : 'retired'
+    // Custom model IDs are user-supplied, and may accidentally contain a credential or URL.
+    const loggedModel = IMAGE_GENERATION_MODEL_DEFINITIONS.some(entry => entry.provider === provider && entry.model === model)
+      ? model : 'custom'
+    const status = job.failure?.httpStatus
+    const statusField = status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599 ? ` status=${status}` : ''
+    const retryField = retryAt ? ` retryInMs=${Math.max(0, retryAt - Date.now())}` : ''
+    const maxAttempts = (job.maxRetries ?? this.options.maxRetries ?? OVERLOAD_DELAYS.length) + 1
+    const number = (job.retryCount ?? 0) + (job.status === 'queued' ? 0 : 1)
+    const durationMs = Math.max(0, endedAt - Date.parse(attempt.requestStartedAt || attempt.startedAt))
+    console.info(`[generation-attempt] provider=${loggedProvider} model=${loggedModel} attempt=${number}/${Math.max(number, maxAttempts)} outcome=${outcome}${statusField}${retryField} durationMs=${durationMs}`)
+  }
+  private async handleFailure(job: GenerationTask, error: unknown, stateVersion: number | undefined, endedAt: number) {
+    let settled = false
+    let eligibleAt = 0
+    const current = await this.change(job.scope, job.id, async (current, resources) => {
       if (!this.ownsAttempt(current, job)) return
-      const maxRetries = this.options.maxRetries ?? 3
       const retryCount = current.retryCount ?? 0
       const failure = error instanceof TaskError && error.failure
         ? { ...error.failure }
         : describeImageGenerationFailure(error)
       const attempt = current.attempts?.find(entry => entry.sequence === job.attemptCount)
-      const resumable = !!current.upstreamTaskId && !!this.options.resumable?.(current)
-      const transientQueryFailure = resumable && (
-        failure.category === 'network' || failure.category === 'unavailable' ||
-        failure.category === 'download' && (!failure.httpStatus || failure.httpStatus >= 500 || failure.httpStatus === 429) &&
+      const original = hasOriginalResult(current)
+      const overload = isProviderOverload(failure)
+      const transient = failure.category === 'network' || failure.category === 'unavailable'
+      const transientDownload = failure.category === 'download' &&
+        (!failure.httpStatus || failure.httpStatus >= 500 || failure.httpStatus === 429) &&
         failure.providerCode !== 'UNTRUSTED_IMAGE_URL'
-      )
-      const rateLimited = failure.category === 'rate_limit'
-      failure.retryable = rateLimited || transientQueryFailure
-      if (transientQueryFailure) {
+      const queryRetry = original && this.options.resumable?.(current) && (overload || transient || transientDownload)
+      failure.retryable = original ? !!queryRetry : overload || transient
+      const maxRetries = this.options.maxRetries ?? (overload ? OVERLOAD_DELAYS.length : queryRetry ? 3 : TRANSIENT_DELAYS.length)
+      if (failure.retryable) current.maxRetries = maxRetries
+      const canRetry = failure.retryable && retryCount < maxRetries
+      if (queryRetry) {
         failure.message = '原任务结果查询或取图暂时失败，不会重新生成'
-      } else if (attempt?.sent && (failure.category === 'network' || failure.category === 'unavailable')) {
+      } else if (attempt?.sent && transient && failure.uncertain) {
         const reason = failure.category === 'network' ? '请求超时或连接中断' : '生成服务返回错误'
-        failure.message = `${reason}，上游可能仍在处理；如需重新生成请手动再试一次`
-      } else if (error instanceof TaskError && !error.failure && !rateLimited) {
+        failure.message = canRetry ? `${reason}，前次请求结果未确认`
+          : `${reason}，上游可能仍在处理；如需重新生成请手动再试一次`
+      } else if (error instanceof TaskError && !error.failure && !overload && !transient) {
         failure.message = safeGenerationDetail(error.message)
         failure.uncertain = error.uncertain
       }
@@ -468,26 +594,32 @@ export class GenerationTaskQueue {
       if (attempt) {
         attempt.outcome = 'failed'
         attempt.failure = structuredClone(failure)
-        attempt.endedAt = new Date().toISOString()
+        attempt.endedAt = new Date(endedAt).toISOString()
       }
-      if (current.input.provider === 'google' && rateLimited) {
-        const until = await this.googleState(job.scope, resources, failure)
-        this.armRetryWake(until - Date.now())
+      let cooldown = 0
+      if (overload && isCloudProvider(current.input.provider) && this.isCurrentProviderVersion(job, stateVersion)) {
+        cooldown = await this.updateProviderState(job.scope, resources, current.input.provider, failure)
+        this.armRetryWake(cooldown - Date.now())
       }
       delete current.runnerId
       delete current.runnerPid
-      if (failure.retryable && retryCount < maxRetries) {
+      settled = true
+      if (canRetry) {
         current.status = 'queued'
         current.retryCount = retryCount + 1
-        const delay = Math.max(this.retryDelay(current.retryCount), failure.retryAfterMs ?? 0)
-        current.nextRetryAt = new Date(Date.now() + delay).toISOString()
+        const delay = this.retryDelay(current.retryCount, overload ? OVERLOAD_DELAYS : TRANSIENT_DELAYS,
+          overload ? MAX_COOLDOWN_MS : 30_000, failure)
+        const retryAt = Date.now() + delay
+        current.nextRetryAt = new Date(retryAt).toISOString()
         current.error = `自动重试中（第 ${current.retryCount}/${maxRetries} 次）：${failure.message}`
-        this.armRetryWake(delay)
+        eligibleAt = Math.max(cooldown, retryAt)
+        this.armRetryWake(eligibleAt - Date.now())
         return
       }
       current.status = 'failed'
       current.error = failure.retryable ? `自动重试已用尽（${maxRetries} 次）：${failure.message}` : failure.message
     })
+    if (settled) this.logAttempt(current, endedAt, current.failure!.category, eligibleAt)
   }
   private async flushPendingWrites() {
     let failed = false
@@ -519,8 +651,8 @@ export class GenerationTaskQueue {
     }
     while (!this.disposed) {
       const jobs = snapshot.resources.generationTasks || []
-      const cooldown = Date.parse(snapshot.resources.generationProviderStates?.google?.cooldownUntil || '') || 0
-      const next = this.nextClaim(jobs, cooldown)
+      if (this.wakeRequested && this.pendingWrites.size) return
+      const next = this.nextClaim(jobs, snapshot.resources.generationProviderStates)
       if (!next) {
         // Running jobs must still be checked for a dead owner even if JSON didn't change.
         let nextWakeAt = Infinity
@@ -552,6 +684,7 @@ export class GenerationTaskQueue {
         await this.recover()
         await this.savePendingWorks()
         while (!this.disposed) {
+          if (this.wakeRequested && this.pendingWrites.size) break
           const job = await this.claim()
           if (!job) break
           this.runTask(job)

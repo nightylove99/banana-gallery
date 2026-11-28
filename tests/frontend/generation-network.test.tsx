@@ -16,6 +16,16 @@ it('treats an HTML 502 as temporary unavailability without invalidating Access',
   } finally { window.removeEventListener('banana-session-expired', expired) }
 })
 
+it('preserves an HTTP-date Retry-After and the structured entry error code', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-11-01T00:00:00Z'))
+  vi.stubGlobal('fetch', async () => Response.json({ code: 'RATE_LIMITED' }, {
+    status: 429,
+    headers: { 'Retry-After': 'Sun, 01 Nov 2026 00:00:08 GMT' },
+  }))
+  await expect(taskRequest('', {})).rejects.toMatchObject({ status: 429, code: 'RATE_LIMITED', retryAfterMs: 8000 })
+})
+
 it('polls the limited feed and aborts a hanging request at 15s', async () => {
   vi.useFakeTimers()
   const fetch = vi.fn((_url, { signal }: RequestInit) => new Promise<Response>((_, reject) => {

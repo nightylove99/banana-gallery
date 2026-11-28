@@ -808,7 +808,7 @@ export default function GeneratePage() {
         } else if (isSubmissionUnconfirmed(error)) {
           await check()
         } else {
-          if (error instanceof ApiHttpError && error.status >= 400 && error.status < 500 && ![401, 409, 429].includes(error.status)) {
+          if (error instanceof ApiHttpError && error.status >= 400 && error.status < 500) {
             finishSubmission(pending.key)
           }
           throw error
@@ -875,11 +875,18 @@ export default function GeneratePage() {
     if (receiptReadFailed) throw new Error('提交记录无法读取，已暂停新提交')
     const existing = pendingSubmission
     if (existing && existing.historyTaskId !== job.id) throw new Error('请先核对上一次提交，当前草稿可以继续编辑')
-    if (existing) { await sendSubmission(existing, refs, 'retry'); return }
-    const pending = { key: historyRetryKey(job), historyTaskId: job.id, input: { ...structuredClone(job.input), provider } }
-    persistSubmission(taskScope, pending)
-    setPendingSubmission(pending)
-    await sendSubmission(pending)
+    const pending = existing ?? { key: historyRetryKey(job), historyTaskId: job.id, input: { ...structuredClone(job.input), provider } }
+    if (!existing) {
+      persistSubmission(taskScope, pending)
+      setPendingSubmission(pending)
+    }
+    try {
+      await sendSubmission(pending, refs, existing ? 'retry' : 'new')
+    } catch (error) {
+      const rejection = entryRejection(error)
+      if (rejection) throw new Error(rejection.detail || rejection.title, { cause: error })
+      throw error
+    }
   }
   const resumeHistoryResult = async(job:GenerationTask) => {
     void autoDownloads.watch(job.id).catch(onDownloadError)
@@ -897,7 +904,8 @@ export default function GeneratePage() {
     try { await sendSubmission(pendingSubmission, refs, 'retry'); setActionBanner(null) }
     catch (error) {
       if (!showUnavailableSource(error, pendingSubmission.input)) {
-        toast.error(error instanceof Error ? error.message : '尚未确认，请保留提交记录重试')
+        const rejection = entryRejection(error)
+        toast.error(rejection?.detail ?? (error instanceof Error ? error.message : '尚未确认，请保留提交记录重试'))
       }
     }
     finally { setGenerating(false) }
@@ -1000,7 +1008,7 @@ export default function GeneratePage() {
       if (!detachSource && showUnavailableSource(err, { sourceAssetId, sourceTaskId })) return
       const message = err instanceof Error ? err.message : '未知错误'
       const status = err instanceof ApiHttpError ? err.status : undefined
-      const { title, detail } = presentationForHttpActionError(status, message)
+      const { title, detail } = entryRejection(err) ?? presentationForHttpActionError(status, message)
       setActionBanner({ title, detail })
       toast.error(detail ? `生成失败：${detail}` : `生成失败：${title}`)
     } finally {
@@ -1074,7 +1082,35 @@ export default function GeneratePage() {
     toast.success('已存为配方！')
   }
   const showHistoryResult = (job: GenerationTask) => { if (job.result) { setResult({ ...job.result, taskId: job.id, workAssetId: job.workAssetId, automaticWork: job.workSavePending !== undefined || !!job.workAssetId, referenceFilenames: job.input.referenceFilenames, sourceAssetId: job.input.sourceAssetId }); setActionBanner(null); requestAnimationFrame(() => resultSectionRef.current?.scrollIntoView({block:'start'})) } }
-  const draftFromHistory = (job: GenerationTask) => {historyNavigation.current++;return openHistoryDraft({ prompt: job.input.prompt, sourceTaskId: job.input.sourceTaskId, sourceAssetId: job.input.sourceAssetId, refs: job.input.referenceFilenames.map((filename, index) => ({ id: crypto.randomUUID(), serverFilename: filename, note: job.input.referenceNotes?.[index] })), selectedModelKey: `${job.input.provider}:${job.input.model}`, aspectRatio: job.input.aspectRatio, imageSize: job.input.imageSize || '2K', quality: job.input.quality || 'high' })}
+  const draftFromHistory = (job: GenerationTask, alternate?: GenerationModelStatus) => {
+    historyNavigation.current++
+    const input = job.input
+    return openHistoryDraft({
+      prompt: input.prompt,
+      sourceTaskId: input.sourceTaskId,
+      sourceAssetId: input.sourceAssetId,
+      refs: input.referenceFilenames.map((filename, index) => ({
+        id: crypto.randomUUID(), serverFilename: filename, note: input.referenceNotes?.[index],
+      })),
+      selectedModelKey: alternate ? imageGenerationModelKey(alternate.provider, alternate.model) : `${input.provider}:${input.model}`,
+      aspectRatio: input.aspectRatio,
+      imageSize: input.imageSize || '2K',
+      quality: input.quality || 'high',
+    })
+  }
+  const availableRetryModels = modelOptions.filter(model => model.available && model.provider !== 'demo')
+  const alternateModelFor = (job: GenerationTask) => {
+    if (modelStatus !== 'ready' || availableRetryModels.length < 2) return undefined
+    const { provider, model, referenceFilenames } = job.input
+    const originalKey = imageGenerationModelKey(provider, model)
+    const alternates = availableRetryModels.filter(option => imageGenerationModelKey(option.provider, option.model) !== originalKey)
+    const compatible = alternates.filter(option => option.maxReferenceImages >= referenceFilenames.length)
+    return compatible.find(option => option.provider !== provider) ?? compatible[0] ?? alternates[0]
+  }
+  const switchHistoryChannel = async (job: GenerationTask) => {
+    const alternate = alternateModelFor(job)
+    if (alternate) await draftFromHistory(job, alternate)
+  }
   const continueFromHistory = async (job: GenerationTask) => {
     if (!job.result) return
     const navigation=++historyNavigation.current, revision=draftRevision.current
@@ -1588,7 +1624,7 @@ export default function GeneratePage() {
                   <span className="text-xs text-zinc-500">共 {historyMeta.total} 条任务</span>
                 )}
               </header>
-            <GenerationHistory key={taskScope} revision={historyRevision} requestFull={requestFullHistory} fullRetryKey={fullHistoryRetryKey} onHistoryMeta={setHistoryMeta} onTasks={handleHistoryTasks} pendingQueryIds={pendingQueryIds} pendingSubmission={!!pendingSubmission} pendingRetryId={pendingSubmission?.historyTaskId} onRetryGeneration={retryHistoryGeneration} onResumeResult={resumeHistoryResult} onRetrySave={async job=>{if(!job.result)return;await saveGeneratedToGallery({taskId:job.id,filename:job.result.filename,prompt:job.input.prompt,width:job.result.width,height:job.result.height,referenceFilenames:job.input.referenceFilenames,assetType:'work'});toast.success('作品已保存')}} onSaveRecipe={saveHistoryRecipe} onResult={showHistoryResult} onPreview={job => { if (job.result) setLightbox({ src: imageAssetUrl(job.result.filename), alt: '生成历史大图', downloadFilename: job.result.filename, taskId: job.id, workAssetId: job.workAssetId }) }} onPreviewReference={(filename, label) => setLightbox({ src: referenceAssetUrl(filename), alt: label, downloadFilename: filename })} onDraft={job => { void draftFromHistory(job) }} onContinue={async job => { await continueFromHistory(job) }} hasWork={job => recentWorks.some(work => work.job.id === job.id && work.saved)} works={<>
+            <GenerationHistory key={taskScope} revision={historyRevision} requestFull={requestFullHistory} fullRetryKey={fullHistoryRetryKey} onHistoryMeta={setHistoryMeta} onTasks={handleHistoryTasks} pendingQueryIds={pendingQueryIds} pendingSubmission={!!pendingSubmission} pendingRetryId={pendingSubmission?.historyTaskId} onRetryGeneration={retryHistoryGeneration} canSwitchChannel={job => !!alternateModelFor(job)} onSwitchChannel={switchHistoryChannel} onResumeResult={resumeHistoryResult} onRetrySave={async job=>{if(!job.result)return;await saveGeneratedToGallery({taskId:job.id,filename:job.result.filename,prompt:job.input.prompt,width:job.result.width,height:job.result.height,referenceFilenames:job.input.referenceFilenames,assetType:'work'});toast.success('作品已保存')}} onSaveRecipe={saveHistoryRecipe} onResult={showHistoryResult} onPreview={job => { if (job.result) setLightbox({ src: imageAssetUrl(job.result.filename), alt: '生成历史大图', downloadFilename: job.result.filename, taskId: job.id, workAssetId: job.workAssetId }) }} onPreviewReference={(filename, label) => setLightbox({ src: referenceAssetUrl(filename), alt: label, downloadFilename: filename })} onDraft={job => { void draftFromHistory(job) }} onContinue={async job => { await continueFromHistory(job) }} hasWork={job => recentWorks.some(work => work.job.id === job.id && work.saved)} works={<>
             <div className="grid grid-cols-2 gap-3 @min-[520px]:grid-cols-3 @min-[860px]:grid-cols-4 @min-[1100px]:grid-cols-5">
               {recentWorks.slice(0, recentWorkLimit).map(({ image, job }) => {
                 const duration = generationTaskDuration(job)
@@ -1878,6 +1914,16 @@ function draftFromPageState(state: GeneratePageState & { resolution?: string }):
     })),
     aspectRatio: state.aspectRatio || '1:1', imageSize: state.imageSize || state.resolution || '2K',
     quality: state.quality || 'high',
+  }
+}
+
+function entryRejection(error: unknown): ActionErrorBanner | undefined {
+  if (!(error instanceof ApiHttpError)) return undefined
+  if (error.code === 'QUEUE_FULL') {
+    return { title: '生成队列已满', detail: '请等待部分任务完成后再次提交。' }
+  }
+  if (error.status === 429 && error.retryAfterMs !== undefined) {
+    return { title: '请求过于频繁', detail: `请等待约 ${Math.ceil(error.retryAfterMs / 1000)} 秒后再次提交。` }
   }
 }
 

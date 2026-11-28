@@ -13,7 +13,7 @@ import { createPreferencesRouter } from './routes/preferences'
 import { captureStorageIndex, storageSummary } from './personal/storage-summary'
 import { checkForAppUpdate } from './personal/update-check'
 import { createReferenceLibraryRouter } from './routes/reference-library'
-import { GenerationTaskQueue, LOCAL_ACTIVE_LIMIT, TaskError } from './generation/task-queue'
+import { activeGenerationProviderCooldowns, GenerationTaskQueue, LOCAL_ACTIVE_LIMIT, TaskError } from './generation/task-queue'
 import { generationTaskReceipts } from './generation/task-receipts'
 import { hasOriginalResult } from '../src/lib/generation-task-actions'
 import { parseTaskInput } from './generation/task-input'
@@ -333,8 +333,9 @@ export function createApp({
         agentTokenConfigured: Boolean(agentApiToken),
         skillPath: 'skills/banana-gallery',
       }),
-      refresh: () => {
+      refresh: async (providers, req) => {
         generation = buildGenerationRuntime(providerConfig.resolve())
+        if (req.authSession) await taskQueue.clearProviderCooldowns(sessionScope(req.authSession), providers)
       },
     }))
   }
@@ -1565,8 +1566,8 @@ export function createApp({
     readReceipt: receipts.read, removeReceipt: receipts.remove,
     maxConcurrentByProvider: { google: 1, demo: 1, 'qwen-local': 1, 'krea-local': 1 },
     resumable: hasOriginalResult,
-    maxRetries: 3,
-    retryDelayMs: retryCount => Math.min((generationRetryBaseDelayMs ?? 30_000) * 2 ** Math.max(0, retryCount - 1), 10 * 60_000),
+    retryDelayMs: generationRetryBaseDelayMs === undefined ? undefined
+      : retryCount => Math.min(generationRetryBaseDelayMs * 2 ** Math.max(0, retryCount - 1), 10 * 60_000),
     execute: async (job, control) => {
       const { input } = job
       if (isRetiredSeedreamRequest(input.provider, input.model, input.imageSize)) {
@@ -1727,12 +1728,13 @@ export function createApp({
     const { job, code } = entry
     const result = job.result
     const cooldowns = await taskQueue.providerCooldowns(scope)
-    const providerCooldownUntil = isImageGenerationProviderName(job.input.provider) ? cooldowns[job.input.provider] : undefined
+    const providerCooldownUntil = !job.retryNowRequested && isImageGenerationProviderName(job.input.provider) ? cooldowns[job.input.provider] : undefined
     if (publicTaskResponse(req)) return res.json({ ...agentTask(job, code), providerCooldownUntil })
     res.json({
       id: job.id,
       status: job.status,
       error: job.error,
+      maxRetries: job.maxRetries,
       nextRetryAt: job.nextRetryAt,
       providerCooldownUntil,
       workSavePending: job.workSavePending,
@@ -1849,8 +1851,7 @@ export function createApp({
     if (jsonRepository) {
       const snapshot = jsonRepository.readOnlySnapshot()
       view = cachedGenerationListView(snapshot, scope.workspaceId, limit)
-      const cooldown = snapshot.resources.generationProviderStates?.google?.cooldownUntil
-      cooldowns = cooldown && Date.parse(cooldown) > Date.now() ? { google: new Date(cooldown).toISOString() } : {}
+      cooldowns = activeGenerationProviderCooldowns(snapshot.resources.generationProviderStates)
     } else {
       cooldowns = await taskQueue.providerCooldowns(scope)
       const scoped = await taskQueue.list(scope)
@@ -1871,7 +1872,7 @@ export function createApp({
     const tasks = view.tasks.map(job => ({
       ...job,
       executing: executing.has(job.id) || undefined,
-      providerCooldownUntil: isImageGenerationProviderName(job.input.provider) ? cooldowns[job.input.provider] : undefined,
+      providerCooldownUntil: !job.retryNowRequested && isImageGenerationProviderName(job.input.provider) ? cooldowns[job.input.provider] : undefined,
     }))
     return res.json({ tasks, error, canPurge: true, ...view.summary })
   })
@@ -2079,6 +2080,7 @@ export function createApp({
     try {
       const id = String(req.params.id), action = req.params.action
       const job = action === 'resume-query' ? await taskQueue.resumeQuery(scope, id, req.body?.key, req.body?.expectedVersion)
+        : action === 'retry-now' ? await taskQueue.retryNow(scope, id)
         : action === 'cancel' ? await taskQueue.cancel(scope, id)
         : action === 'acknowledge' && req.body?.confirm === true ? await taskQueue.acknowledge(scope, id)
         : action === 'trash' ? await taskQueue.trash(scope, id, true)

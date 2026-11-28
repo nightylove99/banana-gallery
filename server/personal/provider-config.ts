@@ -8,6 +8,8 @@ import type { ProviderConfigStatus } from '../../src/types'
 
 export const SERVICE_ACCOUNT_MAX_BYTES = 256 * 1024
 
+export type ConfigurableGenerationProvider = 'google' | 'openai-compatible'
+
 type StoredConfig = {
   google?: { apiKey?: string; location?: string }
   openaiCompatible?: { apiKey?: string; baseUrl?: string; model?: string }
@@ -117,6 +119,7 @@ export class ProviderConfig {
     if (google.clearServiceAccount !== undefined && typeof google.clearServiceAccount !== 'boolean') {
       throw new ProviderConfigError('清除服务账号的参数无效')
     }
+    const clearsAccount = google.clearServiceAccount === true && fs.existsSync(this.accountFile)
     writePrivateJson(this.configFile, next)
     if (google.clearServiceAccount) {
       try {
@@ -126,10 +129,20 @@ export class ProviderConfig {
         throw error
       }
     }
+    const changed: ConfigurableGenerationProvider[] = []
+    if (clearsAccount || previous.google?.apiKey !== next.google?.apiKey || previous.google?.location !== next.google?.location) {
+      changed.push('google')
+    }
+    if (previous.openaiCompatible?.apiKey !== next.openaiCompatible?.apiKey ||
+        previous.openaiCompatible?.baseUrl !== next.openaiCompatible?.baseUrl) {
+      changed.push('openai-compatible')
+    }
+    return changed
   }
 
-  upload(input: unknown) {
+  upload(input: unknown): ConfigurableGenerationProvider[] {
     writePrivateJson(this.accountFile, serviceAccount(input))
+    return ['google']
   }
 
   resolve() {

@@ -82,7 +82,7 @@ it('aborts a timed-out adapter and releases its slot even when the adapter ignor
   await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.key==='next')?.status).toBe('completed'))
   expect(aborted).toBe(true)
   finish({...input,filename:'late.png',width:1,height:1})
-  await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.key==='slow')).toMatchObject({status:'failed'}))
+  await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.key==='slow')).toMatchObject({status:'queued',retryCount:1,maxRetries:2}))
   expect((await queue.list(scope)).find(job=>job.key==='slow')?.result).toBeUndefined()
  } finally { await queue.stop(); vi.useRealTimers() }
 })
@@ -127,17 +127,15 @@ it('auto-retries temporary failures with backoff and does not block later tasks'
   expect(retried.find(j=>j.id===first.id)?.result?.filename).toBe('retried.png')
  }finally{await queue.stop()}
 })
-it('never resends a generation after an upstream 503',async()=>{
+it('retries a 503 using the explicit test budget',async()=>{
  const {repo,coordinator}=fixture()
  const execute=vi.fn(async (_job: unknown, control: import('../../server/generation/task-queue').TaskControl)=>{await control.onRequestStarted(); throw new TaskError('upstream unavailable',503,true,true)})
  const queue=new GenerationTaskQueue({repository:repo,coordinator,execute:execute as never,retryDelayMs:()=>5,maxRetries:2})
  try{
   const first=await queue.submit(scope,'fail-key',{...input,prompt:'first'})
   await vi.waitFor(async()=>expect((await queue.list(scope)).find(j=>j.id===first.id)?.status).toBe('failed'))
-  expect(execute).toHaveBeenCalledTimes(1)
-  const second=await queue.submit(scope,'later-key',{...input,prompt:'later'})
-  await vi.waitFor(()=>expect(execute.mock.calls.length).toBe(2))
-  expect((await queue.list(scope)).find(j=>j.id===second.id)?.status).not.toBe('cancelled')
+  expect(execute).toHaveBeenCalledTimes(3)
+  expect((await queue.list(scope)).find(j=>j.id===first.id)).toMatchObject({maxRetries:2,retryCount:2,attemptCount:3})
  }finally{await queue.stop()}
 })
 it('keeps completed results through restart and marks an interrupted request failed without resubmitting',async()=>{
@@ -158,7 +156,7 @@ it('continues polling the original upstream job on restart and lets later tasks 
  const timeoutQueue=new GenerationTaskQueue({repository:repo,coordinator,execute:slow as never,timeoutMs:10})
  try{
   await timeoutQueue.submit(scope,'timeout',input)
-  await vi.waitFor(async()=>expect((await timeoutQueue.list(scope)).at(-1)?.status).toBe('failed'))
+  await vi.waitFor(async()=>expect((await timeoutQueue.list(scope)).at(-1)).toMatchObject({status:'queued',retryCount:1,maxRetries:2}))
   const next=await timeoutQueue.submit(scope,'after-timeout',input)
   await vi.waitFor(()=>expect(slow).toHaveBeenCalledTimes(2))
   expect((await timeoutQueue.list(scope)).find(job=>job.id===next.id)?.status).not.toBe('queued')
@@ -242,15 +240,15 @@ it('does not submit when the send marker cannot be persisted',async()=>{
   expect(submitted).not.toHaveBeenCalled()
  }finally{await queue.stop()}
 })
-it('stops after the default three extra retries for a confirmed rate limit',async()=>{
+it.each([[429,4],[503,4],[500,2],[502,2],['fetch failed',2]] as const)('bounds automatic retries for %s to %d',async(failure,maxRetries)=>{
  const {repo,coordinator}=fixture()
- const execute=vi.fn(async()=>{throw Object.assign(new Error('limited'),{status:429})})
+ const execute=vi.fn(async()=>{throw typeof failure==='number' ? Object.assign(new Error('upstream'),{status:failure}) : new Error(failure)})
  const queue=new GenerationTaskQueue({repository:repo,coordinator,execute,retryDelayMs:()=>10})
  try{
-  await queue.submit(scope,'three-extra',input)
+  await queue.submit(scope,'bounded-retries',input)
   await vi.waitFor(async()=>expect((await queue.list(scope))[0].status).toBe('failed'),{timeout:5000})
-  expect(execute).toHaveBeenCalledTimes(4)
-  expect((await queue.list(scope))[0].retryCount).toBe(3)
+  expect(execute).toHaveBeenCalledTimes(maxRetries+1)
+  expect((await queue.list(scope))[0]).toMatchObject({maxRetries,retryCount:maxRetries,attemptCount:maxRetries+1})
  }finally{await queue.stop()}
 })
 it('re-queries a timed-out resumable task without waiting for a late rejection', async () => {
@@ -318,7 +316,7 @@ it('successful retry retains both attempt outcomes instead of erasing its first 
   expect((await queue.list(scope))[0].attempts?.map(a=>a.outcome)).toEqual(['failed','completed'])
  }finally{await queue.stop()}
 })
-it.each([[0,0,0,30000],[0,1,0,37500],[10,0,0,600000],[1,0,900000,900000]] as const)('Google channel backoff count=%i jitter=%i server=%i yields %i ms',async(previous,random,server,expected)=>{
+it.each([[0,0,0,8000],[0,1,0,10000],[1,0,0,18000],[2,0,0,35000],[3,0,0,60000],[10,0,0,60000],[1,0,900000,90000]] as const)('Google channel backoff count=%i jitter=%i server=%i yields %i ms',async(previous,random,server,expected)=>{
  const {repo,coordinator}=fixture(),now=Date.now()
  const clock=vi.spyOn(Date,'now').mockReturnValue(now),rng=vi.spyOn(Math,'random').mockReturnValue(random)
  await repo.saveResources({generationProviderStates:{google:{consecutiveRateLimits:previous,cooldownUntil:new Date(0).toISOString()}}})
@@ -333,7 +331,7 @@ it.each([[0,0,0,30000],[0,1,0,37500],[10,0,0,600000],[1,0,900000,900000]] as con
 })
 it('attempt history stays bounded while the total count survives',async()=>{
  const {repo,coordinator}=fixture();let finish!:(v:import('../../src/types').GenerateResult)=>void
- const queue=new GenerationTaskQueue({repository:repo,coordinator,timeoutMs:10,execute:async(_job,control)=>{
+ const queue=new GenerationTaskQueue({repository:repo,coordinator,timeoutMs:10,maxRetries:0,execute:async(_job,control)=>{
   await control.onRequestStarted();return new Promise(resolve=>{finish=resolve})
  }})
  try{
@@ -535,5 +533,78 @@ it('aborts an active run on stop and refuses new submissions', async () => {
   await queue.stop()
   expect(signal?.aborted).toBe(true)
   await expect(queue.submit(scope,'new-at-shutdown',input)).rejects.toMatchObject({status:503})
+ } finally {await queue.stop()}
+})
+
+it('uses the short backoff and preserves the classifier’s definitive pre-send diagnosis',async()=>{
+ const {repo,coordinator}=fixture()
+ const rng=vi.spyOn(Math,'random').mockReturnValue(0)
+ const queue=new GenerationTaskQueue({repository:repo,coordinator,execute:async(_job,control)=>{
+  await control.onRequestStarted()
+  throw new TaskError('DNS lookup failed',500,false,false,{category:'network',message:'DNS lookup failed',retryable:false,uncertain:false})
+ }})
+ try{
+  await queue.submit(scope,'pre-send',input)
+  await vi.waitFor(async()=>{
+   const [job]=await queue.list(scope)
+   expect(job).toMatchObject({status:'queued',maxRetries:2,retryCount:1,failure:{uncertain:false,message:'DNS lookup failed'}})
+   expect(Date.parse(job.nextRetryAt!)-Date.parse(job.updatedAt)).toBeGreaterThanOrEqual(4900)
+   expect(Date.parse(job.nextRetryAt!)-Date.parse(job.updatedAt)).toBeLessThanOrEqual(5000)
+  })
+ }finally{await queue.stop();rng.mockRestore()}
+})
+it('allows only one half-open cloud probe; success then restores normal concurrency',async()=>{
+ const {repo,coordinator}=fixture(), executing=new Map<string,()=>void>()
+ const queue=new GenerationTaskQueue({repository:repo,coordinator,execute:async job=>{
+  await new Promise<void>(resolve=>executing.set(job.key,resolve))
+  return {...job.input,filename:'probe.png',width:1,height:1}
+ }})
+ try{
+  await repo.saveResources({generationProviderStates:{seedream:{consecutiveRateLimits:1,cooldownUntil:new Date(0).toISOString()}}})
+  for(const key of ['probe-a','probe-b','probe-c'])await queue.submit(scope,key,{...input,provider:'seedream'})
+  await queue.submit(scope,'different-channel',input)
+  await vi.waitFor(()=>expect(executing.size).toBe(2))
+  expect([...executing.keys()].filter(key=>key.startsWith('probe-'))).toHaveLength(1)
+  const probe = [...executing].find(([key])=>key.startsWith('probe-'))!
+  probe[1]()
+  await vi.waitFor(()=>expect(executing.size).toBe(4))
+  expect((await repo.readResources()).generationProviderStates?.seedream?.consecutiveRateLimits).toBe(0)
+ }finally{await queue.stop()}
+})
+it('logs each settled outbound attempt without user input or provider diagnostics',async()=>{
+ const {repo,coordinator}=fixture()
+ const log=vi.spyOn(console,'info').mockImplementation(()=>{})
+ const queue=new GenerationTaskQueue({repository:repo,coordinator,retryDelayMs:()=>5,execute:async(job,control)=>{
+  await control.onRequestStarted()
+  if(job.attemptCount===1)throw Object.assign(new Error('Bearer fixture-key https://host.test/signed'),{status:429})
+  return {...job.input,filename:'private-output.png',width:1,height:1}
+ }})
+ try{
+  await queue.submit(scope,'private-task',{...input,model:'custom-private-model',referenceFilenames:['private-ref.png']})
+  await vi.waitFor(async()=>expect((await queue.list(scope))[0].status).toBe('completed'))
+  expect(log.mock.calls.map(([line])=>line)).toEqual([
+   expect.stringMatching(/^\[generation-attempt\] provider=google model=custom attempt=1\/5 outcome=rate_limit status=429 retryInMs=\d+ durationMs=\d+$/),
+   expect.stringMatching(/^\[generation-attempt\] provider=google model=custom attempt=2\/5 outcome=success durationMs=\d+$/),
+  ])
+ }finally{await queue.stop();log.mockRestore()}
+})
+
+it('does not reapply shared cooldown after an in-flight request from the old config fails',async()=>{
+ const {repo,coordinator}=fixture()
+ let rejectOld!: (error: Error)=>void
+ const execute = vi.fn(async (job: import('../../src/types').GenerationTask) => {
+  if (job.key === 'old-credentials') return new Promise<never>((_resolve,reject)=>{rejectOld=reject})
+  return {...job.input,filename:'new-credentials.png',width:1,height:1}
+ })
+ const queue = new GenerationTaskQueue({repository:repo,coordinator,execute,maxConcurrentByProvider:{google:1}})
+ try {
+  await queue.submit(scope,'old-credentials',input)
+  await vi.waitFor(()=>expect(rejectOld).toBeTypeOf('function'))
+  await queue.clearProviderCooldowns(scope,['google'])
+  rejectOld(Object.assign(new Error('upstream busy'),{providerCode:'ServiceUnavailable',retryAfterMs:60_000}))
+  await vi.waitFor(async()=>expect((await queue.list(scope))[0]).toMatchObject({status:'queued',retryCount:1,maxRetries:4}))
+  expect(await queue.providerCooldowns(scope)).toEqual({})
+  await queue.submit(scope,'new-credentials',input)
+  await vi.waitFor(async()=>expect((await queue.list(scope))[1]?.status).toBe('completed'))
  } finally {await queue.stop()}
 })

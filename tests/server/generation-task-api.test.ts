@@ -9,6 +9,7 @@ import {GenerationTaskQueue} from '../../server/generation/task-queue'
 import * as taskQuery from '../../server/generation/task-query'
 import {GalleryPaginationCache} from '../../server/gallery/pagination'
 import { createOpenAICompatibleRuntimeProvider } from '../../server/ai/openai-compatible-runtime'
+import { ProviderConfig } from '../../server/personal/provider-config'
 import { loadAppEnv } from '../../server/config/env'
 import type {ImageGenerationProvider} from '../../server/ai/image-generation-provider'
 import {GalleryWriteCoordinator} from '../../server/gallery/write-coordinator'
@@ -143,12 +144,12 @@ it('rejects inaccessible references and retries temporary provider failures auto
  expect((await request(fx.app).post('/api/generation-tasks').send({...input,key:'retry-temp'})).status).toBe(202)
  await vi.waitFor(async()=>{
   const job=(await request(fx.app).get('/api/generation-tasks')).body.tasks[0]
-  expect(job).toMatchObject({ status: 'failed', retryCount: 3, failure: { category: 'rate_limit' } })
+  expect(job).toMatchObject({ status: 'failed', retryCount: 4, maxRetries: 4, failure: { category: 'rate_limit' } })
  })
  await fx.restart()
- expect(generateImage).toHaveBeenCalledTimes(4)
+ expect(generateImage).toHaveBeenCalledTimes(5)
 })
-it('fails a disconnected Google request without pausing its next task or re-sending', async () => {
+it('retries a disconnected Google request without pausing its next task', async () => {
  const generateImage = vi.fn<ImageGenerationProvider['generateImage']>(async ({ onRequestStarted }) => {
   await onRequestStarted?.()
   if (generateImage.mock.calls.length === 1) throw new TypeError('terminated', { cause: { code: 'ECONNRESET' } })
@@ -162,11 +163,14 @@ it('fails a disconnected Google request without pausing its next task or re-send
  await vi.waitFor(async () => {
   const { body: { tasks } } = await api.get('/api/generation-tasks')
   expect(tasks.find((job: GenerationTask) => job.id === first.body.id)).toMatchObject({
-   status: 'failed', failure: { category: 'network', message: expect.stringContaining('上游可能仍在处理'), detail: 'terminated (ECONNRESET)' },
+   status: 'completed', maxRetries: 2, attempts: [
+    { outcome: 'failed', failure: { category: 'network', uncertain: true, detail: 'terminated (ECONNRESET)' } },
+    { outcome: 'completed' },
+   ],
   })
   expect(tasks.find((job: GenerationTask) => job.id === next.body.id)).toMatchObject({ status: 'completed' })
  })
- expect(generateImage).toHaveBeenCalledTimes(2)
+ expect(generateImage).toHaveBeenCalledTimes(3)
 })
 
 it('allows a legacy uncertain record to be trashed and purged without acknowledgment', async () => {
@@ -285,10 +289,10 @@ it('purges only confirmed failures in the history recycle bin and preserves shar
 
 it.each([
  ['Seedream 限流',()=>new SeedreamImageGenerationRequestError({status:429,providerCode:'RateLimitExceeded',providerMessage:'rate limited',requestId:'seed-429'}),'rate_limit',true],
- ['503 即使带限流字样也不重发',()=>new SeedreamImageGenerationRequestError({status:503,providerCode:'Throttling',providerMessage:'busy',requestId:'seed-503'}),'unavailable',false],
+ ['503 即使带限流字样也按服务不可用重试',()=>new SeedreamImageGenerationRequestError({status:503,providerCode:'Throttling',providerMessage:'busy',requestId:'seed-503'}),'unavailable',true],
  ['Seedream鉴权',()=>new SeedreamImageGenerationRequestError({status:401,providerCode:'AuthenticationError',providerMessage:'invalid key',requestId:'seed-401'}),'auth',false],
  ['每日额度',()=>Object.assign(new Error('daily quota exceeded'),{status:429,details:[{'@type':'type.googleapis.com/google.rpc.QuotaFailure',violations:[{quotaId:'GenerateRequestsPerDayPerProject'}]}]}),'quota',false],
- ['连接结果不明',()=>new Error('fetch failed'),'network',false],
+ ['连接结果不明',()=>new Error('fetch failed'),'network',true],
 ] as const)('classifies %s using original provider errors',async(_name,error,category,retryable)=>{
  const generateImage=vi.fn(async()=>{throw error()});const fx=fixture({generateImage})
  await request(fx.app).post('/api/generation-tasks').send({...input,key:'classified'})
@@ -1213,4 +1217,62 @@ it('prepares reference files even while the gallery write lock is busy', async (
    expect((await uploading).status).toBe(200)
   }
  } finally { finalize.mockRestore() }
+})
+
+it('retry-now bypasses a cloud cooldown for one job, not for its peers', async () => {
+ const generateImage = vi.fn(async () => {
+  throw Object.assign(new Error('busy'), { status: 503, retryAfterMs: 60_000 })
+ })
+ const fx = fixture({generateImage})
+ const api = request(fx.app)
+ const first = await api.post('/api/generation-tasks').send({...input,key:'early-probe'}).expect(202)
+ await vi.waitFor(async () => expect((await api.get('/api/generation-tasks')).body.tasks[0]).toMatchObject({
+  status:'queued',maxRetries:4,retryCount:1,providerCooldownUntil:expect.any(String),
+ }))
+ const peer = await api.post('/api/generation-tasks').send({...input,key:'stays-queued'}).expect(202)
+ await api.post(`/api/generation-tasks/${first.body.id}/retry-now`).send({}).expect(200)
+ await vi.waitFor(async () => {
+  const jobs = (await api.get('/api/generation-tasks')).body.tasks as GenerationTask[]
+  expect(jobs.find(job=>job.id===first.body.id)).toMatchObject({status:'queued',retryCount:2})
+  expect(jobs.find(job=>job.id===peer.body.id)).toMatchObject({status:'queued',providerCooldownUntil:expect.any(String)})
+ })
+ expect(generateImage).toHaveBeenCalledTimes(2)
+})
+
+it('reads the old standalone Google cooldown snapshot and clears only the reconfigured provider', async () => {
+ const fx = fixture({generateImage:vi.fn()})
+ const dataFile = path.join(fx.root,'gallery-data.json')
+ const future = new Date(Date.now()+60_000).toISOString()
+ const google = {cooldownUntil:future,consecutiveRateLimits:3}
+ const queueFile = generationTasksFileFor(dataFile)
+ fs.writeFileSync(queueFile, JSON.stringify({generationTasks:[storedJob('legacy-limit','queued')],generationProviderStates:{google}}))
+ const config = new ProviderConfig(dataFile, {GEMINI_API_KEY:'fixture-old'})
+ const app = createApp({
+  ai:{models:{generateContent:async()=>({candidates:[]})}}, strategy:{mode:'apiKey',apiKey:'fixture-old'},
+  dataFile, providerConfig:config, imagesDir:path.join(fx.root,'images'), referencesDir:path.join(fx.root,'references'),
+  userAuthMode:'local', localAuthSession:{user:{id:'test',email:'test@local'},workspace:{id:'test',name:'Test'}},
+ })
+ cleanup.unshift(async()=>{await app.locals.stopTaskQueue()})
+ const api = request(app)
+ const legacy = (await api.get('/api/generation-tasks').expect(200)).body.tasks[0]
+ expect(legacy).toMatchObject({id:'legacy-limit',status:'queued',providerCooldownUntil:future})
+ expect(legacy).not.toHaveProperty('maxRetries')
+ await api.put('/api/personal/provider-config').send({openaiCompatible:{baseUrl:'http://127.0.0.1:9876'}}).expect(200)
+ expect(JSON.parse(fs.readFileSync(queueFile,'utf8')).generationProviderStates.google).toEqual(google)
+ await api.put('/api/personal/provider-config').send({google:{apiKey:'fixture-new'}}).expect(200)
+ expect(JSON.parse(fs.readFileSync(queueFile,'utf8')).generationProviderStates).not.toHaveProperty('google')
+})
+
+it('retry-now rejects original-result, non-waiting, and Agent requests', async () => {
+ const fx = fixture({generateImage:vi.fn()},{agentApiToken:'fixture-agent-secret'})
+ const future = new Date(Date.now()+60_000).toISOString()
+ seedHistory(fx, [
+  queryJob('original-wait',{status:'queued',nextRetryAt:future}),
+  storedJob('not-queued','failed',{nextRetryAt:future}),
+  storedJob('eligible','queued',{nextRetryAt:future}),
+ ])
+ const api = request(fx.app)
+ await api.post('/api/generation-tasks/original-wait/retry-now').send({}).expect(409)
+ await api.post('/api/generation-tasks/not-queued/retry-now').send({}).expect(409)
+ await api.post('/api/generation-tasks/eligible/retry-now').set('Authorization','Bearer fixture-agent-secret').send({}).expect(403)
 })

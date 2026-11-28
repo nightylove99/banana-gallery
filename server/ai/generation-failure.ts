@@ -14,10 +14,38 @@ export function imageResponseDetail(body: unknown): string {
 }
 
 export function responseRetryDelay(response: Response): number | undefined {
-  const value = response.headers.get('retry-after')
+  return parseRetryAfter(response.headers.get('retry-after'))
+}
+
+export function parseRetryAfter(value: string | null): number | undefined {
   if (!value) return undefined
   const delay = /^\d+(\.\d+)?$/.test(value.trim()) ? Number(value) * 1000 : Date.parse(value) - Date.now()
-  return Number.isFinite(delay) && delay >= 0 ? delay : undefined
+  return validRetryDelay(delay)
+}
+
+function validRetryDelay(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+const quotaKeys = ['quotaValue', 'quota_limit_value', 'limit']
+
+function hasZeroQuota(evidence: string, ...sources: Record<string, unknown>[]): boolean {
+  return sources.some(source => quotaKeys.some(key => source[key] === 0 || source[key] === '0')) ||
+    /\b(?:quotaValue|quota_limit_value|limit)["']?\s*[:=]\s*(?:"0"|'0'|0)(?=$|[\s,;)}\]]|\.(?!\d))/i.test(evidence)
+}
+
+function quotaExplanation(evidence: string, providerCode: string, httpStatus?: number): string | undefined {
+  if (httpStatus === 402 || /insufficient[_ ](?:credits|balance)|billing_hard_limit_reached|ServiceOverdue|Arrearage|AccountOverdue|balance.{0,20}(?:insufficient|depleted)|余额不足/i.test(evidence)) {
+    return '账户余额不足或已达账单上限，请检查账单'
+  }
+  // AllocationQuota can also describe a short-window quota; do not assume it is daily.
+  if (/Throttling\.AllocationQuota/i.test(providerCode)) return undefined
+  if (/per[ _-]?day|daily.{0,30}(?:quota|limit)|(?:quota|limit).{0,30}daily|每日.{0,10}(?:额度|限额)/i.test(evidence)) {
+    return '已达每日生成限额，请等待额度恢复或切换模型'
+  }
+  if (/SetLimitExceeded|insufficient_quota/i.test(evidence)) {
+    return '生成额度不足，请检查账户配额或等待额度恢复'
+  }
 }
 
 export class ImageGenerationResponseError extends Error {
@@ -78,6 +106,11 @@ export function describeImageGenerationFailure(error: unknown): GenerationFailur
   try { serializedDetails = JSON.stringify(details ?? '') } catch { /* Invalid diagnostics must not prevent settlement. */ }
   const evidence = `${providerCode} ${message} ${serializedDetails}`
   const causeDetails = networkCauseDetails(error, message)
+  const networkEvidence = `${evidence} ${outer.name ?? ''} ${causeDetails.join(' ')}`
+  const notDelivered = /before secure TLS connection|\b(?:ENOTFOUND|ECONNREFUSED|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT)\b/i.test(networkEvidence)
+  const quota = httpStatus === 429 && hasZeroQuota(evidence, outer, nested)
+    ? '当前模型的配额为 0，请检查项目配额或切换模型'
+    : quotaExplanation(evidence, providerCode, httpStatus)
   let category: GenerationFailure['category'] = 'unknown'
   let explanation = '生成失败，服务未说明具体原因'
   let retryable = false
@@ -88,18 +121,19 @@ export function describeImageGenerationFailure(error: unknown): GenerationFailur
     category = 'no_image'; explanation = '未返回图片，原因未说明'; uncertain = false
   } else if (/SAFETY|PROHIBITED_CONTENT|RECITATION|BLOCKLIST|SPII|DataInspectionFailed|data_inspection_failed|SensitiveContentDetected|(?:Input|Output)(?:Text|Image)RiskDetection|content_policy_violation|content_filter|ContentFilter|ResponsibleAIPolicyViolation|blocked for potentially violating safety policies/i.test(evidence)) {
     category = 'blocked'; explanation = '本次生成被服务的内容策略拦截，请调整提示词或参考图'; uncertain = false
-  } else if ((/SetLimitExceeded|per[ _-]?day|daily.{0,30}(?:quota|limit)|(?:quota|limit).{0,30}daily|insufficient_credits|insufficient_balance|billing_hard_limit_reached|insufficient_quota|ServiceOverdue|Arrearage|AccountOverdue|balance.{0,20}(?:insufficient|depleted)|余额不足|每日.{0,10}(?:额度|限额)/i.test(evidence) && !/Throttling\.AllocationQuota/i.test(providerCode)) || httpStatus === 402) {
-    category = 'quota'; explanation = '额度或余额不足，请检查账户额度、账单或等待额度恢复'; uncertain = false
-  } else if (httpStatus === 401 || httpStatus === 403 || /API_KEY_INVALID|InvalidApiKey|InvalidAccessKey|Unauthorized|AccessDenied|AuthenticationError|_NOT_CONFIGURED|UnavailableError/i.test(`${evidence} ${outer.name}`)) {
+  } else if (quota) {
+    category = 'quota'; explanation = quota; uncertain = false
+  } else if (httpStatus === 401 || httpStatus === 403 || /API_KEY_INVALID|InvalidApiKey|InvalidAccessKey|Unauthorized|AccessDenied|AuthenticationError|_NOT_CONFIGURED|ImageGenerationUnavailableError/i.test(`${evidence} ${outer.name}`)) {
     category = 'auth'; explanation = '模型凭据、权限或配置不可用，请检查设置后再生成'; uncertain = false
   } else if (/ValidationError/.test(String(outer.name)) || /InvalidParameter|INVALID_ARGUMENT|invalid_request_error|BadRequest/.test(providerCode) || [400, 404, 413, 422].includes(httpStatus ?? 0)) {
     category = 'invalid_input'; explanation = '请求参数、模型或参考图不符合服务要求，请调整后再生成'; uncertain = false
   } else if (httpStatus === 429 || (httpStatus === undefined || httpStatus < 500) && /Throttling|rate_limit_exceeded|TooManyRequests/i.test(providerCode)) {
     category = 'rate_limit'; explanation = '请求频率或资源用量受限'; retryable = true; uncertain = false
-  } else if ([500, 502, 503, 529].includes(httpStatus ?? 0) || /^(InternalError|ServiceUnavailable|ServerOverloaded)$/.test(providerCode)) {
+  } else if ([500, 502, 503, 529].includes(httpStatus ?? 0) || /^(InternalError|UNAVAILABLE|ServiceUnavailable|ServerOverloaded)$/i.test(providerCode)) {
     category = 'unavailable'; explanation = '生成服务暂时故障或繁忙'; uncertain = true
-  } else if ([408, 504].includes(httpStatus ?? 0) || /timeout|timed out|fetch failed|network|ECONN|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|socket|aborted|UND_ERR|\bterminated\b/i.test(`${evidence} ${causeDetails.join(' ')}`)) {
-    category = 'network'; explanation = '请求超时或连接中断，无法确认生成结果；未重新提交生成'; uncertain = true
+  } else if (notDelivered || [408, 504].includes(httpStatus ?? 0) || /timeout|timed out|fetch failed|network|ECONN|ETIMEDOUT|EPIPE|socket|aborted|UND_ERR|\bterminated\b/i.test(networkEvidence)) {
+    category = 'network'; uncertain = !notDelivered
+    explanation = notDelivered ? '未能建立连接，请求尚未送达生成服务' : '请求超时或连接中断，无法确认生成结果'
   } else if (httpStatus && httpStatus >= 500) {
     category = 'unavailable'; explanation = '生成服务暂时故障或繁忙'; uncertain = true
   }
@@ -108,12 +142,13 @@ export function describeImageGenerationFailure(error: unknown): GenerationFailur
   if (headers && typeof headers === 'object') {
     try { headerDelay = responseRetryDelay({ headers: new Headers(headers as ConstructorParameters<typeof Headers>[0]) } as Response) } catch { /* malformed SDK headers */ }
   }
-  let retryAfterMs = typeof outer.retryAfterMs === 'number' ? outer.retryAfterMs : undefined
+  let retryAfterMs = validRetryDelay(outer.retryAfterMs)
   if (Array.isArray(details)) for (const detail of details) {
     const info = record(detail)
     if (String(info['@type']).endsWith('google.rpc.RetryInfo')) {
       const duration = String(info.retryDelay ?? '').match(/^(\d+(?:\.\d+)?)s$/)
-      if (duration) retryAfterMs = Math.max(retryAfterMs ?? 0, Number(duration[1]) * 1000)
+      const delay = duration ? validRetryDelay(Number(duration[1]) * 1000) : undefined
+      if (delay !== undefined) retryAfterMs = Math.max(retryAfterMs ?? 0, delay)
     }
   }
   if (headerDelay !== undefined) retryAfterMs = Math.max(retryAfterMs ?? 0, headerDelay)
@@ -125,6 +160,6 @@ export function describeImageGenerationFailure(error: unknown): GenerationFailur
     ...(providerCode ? { providerCode: safeGenerationDetail(providerCode) } : {}),
     ...(typeof (outer.requestId ?? nested.requestId) === 'string' ? { requestId: safeGenerationDetail(String(outer.requestId ?? nested.requestId)) } : {}),
     detail: safeGenerationDetail(message).slice(0, 500 - causeSuffix.length) + causeSuffix,
-    ...(Number.isFinite(retryAfterMs) && retryAfterMs! >= 0 ? { retryAfterMs } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
   }
 }

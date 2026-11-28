@@ -134,3 +134,43 @@ test('saved output cleanup survives connection failure and process restart, and 
   await fs.writeFile(local,buffer);await next.retry();assert.equal(deletes,1);assert.deepEqual(await fs.readdir(pendingDir),[])
  }finally{await fs.rm(root,{recursive:true,force:true})}
 })
+
+test('reports Qwen availability changes and summarizes continuous failures once per 30 minutes', async (t) => {
+  const { ComfyUIRuntime } = await load()
+  const child = Object.assign(new EventEmitter(), { kill: () => true, stderr: new EventEmitter() })
+  const messages: string[] = []
+  let available = true
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  const runtime = new ComfyUIRuntime({
+    host: 'comfyui-fixture', portAvailable: async () => true, spawn: () => child,
+    fetch: async () => {
+      if (!available) throw Error('host is offline')
+      return Response.json({ devices: [{ name: 'cuda:0' }] })
+    },
+    warn: (message: string) => messages.push(message),
+  })
+  const tick = async () => {
+    t.mock.timers.tick(5000)
+    await runtime.status()
+    await Promise.resolve()
+  }
+  t.after(() => runtime.stop())
+  runtime.start()
+  await Promise.resolve()
+  await tick()
+  messages.length = 0
+  available = false
+  await tick()
+  assert.equal(messages.length, 1)
+  assert.match(messages[0], /尚未恢复/)
+  for (let tickCount = 0; tickCount < 359; tickCount++) await tick()
+  assert.equal(messages.length, 1)
+  await tick()
+  await tick()
+  assert.equal(messages.length, 2)
+  assert.match(messages[1], /已跳过 359 次/)
+  available = true
+  await tick()
+  assert.equal(messages.length, 3)
+  assert.match(messages[2], /已恢复/)
+})

@@ -717,3 +717,64 @@ it('rejects an oversized reference at selection before uploading', async () => {
   expect(screen.queryByAltText('参考图 1')).toBeNull()
   expect(uploadGenerateRefsMock).not.toHaveBeenCalled()
 })
+
+it.each([
+  ['RATE_LIMITED', '9', '请求过于频繁', '请等待约 9 秒后再次提交。'],
+  ['QUEUE_FULL', null, '生成队列已满', '请等待部分任务完成后再次提交。'],
+  [undefined, null, '请求过于频繁', '稍后重试'],
+])('入口拒绝 %s 不留下待核对回执，能重新提交草稿', async (code, retryAfter, title, detail) => {
+  const { readApiJson } = await import('../../src/api')
+  generateImageMock.mockImplementationOnce(() => readApiJson(
+    Response.json({ error: '稍后重试', code }, {
+      status: 429,
+      headers: retryAfter ? { 'Retry-After': retryAfter } : undefined,
+    }),
+    '任务操作失败',
+  )).mockResolvedValueOnce(historyJob().result)
+  const { user, textarea } = await renderPage()
+  await user.type(textarea, '重新提交原草稿')
+  await user.click(screen.getByRole('button', { name: '提交生成', exact: true }))
+  expect(await screen.findByText(title)).toBeTruthy()
+  expect(screen.getByText(detail)).toBeTruthy()
+  expect(readReceiptMock).not.toHaveBeenCalled()
+  expect(screen.queryByText(/上一次提交回执尚未确认/)).toBeNull()
+  const submit = screen.getByRole('button', { name: '提交生成', exact: true })
+  expect(submit).toHaveProperty('disabled', false)
+  await user.click(submit)
+  await waitFor(() => expect(generateImageMock).toHaveBeenCalledTimes(2))
+  expect(generateImageMock.mock.calls[0][0].key).not.toBe(generateImageMock.mock.calls[1][0].key)
+  expect(generateImageMock.mock.calls[1][0].prompt).toBe('重新提交原草稿')
+})
+
+it('换渠道重试只打开兼容的草稿，确认提交前不生成', async () => {
+  const job = retryableHistoryJob('switch-provider')
+  historyTasks.push({ ...job, status: 'uncertain', result: undefined,
+    input: { ...job.input, imageSize: '4K' },
+  })
+  const { user, textarea } = await renderPage()
+  await user.type(textarea, '暂存的另一份草稿')
+  await user.click(screen.getByRole('button', { name: '任务记录' }))
+  const drawer = within(await screen.findByRole('dialog', { name: '任务记录' }))
+  await user.click(await drawer.findByRole('button', { name: '换渠道重试' }))
+  await waitFor(() => expect(textarea).toHaveProperty('value', job.input.prompt))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByLabelText('模型')).toHaveProperty('value', 'seedream:doubao-seedream-5-5-261028')
+  expect(screen.getByLabelText('宽高比')).toHaveProperty('value', '16:9')
+  expect(screen.getByLabelText('分辨率')).toHaveProperty('value', '2K')
+  expect(screen.getByAltText('参考图 1').getAttribute('src')).toBe('/api/assets/references/ref-one.png')
+  expect(screen.getByAltText('参考图 2').getAttribute('src')).toBe('/api/assets/references/ref-two.png')
+  expect(generateImageMock).not.toHaveBeenCalled()
+})
+
+it('只有一个配置可用的非 demo 模型时不显示换渠道重试', async () => {
+  const options = await fetchGenerationModelsMock()
+  fetchGenerationModelsMock.mockResolvedValueOnce({
+    ...options, models: options.models.map(model => ({ ...model, available: model.provider === 'seedream' })),
+  })
+  historyTasks.push({ ...retryableHistoryJob('no-alternative'), status: 'failed', result: undefined })
+  const { user } = await renderPage()
+  await user.click(screen.getByRole('button', { name: '任务记录' }))
+  const drawer = within(await screen.findByRole('dialog', { name: '任务记录' }))
+  await drawer.findByRole('button', { name: '另开草稿' })
+  expect(drawer.queryByRole('button', { name: '换渠道重试' })).toBeNull()
+})

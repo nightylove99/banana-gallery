@@ -76,6 +76,9 @@ export interface GenerationTask {
   providerNetworkPaused?: boolean
   failure?: GenerationFailure
   retryCount?: number
+  maxRetries?: number
+  /** One-shot scheduling override, consumed when the queue claims the task. */
+  retryNowRequested?: boolean
   nextRetryAt?: string
   manualResumeKey?: string
   manualResumeVersion?: number

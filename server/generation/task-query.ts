@@ -160,5 +160,5 @@ export function publicGenerationFailure(failure?: GenerationFailure) {
 
 export function generationTaskSummary(job: GenerationTask, workCode?: string) {
   const { id, key, status, createdAt, updatedAt, input: { provider, model } } = job
-  return { id, key, status, createdAt, updatedAt, provider, model, workCode, failure: publicGenerationFailure(job.failure) }
+  return { id, key, status, createdAt, updatedAt, provider, model, workCode, maxRetries: job.maxRetries, failure: publicGenerationFailure(job.failure) }
 }

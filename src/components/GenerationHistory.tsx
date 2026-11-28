@@ -5,7 +5,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import {ChevronDown,ChevronRight,X} from 'lucide-react'
 import {useCallback,useEffect,useId,useMemo,useRef,useState,type ReactNode} from 'react'
 import {toast} from 'sonner'
-import {canGenerateAgain,canResumeResult,hasOriginalResult,hasPriorGeneration,isQueryAttempt,historyRetryKey} from '@/lib/generation-task-actions'
+import {canGenerateAgain,canResumeResult,hasOriginalResult,hasPriorGeneration,isProviderOverload,isQueryAttempt,historyRetryKey} from '@/lib/generation-task-actions'
 import {ApiHttpError,imageAssetUrl,referenceAssetUrl} from '@/api'
 import {BulkPurgeError,readGenerationHistory,taskRequest} from '@/lib/generation-tasks'
 import {
@@ -22,20 +22,32 @@ function formatCooldownRemaining(ms:number){
  const minutes=Math.floor(totalSeconds/60),seconds=totalSeconds%60
  return seconds>0?`${minutes} 分 ${seconds} 秒`:`${minutes} 分钟`
 }
+function retryDueAt(job: GenerationTask) {
+ return Math.max(Date.parse(job.providerCooldownUntil || '') || 0, Date.parse(job.nextRetryAt || '') || 0)
+}
+function retryNumber(job: GenerationTask) {
+ const count = job.retryCount || 1
+ return `第 ${count}/${job.maxRetries ?? Math.max(3, count)} 次`
+}
 function taskStatus(job:GenerationTask,now:number){
  if(job.status==='cancelled')return hasOriginalResult(job)?'原结果获取已停止':hasPriorGeneration(job)?'已停止自动重试':'已取消'
  if(job.status==='queued'){
   if(job.providerNetworkPaused)return '网络中断，恢复后自动继续'
   if(hasOriginalResult(job)){const due=Date.parse(job.nextRetryAt||'');return due>now?`结果暂未取回 · ${Math.ceil((due-now)/1000)} 秒后继续获取`:'等待获取原结果'}
-  const cooldownDue=Date.parse(job.providerCooldownUntil||'')||0
-  if(!job.retryCount&&!job.nextRetryAt)return cooldownDue>now?`限流冷却中 · ${formatCooldownRemaining(cooldownDue-now)}后继续`:'排队中'
-  const due=Math.max(cooldownDue,Date.parse(job.nextRetryAt||'')||0)
-  return due>now?`等待重试 · ${Math.ceil((due-now)/1000)} 秒后 · 第 ${job.retryCount||1}/3 次`:'等待重试'
+  const remaining = retryDueAt(job) - now
+  if (!job.retryCount && !job.nextRetryAt) {
+   return remaining > 0 ? `限流冷却中 · ${formatCooldownRemaining(remaining)}后继续 · 可离开页面` : '排队中'
+  }
+  if (remaining <= 0) return '等待重试'
+  const reason = isProviderOverload(job.failure) ? '上游高峰'
+   : job.failure?.category === 'network' || job.failure?.category === 'unavailable' ? '服务暂时异常'
+   : '等待重试'
+  return `${reason} · 约 ${Math.ceil(remaining / 1000)} 秒后自动重试（${retryNumber(job)}）· 可离开页面`
  }
  if(job.status==='running'){
   const started=Date.parse(job.requestStartedAt||'')
   if(isQueryAttempt(job))return Number.isFinite(started)?`正在获取原结果 · 原请求已等待 ${Math.max(0,Math.floor((now-started)/1000))} 秒`:'正在获取原结果'
-  return Number.isFinite(started)?`执行中${job.retryCount?` · 第 ${job.retryCount}/3 次重试执行中`:""} · 已等待 ${Math.max(0,Math.floor((now-started)/1000))} 秒`:(job.upstreamTaskId?'查询原任务':'准备请求')
+  return Number.isFinite(started)?`执行中${job.retryCount?` · ${retryNumber(job)}重试`:""} · 已等待 ${Math.max(0,Math.floor((now-started)/1000))} 秒`:(job.upstreamTaskId?'查询原任务':'准备请求')
  }
  if(job.status==='completed'){
   const duration = generationTaskDuration(job)
@@ -46,7 +58,10 @@ function taskStatus(job:GenerationTask,now:number){
 function failureMessage(job:GenerationTask){
  if(!isFailure(job.status))return ''
  const message=job.failure?.message||job.error||''
- if(job.status==='uncertain')return message?`${message} · 请求结果未确认，未自动重试`:'请求超时或中断，未自动重试'
+ if(job.status==='uncertain'){
+  const retrySummary = job.retryCount ? '自动重试已结束' : '未自动重试'
+  return message ? `${message} · 请求结果未确认，${retrySummary}` : `请求超时或中断，${retrySummary}`
+ }
  const reason=message||'未记录失败原因'
  return job.retryCount?`${reason} · ${hasOriginalResult(job)?'自动获取已结束':'自动重试已结束'}`:reason
 }
@@ -144,8 +159,8 @@ function mergeHistoryTasks(full: GenerationTask[] | null, recent: GenerationTask
  return [...merged.values()]
 }
 
-type Props={works?:ReactNode;hasWork?:(job:GenerationTask)=>boolean;revision:number;requestFull?:boolean;fullRetryKey?:number;onHistoryMeta?:(meta:GenerationHistoryMeta)=>void;onResult:(job:GenerationTask)=>void;onPreview:(job:GenerationTask)=>void;onPreviewReference?:(filename:string,label:string)=>void;onDraft:(job:GenerationTask)=>void;onContinue:(job:GenerationTask)=>Promise<void>;onSaveRecipe:(job:GenerationTask)=>Promise<void>;onTasks?:(tasks:GenerationTask[],options?:{fullHistory?:boolean;recentTasks?:GenerationTask[]})=>void;onRetryGeneration?:(job:GenerationTask)=>Promise<void>;onResumeResult?:(job:GenerationTask)=>Promise<void>;onRetrySave?:(job:GenerationTask)=>Promise<void>;pendingQueryIds?:string[];pendingRetryId?:string;pendingSubmission?:boolean}
-export function GenerationHistory({works,hasWork,revision,requestFull=false,fullRetryKey=0,onHistoryMeta,onResult,onPreview,onPreviewReference,onDraft,onContinue,onSaveRecipe,onTasks,onRetryGeneration,onResumeResult,onRetrySave,pendingQueryIds=[],pendingRetryId,pendingSubmission=false}:Props){
+type Props={works?:ReactNode;hasWork?:(job:GenerationTask)=>boolean;revision:number;requestFull?:boolean;fullRetryKey?:number;onHistoryMeta?:(meta:GenerationHistoryMeta)=>void;onResult:(job:GenerationTask)=>void;onPreview:(job:GenerationTask)=>void;onPreviewReference?:(filename:string,label:string)=>void;onDraft:(job:GenerationTask)=>void;onContinue:(job:GenerationTask)=>Promise<void>;onSaveRecipe:(job:GenerationTask)=>Promise<void>;onTasks?:(tasks:GenerationTask[],options?:{fullHistory?:boolean;recentTasks?:GenerationTask[]})=>void;onRetryGeneration?:(job:GenerationTask)=>Promise<void>;canSwitchChannel?:(job:GenerationTask)=>boolean;onSwitchChannel?:(job:GenerationTask)=>Promise<void>;onResumeResult?:(job:GenerationTask)=>Promise<void>;onRetrySave?:(job:GenerationTask)=>Promise<void>;pendingQueryIds?:string[];pendingRetryId?:string;pendingSubmission?:boolean}
+export function GenerationHistory({works,hasWork,revision,requestFull=false,fullRetryKey=0,onHistoryMeta,onResult,onPreview,onPreviewReference,onDraft,onContinue,onSaveRecipe,onTasks,onRetryGeneration,canSwitchChannel,onSwitchChannel,onResumeResult,onRetrySave,pendingQueryIds=[],pendingRetryId,pendingSubmission=false}:Props){
  const [expanded,setExpanded]=useState(false)
  const listId=useId()
  const standalone=works===undefined
@@ -460,7 +475,15 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
  {job.result&&<><button onClick={()=>leaveDrawer(()=>void runJob(job,'continue',()=>onContinue(job)))}>{rowBusy[job.id]==='continue'?'打开中…':'继续修改'}</button><button disabled={savedRecipes.includes(job.id)} onClick={()=>void runJob(job,'recipe',async()=>{await onSaveRecipe(job);setSavedRecipes(ids=>[...ids,job.id])})}>{rowBusy[job.id]==='recipe'?'保存中…':savedRecipes.includes(job.id)?'已存为配方':'存为配方'}</button></>}
  <CopyPromptButton prompt={job.input.prompt}/><button onClick={()=>leaveDrawer(()=>onDraft(job))}>另开草稿</button>{sourceTask?.result&&<button onClick={()=>leaveDrawer(()=>onResult(sourceTask))}>查看来源结果</button>}
  {job.status==='queued'&&!hasOriginalResult(job)&&<button onClick={()=>void action(job,'cancel')}>{rowBusy[job.id]==='cancel'?'取消中…':hasPriorGeneration(job)?'停止自动重试':'取消排队'}</button>}
+ {job.status === 'queued' && !job.deletedAt && !job.executing && !job.providerNetworkPaused && !hasOriginalResult(job) && retryDueAt(job) > now &&
+  <button type="button" onClick={() => void runJob(job, 'retry-now', () => taskRequest(`/${encodeURIComponent(job.id)}/retry-now`, {}))}>
+   {rowBusy[job.id] === 'retry-now' ? '提交中…' : '立即试一次'}
+  </button>}
  {renderRetryButton(job)}
+ {!job.deletedAt && isFailure(job.status) && onSwitchChannel && canSwitchChannel?.(job) &&
+  <button type="button" onClick={() => leaveDrawer(() => void runJob(job, 'switch-channel', () => onSwitchChannel(job)))}>
+   换渠道重试
+  </button>}
  {!job.deletedAt&&(canResumeResult(job)||pendingQueryIds.includes(job.id))&&onResumeResult&&<button onClick={()=>void runJob(job,'resume',()=>onResumeResult(job))}>{rowBusy[job.id]==='resume'?'核对中…':pendingQueryIds.includes(job.id)?'核对获取请求':'继续获取结果'}</button>}
  {job.result&&job.workSavePending&&job.workSaveError&&onRetrySave&&<button onClick={()=>void runJob(job,'save-work',()=>onRetrySave(job))}>{rowBusy[job.id]==='save-work'?'保存中…':'重试保存'}</button>}
  {!isActive(job.status)&&!job.executing&&<button onClick={()=>void action(job,job.deletedAt?'restore':'trash')}>{job.deletedAt?'恢复':'移入历史回收站'}</button>}
