@@ -109,6 +109,36 @@ it('Google cooldown frees its channel, retry waits for that channel, and other c
   await vi.waitFor(async()=>expect((await queue.list(scope)).find(j=>j.id===limited.id)?.status).toBe('completed'))
  }finally{await queue.stop()}
 })
+it.each([429, 503])('retries the oldest Google task first when HTTP %i cooldown ends', async status => {
+ const {repo,coordinator}=fixture()
+ const calls: string[] = []
+ const queue = new GenerationTaskQueue({repository:repo,coordinator,execute:async job => {
+  calls.push(job.key)
+  if (calls.length === 1) throw Object.assign(new Error('provider overloaded'), {status})
+  return new Promise<never>(() => {})
+ }})
+ vi.useFakeTimers()
+ const rng = vi.spyOn(Math,'random').mockReturnValueOnce(0).mockReturnValue(0.99)
+ try {
+  const first = await queue.submit(scope,'oldest',input)
+  await vi.waitFor(async () => expect((await queue.list(scope)).find(job => job.id === first.id)?.retryCount).toBe(1))
+  const resources = await repo.readResources()
+  const cooldownUntil = resources.generationProviderStates!.google!.cooldownUntil
+  await vi.advanceTimersByTimeAsync(1) // Give the second task a strictly later creation time.
+  const second = await queue.submit(scope,'later',input)
+  await vi.advanceTimersByTimeAsync(Date.parse(cooldownUntil) - Date.now() - 1)
+  expect(calls).toEqual(['oldest'])
+  await vi.advanceTimersByTimeAsync(1)
+  await vi.waitFor(() => expect(calls).toHaveLength(2))
+  expect(calls).toEqual(['oldest','oldest'])
+  expect(resources.generationTasks?.find(job => job.id === first.id)?.nextRetryAt).toBe(cooldownUntil)
+  expect((await queue.list(scope)).find(job => job.id === second.id)?.status).toBe('queued')
+ } finally {
+  await queue.stop()
+  rng.mockRestore()
+  vi.useRealTimers()
+ }
+})
 it('auto-retries temporary failures with backoff and does not block later tasks',async()=>{
  const {repo,coordinator}=fixture()
  let attempts=0

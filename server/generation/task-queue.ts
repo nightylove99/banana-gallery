@@ -19,6 +19,10 @@ const OVERLOAD_DELAYS = [8_000, 18_000, 35_000, 60_000]
 const TRANSIENT_DELAYS = [5_000, 15_000]
 const MAX_COOLDOWN_MS = 90_000
 const cooldownTime = (state?: Readonly<GenerationProviderState>) => Date.parse(state?.cooldownUntil || '') || 0
+function retryAfterDelay(failure: GenerationFailure, now: number) {
+  const delay = failure.retryAfterMs
+  return delay !== undefined && Number.isFinite(delay) && delay < 8.64e15 - now ? delay : 0
+}
 const isCloudProvider = (provider: string): provider is Provider =>
   isImageGenerationProviderName(provider) && provider !== 'demo' && !isLocalImageProvider(provider)
 
@@ -362,8 +366,7 @@ export class GenerationTaskQueue {
   private retryDelay(retryCount: number, delays: number[], cap: number, failure: GenerationFailure) {
     const base = delays[Math.max(0, Math.min(retryCount - 1, delays.length - 1))]
     const delay = this.options.retryDelayMs?.(retryCount) ?? Math.min(cap, Math.round(base * (1 + Math.random() * .25)))
-    const retryAfter = failure.retryAfterMs
-    return Math.ceil(Math.max(delay, retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter < 8.64e15 - Date.now() ? retryAfter : 0))
+    return Math.ceil(Math.max(delay, retryAfterDelay(failure, Date.now())))
   }
   private armRetryWake(delayMs: number) {
     if (this.disposed) return
@@ -607,12 +610,17 @@ export class GenerationTaskQueue {
       if (canRetry) {
         current.status = 'queued'
         current.retryCount = retryCount + 1
-        const delay = this.retryDelay(current.retryCount, overload ? OVERLOAD_DELAYS : TRANSIENT_DELAYS,
-          overload ? MAX_COOLDOWN_MS : 30_000, failure)
-        const retryAt = Date.now() + delay
-        current.nextRetryAt = new Date(retryAt).toISOString()
+        const now = Date.now()
+        if (cooldown > 0) {
+          // Share the channel's jitter, unless the provider asked this task to wait past the cap.
+          const retryAfter = retryAfterDelay(failure, now)
+          eligibleAt = retryAfter > MAX_COOLDOWN_MS ? now + Math.ceil(retryAfter) : cooldown
+        } else {
+          eligibleAt = now + this.retryDelay(current.retryCount, overload ? OVERLOAD_DELAYS : TRANSIENT_DELAYS,
+            overload ? MAX_COOLDOWN_MS : 30_000, failure)
+        }
+        current.nextRetryAt = new Date(eligibleAt).toISOString()
         current.error = `自动重试中（第 ${current.retryCount}/${maxRetries} 次）：${failure.message}`
-        eligibleAt = Math.max(cooldown, retryAt)
         this.armRetryWake(eligibleAt - Date.now())
         return
       }
