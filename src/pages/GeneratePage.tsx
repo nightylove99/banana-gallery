@@ -25,7 +25,7 @@ import {
 } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useSession } from '@/auth/useSession'
-import { useGenerationDrafts } from '@/hooks/useGenerationDrafts'
+import { useGenerationDrafts, type AssetDraftSource } from '@/hooks/useGenerationDrafts'
 import type { DraftContent, DraftReference } from '@/lib/generation-drafts'
 import {
   Check,
@@ -89,6 +89,7 @@ import {
 } from '@/api'
 import type {
   GenerationModelStatus,
+  GenerateFromAssetState,
   GeneratePageState,
 } from '@/types'
 
@@ -262,24 +263,28 @@ export default function GeneratePage() {
   }, [])
   const draftScope = session ? JSON.stringify([session.user.id, session.workspace.id]) : null
   const fromAsset = parseGenerateFromAsset(location.search)
+  const fromAssetMode = (location.state as GenerateFromAssetState | null)?.fromAssetMode
   const historyDraftId = (location.state as { generationTabDraftId?: string } | null)?.generationTabDraftId
   const incomingDraft = useMemo(() => {
     const state = location.state as (GeneratePageState & { resolution?: string }) | null
-    return state && !historyDraftId ? draftFromPageState(state) : null
-  }, [location.state, historyDraftId])
-  const loadIndependent = useMemo(() => {
+    return state && fromAsset === null && !fromAssetMode && !historyDraftId ? draftFromPageState(state) : null
+  }, [location.state, fromAsset, fromAssetMode, historyDraftId])
+  const assetSource = useMemo<AssetDraftSource | undefined>(() => {
     if (fromAsset === null) return undefined
-    return async () => {
-      if (!fromAsset.trim()) return null
-      try {
-        const image = await fetchImage(fromAsset, 'no-store')
-        return image.id === fromAsset && !image.deletedAt ? draftFromPageState(buildGeneratePageState(image)) : null
-      } catch (error) {
-        if (error instanceof ApiHttpError && [400, 404, 410].includes(error.status)) return null
-        throw new Error('读取来源条目失败，请检查网络后重试', { cause: error })
-      }
+    return {
+      mode: fromAssetMode === 'incoming' ? 'incoming' : 'independent',
+      async load() {
+        if (!fromAsset.trim()) return null
+        try {
+          const image = await fetchImage(fromAsset, 'no-store')
+          return image.id === fromAsset && !image.deletedAt ? draftFromPageState(buildGeneratePageState(image)) : null
+        } catch (error) {
+          if (error instanceof ApiHttpError && [400, 404, 410].includes(error.status)) return null
+          throw new Error('读取来源条目失败，请检查网络后重试', { cause: error })
+        }
+      },
     }
-  }, [fromAsset])
+  }, [fromAsset, fromAssetMode])
   const historyNavigation = useRef(0)
   const draftRevision = useRef(0)
   const draftContent = useMemo<DraftContent>(() => ({ sourceTaskId, sourceAssetId, prompt, refs, selectedModelKey, aspectRatio, imageSize, quality }), [sourceTaskId, sourceAssetId, prompt, refs, selectedModelKey, aspectRatio, imageSize, quality])
@@ -289,24 +294,24 @@ export default function GeneratePage() {
   }, [draftContent])
   const drafts = useGenerationDrafts({
     scope: draftScope, content: draftContent, incoming: incomingDraft, onRestore: applyDraft,
-    loadIndependent, historyDraftId,
+    assetSource, historyDraftId,
   })
-  const { activeId, drafts: availableDrafts, ready, resolvedIndependent } = drafts
+  const { activeId, drafts: availableDrafts, ready, resolvedAsset } = drafts
   useEffect(() => {
-    if (resolvedIndependent) {
+    if (resolvedAsset) {
       const params = new URLSearchParams(location.search)
       params.delete('fromAsset')
-      setSourceUnavailable(resolvedIndependent.id === null)
+      setSourceUnavailable(resolvedAsset.kind === 'unavailable')
       navigate({ pathname: location.pathname, search: params.toString(), hash: location.hash }, {
-        replace: true, state: resolvedIndependent.id ? { generationTabDraftId: resolvedIndependent.id } : null,
+        replace: true, state: resolvedAsset.kind === 'independent' ? { generationTabDraftId: resolvedAsset.id } : null,
       })
-    } else if (!loadIndependent && historyDraftId && ready && historyDraftId !== activeId &&
+    } else if (!assetSource && historyDraftId && ready && historyDraftId !== activeId &&
       availableDrafts.some(draft => draft.id === activeId)) {
       navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, {
         replace: true, state: { generationTabDraftId: activeId },
       })
     }
-  }, [activeId, availableDrafts, historyDraftId, loadIndependent, location.hash, location.pathname, location.search, navigate, ready, resolvedIndependent])
+  }, [activeId, availableDrafts, historyDraftId, assetSource, location.hash, location.pathname, location.search, navigate, ready, resolvedAsset])
   const openHistoryDraft = async (value: DraftContent) => {
     if (uploadProgress || !await drafts.openDraft(value)) return false
     requestAnimationFrame(() => {
@@ -324,8 +329,8 @@ export default function GeneratePage() {
   useEffect(() => () => { for (const url of refUrls.current) URL.revokeObjectURL(url) }, [])
 
   useEffect(() => {
-    if (!loadIndependent && drafts.ready && !drafts.pendingIncoming && incomingDraft) window.history.replaceState({ ...window.history.state, usr: null }, '')
-  }, [drafts.ready, drafts.pendingIncoming, incomingDraft, loadIndependent])
+    if (drafts.ready && !drafts.pendingIncoming && incomingDraft) window.history.replaceState({ ...window.history.state, usr: null }, '')
+  }, [drafts.ready, drafts.pendingIncoming, incomingDraft])
 
   const fallbackModelOptions = useMemo<GenerationModelStatus[]>(
     () =>
@@ -1262,12 +1267,12 @@ export default function GeneratePage() {
           </label>
         </header>
 
-        {sourceUnavailable && !loadIndependent && <div role="status" className="px-4 pt-4 text-sm text-amber-300">来源条目不存在或已移入回收站，未创建来源草稿。</div>}
-        {!drafts.ready && drafts.error && <div role="alert" className="p-4 text-red-300">{drafts.error} <button onClick={drafts.retry}>{loadIndependent ? '重试读取来源' : '重试读取草稿'}</button></div>}
+        {sourceUnavailable && !assetSource && <div role="status" className="px-4 pt-4 text-sm text-amber-300">来源条目不存在或已移入回收站，未创建来源草稿。</div>}
+        {!drafts.ready && drafts.error && <div role="alert" className="p-4 text-red-300">{drafts.error} <button onClick={drafts.retry}>{assetSource ? '重试读取来源' : '重试读取草稿'}</button></div>}
         <div className="flex-1">
           <fieldset disabled={!drafts.ready || drafts.switching} className="mx-auto min-w-0 max-w-5xl px-6 py-6 space-y-6">
             {drafts.ready && drafts.error && <p role="alert" className="text-sm text-red-300">{drafts.error} <button onClick={drafts.retry}>重试保存</button></p>}
-            {drafts.pendingIncoming && <div className="space-y-2 text-sm text-amber-200"><p>已有未完成草稿。如何使用刚打开的配方？</p><div className="flex flex-wrap gap-3"><button onClick={() => void drafts.chooseIncoming('new')} className="rounded bg-indigo-700 px-3 py-2">另开草稿</button><button onClick={() => void drafts.chooseIncoming('replace')} className="rounded border border-zinc-700 px-3 py-2">替换当前草稿</button><button onClick={() => void drafts.chooseIncoming('keep')} className="px-3 py-2">继续当前草稿</button></div></div>}
+            {drafts.pendingIncoming && <div className="space-y-2 text-sm text-amber-200"><p>已有未完成草稿。如何使用刚打开的条目？</p><div className="flex flex-wrap gap-3"><button onClick={() => void drafts.chooseIncoming('new')} className="rounded bg-indigo-700 px-3 py-2">另开草稿</button><button onClick={() => void drafts.chooseIncoming('replace')} className="rounded border border-zinc-700 px-3 py-2">替换当前草稿</button><button onClick={() => void drafts.chooseIncoming('keep')} className="px-3 py-2">继续当前草稿</button></div></div>}
             {submissionNotice && <p role="status" className="text-sm text-amber-200">{submissionNotice}</p>}
             {pendingSubmission && <div role="alert" className="rounded border border-amber-700 p-3 text-sm text-amber-200"><p>上一次提交回执尚未确认：{pendingSubmission.input.prompt.slice(0, 80)}</p><button disabled={generating} onClick={() => { if (missingReceiptKey === pendingKey) void retrySubmission(); else checkPending.current(pendingSubmission) }} className="mt-2 underline">{missingReceiptKey === pendingKey ? '核对／重试原提交（保留相同标识）' : '核对原提交回执'}</button></div>}
 

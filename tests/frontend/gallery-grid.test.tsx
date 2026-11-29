@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
-import { act,cleanup,fireEvent,render,screen } from '@testing-library/react'
+import { act,cleanup,fireEvent,render as renderInDOM,screen } from '@testing-library/react'
 import {afterEach,expect,it,vi} from 'vitest'
-import {createRef, Profiler} from 'react'
+import {createRef, Profiler, type ReactNode} from 'react'
+import { MemoryRouter } from 'react-router-dom'
 import {GalleryGrid,type GalleryGridHandle} from '../../src/components/GalleryGrid'
 import type {GalleryImage} from '../../src/types'
+const render = (ui: ReactNode) => renderInDOM(ui, { wrapper: MemoryRouter })
 afterEach(()=>{cleanup();vi.restoreAllMocks()})
 function galleryImages(count:number):GalleryImage[]{
  return Array.from({length:count},(_,i)=>({id:String(i),filename:`${i}.png`,prompt:`fixture ${i}`,referenceImages:[],tags:[],favorited:false,assetType:'recipe',createdAt:'2026-09-11',width:100,height:100}))

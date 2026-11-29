@@ -12,7 +12,7 @@ afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
 it('toggles favorite from a card without opening details', async () => {
   const user = userEvent.setup(), open = vi.fn(), favorite = vi.fn()
-  const { rerender } = render(<ImageCard image={image} onOpen={open} onToggleFavorite={favorite} />)
+  const { rerender } = render(<ImageCard image={image} onOpen={open} onToggleFavorite={favorite} />, { wrapper: MemoryRouter })
   expect(screen.queryByRole('button', { name: '复制提示词', exact: true })).toBeNull()
   const unlikeButton = screen.getByRole('button', { name: '取消喜欢', exact: true })
   expect(unlikeButton.getAttribute('aria-pressed')).toBe('true')
@@ -29,7 +29,7 @@ it('toggles favorite from a card without opening details', async () => {
 })
 
 it('hides the card favorite button while batch selecting', () => {
-  render(<ImageCard image={image} onOpen={() => {}} onToggleFavorite={() => {}} onSelect={() => {}} selected={false} />)
+  render(<ImageCard image={image} onOpen={() => {}} onToggleFavorite={() => {}} onSelect={() => {}} selected={false} />, { wrapper: MemoryRouter })
   expect(screen.queryByRole('button', { name: '取消喜欢', exact: true })).toBeNull()
   expect(screen.queryByRole('button', { name: '喜欢', exact: true })).toBeNull()
 })
@@ -59,7 +59,7 @@ const work: GalleryImage = { ...image, assetType: 'work', workCode: '#F75G25XX80
 it('copies the card code by keyboard without opening the card', async () => {
   const user = userEvent.setup()
   const open = vi.fn()
-  render(<ImageCard image={work} onOpen={open} onToggleFavorite={() => {}} />)
+  render(<ImageCard image={work} onOpen={open} onToggleFavorite={() => {}} />, { wrapper: MemoryRouter })
 
   const copyCode = screen.getByRole('button', { name: '复制图片编号 #F75G25XX80' })
   copyCode.focus()

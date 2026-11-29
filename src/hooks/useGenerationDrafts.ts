@@ -11,14 +11,19 @@ interface DraftCursor {
   savedContent?: DraftContent
 }
 
-type IndependentDraftLoader = () => Promise<DraftContent | null>
+export interface AssetDraftSource {
+  mode: 'incoming' | 'independent'
+  load: () => Promise<DraftContent | null>
+}
 
-export function useGenerationDrafts({ scope, content, incoming, onRestore, loadIndependent, historyDraftId }: {
+type AssetDraftResult = { kind: 'incoming' | 'unavailable' } | { kind: 'independent'; id: string }
+
+export function useGenerationDrafts({ scope, content, incoming, onRestore, assetSource, historyDraftId }: {
   scope: string | null
   content: DraftContent
   incoming: DraftContent | null
   onRestore: (draft: DraftContent) => void
-  loadIndependent?: IndependentDraftLoader
+  assetSource?: AssetDraftSource
   historyDraftId?: string
 }) {
   const [switching, setSwitching] = useState(false)
@@ -31,7 +36,7 @@ export function useGenerationDrafts({ scope, content, incoming, onRestore, loadI
   const [pendingIncoming, setPendingIncoming] = useState<DraftContent | null>(null)
   const [status, setStatus] = useState('正在读取草稿…')
   const [error, setError] = useState('')
-  const [independentResult, setIndependentResult] = useState<{ scope: string; load: IndependentDraftLoader; id: string | null } | null>(null)
+  const [assetResult, setAssetResult] = useState<{ scope: string; source: AssetDraftSource; result: AssetDraftResult } | null>(null)
   const skipNormalRestore = useRef(false)
   const [readRetry, setReadRetry] = useState(0)
   const [retry, setRetry] = useState(0)
@@ -48,8 +53,8 @@ export function useGenerationDrafts({ scope, content, incoming, onRestore, loadI
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
   useEffect(() => {
     if (!scope) return
-    // A route replace records a draft already open in this tab; don't reload it.
-    if (!loadIndependent && !incoming && cursor.current?.scope === scope &&
+    // Consuming the route import must not reload the draft that is already open.
+    if (!assetSource && !incoming && cursor.current?.scope === scope &&
         (historyDraftId === cursor.current.id || skipNormalRestore.current)) {
       skipNormalRestore.current = false
       return
@@ -59,46 +64,44 @@ export function useGenerationDrafts({ scope, content, incoming, onRestore, loadI
     setReady(false); setError(''); setPendingIncoming(null)
     void (async () => {
       try {
-        if (loadIndependent) {
-          const imported = await loadIndependent()
+        const imported = assetSource ? await assetSource.load() : null
+        if (cancelled) return
+        if (assetSource?.mode === 'independent' && imported) {
+          const saved = await saveGenerationDraft(scope, {
+            ...imported, id: crypto.randomUUID(), updatedAt: new Date().toISOString(),
+          }, { makeActive: false })
           if (cancelled) return
-          if (imported) {
-            const saved = await saveGenerationDraft(scope, {
-              ...imported, id: crypto.randomUUID(), updatedAt: new Date().toISOString(),
-            }, { makeActive: false })
-            if (cancelled) return
-            const draft = saved.drafts.find(item => item.id === saved.savedId)!
-            activate(scope, draft, true, true)
-            setDrafts(saved.drafts)
-            onRestore(draft)
-            setReady(true)
-            setIndependentResult({ scope, load: loadIndependent, id: draft.id })
-            return
-          }
+          const draft = saved.drafts.find(item => item.id === saved.savedId)!
+          activate(scope, draft, true, true)
+          setDrafts(saved.drafts)
+          onRestore(draft)
+          setReady(true)
+          setAssetResult({ scope, source: assetSource, result: { kind: 'independent', id: draft.id } })
+          return
         }
         const catalog = await readDraftCatalog(scope)
-        const tabDraft = historyDraftId && !loadIndependent ? await loadGenerationDraft(scope, historyDraftId) : undefined
+        const tabDraft = historyDraftId && !assetSource ? await loadGenerationDraft(scope, historyDraftId) : undefined
         const existing = tabDraft ?? await loadGenerationDraft(scope, catalog.activeId)
         if (cancelled) return
         setDrafts(catalog.drafts)
-        const carried = loadIndependent ? null : incoming
-        const incomingReplacesEmpty = !!carried && !existing?.prompt.trim() && !existing?.refs.length
-        const skipEmptySave = !!loadIndependent && !existing
+        const carried = assetSource ? imported : incoming
+        const hasDraftContent = !!(existing?.prompt.trim() || existing?.refs.length)
+        const incomingReplacesEmpty = !!carried && !hasDraftContent
+        const skipEmptySave = !!assetSource && !carried && !existing
         activate(scope, existing, skipEmptySave || (!!existing && !existing.unsaved && !incomingReplacesEmpty), !!tabDraft)
-        if (existing) onRestore(existing)
-        if (carried) {
-          if (existing && (existing.prompt.trim() || existing.refs.length)) setPendingIncoming(carried)
-          else onRestore(carried)
-        }
-        if (loadIndependent) {
-          skipNormalRestore.current = true
-          setIndependentResult({ scope, load: loadIndependent, id: null })
+        const restored = incomingReplacesEmpty ? carried : existing
+        if (restored) onRestore(restored)
+        const needsDecision = !!carried && hasDraftContent
+        if (needsDecision) setPendingIncoming(carried)
+        if (assetSource) {
+          skipNormalRestore.current = !needsDecision
+          setAssetResult({ scope, source: assetSource, result: { kind: imported ? 'incoming' : 'unavailable' } })
         }
         setReady(true)
       } catch (cause) { if (!cancelled) setError(cause instanceof Error ? cause.message : '读取草稿失败') }
     })()
     return () => { cancelled = true }
-  }, [scope, incoming, onRestore, readRetry, activate, loadIndependent, historyDraftId])
+  }, [scope, incoming, onRestore, readRetry, activate, assetSource, historyDraftId])
 
   const persist = useCallback(async (value: DraftContent, force = true) => {
     const current = cursor.current
@@ -153,12 +156,16 @@ export function useGenerationDrafts({ scope, content, incoming, onRestore, loadI
   }, [error])
   const chooseIncoming = async (choice: 'new' | 'replace' | 'keep') => {
     if (!pendingIncoming || switchingRef.current) return
-    if (choice === 'keep') { setPendingIncoming(null); return }
+    const finishChoice = () => {
+      if (assetSource?.mode === 'incoming') skipNormalRestore.current = true
+      setPendingIncoming(null)
+    }
+    if (choice === 'keep') { finishChoice(); return }
     switchingRef.current = true; setSwitching(true)
     try {
       await persist(content)
       if (choice === 'new') activate(scope)
-      onRestore(pendingIncoming); setPendingIncoming(null)
+      onRestore(pendingIncoming); finishChoice()
     } catch { /* Keep the decision open when the current draft cannot be saved. */ }
     finally { switchingRef.current = false; setSwitching(false) }
   }
@@ -207,7 +214,7 @@ export function useGenerationDrafts({ scope, content, incoming, onRestore, loadI
     catch { return false /* Preserve the current draft if saving fails. */ }
     finally { switchingRef.current = false; setSwitching(false) }
   }
-  const resolvedIndependent = independentResult?.scope === scope && independentResult?.load === loadIndependent
-    ? independentResult : null
-  return { openDraft, persist, deleteDraft, ready, resolvedIndependent, switching, drafts, activeId, status, conflict, error, pendingIncoming, chooseIncoming, switchDraft, newDraft, retry: () => ready ? setRetry(value => value + 1) : setReadRetry(value => value + 1) }
+  const resolvedAsset = assetResult?.scope === scope && assetResult.source === assetSource && !pendingIncoming
+    ? assetResult.result : null
+  return { openDraft, persist, deleteDraft, ready, resolvedAsset, switching, drafts, activeId, status, conflict, error, pendingIncoming, chooseIncoming, switchDraft, newDraft, retry: () => ready ? setRetry(value => value + 1) : setReadRetry(value => value + 1) }
 }

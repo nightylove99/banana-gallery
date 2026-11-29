@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render as renderInDOM, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
+import { MemoryRouter } from 'react-router-dom'
 
 import type { GalleryImage } from '../../src/types'
 
@@ -12,6 +13,8 @@ vi.mock('@/api', () => ({
 }))
 
 import { GalleryGrid } from '../../src/components/GalleryGrid'
+
+const render = (ui: ReactNode) => renderInDOM(ui, { wrapper: MemoryRouter })
 
 const image: GalleryImage = {
   id: 'image-1',

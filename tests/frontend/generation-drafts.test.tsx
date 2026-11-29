@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { IDBObjectStore } from 'fake-indexeddb'
 import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom'
 import { SessionProvider } from '../../src/auth/useSession'
 import GeneratePage from '../../src/pages/GeneratePage'
-import { loadGenerationDraft, readDraftCatalog } from '../../src/lib/generation-drafts'
+import { loadGenerationDraft, readDraftCatalog, saveGenerationDraft, type DraftContent } from '../../src/lib/generation-drafts'
 beforeEach(() => {
   const values = new Map<string, string>()
   vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value), removeItem: (key: string) => values.delete(key), clear: () => values.clear() })
@@ -196,6 +196,127 @@ it('continues editing the conflict copy instead of forking on every keystroke', 
   await user.type(promptB, ' B continues')
   await tabB.findByText('原草稿已在其他标签页更新，本页修改已另存为新草稿。')
   await waitFor(async () => expect((await readDraftCatalog(scope)).drafts.map(item => item.prompt)).toEqual(['original B continues', 'original A']))
+})
+
+const cardDraftScope = JSON.stringify(['owner', 'card-import'])
+const cardSource = {
+  pathname: '/generate', search: '?fromAsset=card&other=1', hash: '#draft', state: { fromAssetMode: 'incoming' },
+}
+const cardPrompt = '来源条目的最新提示词'
+
+function mockCardSource(getResponse = async () => Response.json({
+  id: 'card', prompt: cardPrompt, referenceImages: ['latest.png'], width: 1024, height: 1024,
+})) {
+  mockSession()('card-import')
+  const sessionFetch = globalThis.fetch
+  const assetFetch = vi.fn<(init?: RequestInit) => Promise<Response>>(getResponse)
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url === '/api/images/card' ? assetFetch(init) : sessionFetch(url, init))
+  return assetFetch
+}
+
+function mountCardImport(initial: { pathname: string; search: string; hash: string; state: unknown } = cardSource) {
+  const router = createMemoryRouter([
+    { path: '/', element: <div>画廊</div> },
+    { path: '/generate', element: <SessionProvider><GeneratePage /></SessionProvider> },
+  ], { initialEntries: ['/', initial] })
+  return { router, ...render(<RouterProvider router={router} />) }
+}
+
+function saveCardDraft(prompt: string, refs: DraftContent['refs'] = []) {
+  return saveGenerationDraft(cardDraftScope, {
+    id: 'current', updatedAt: '2026-11-24', prompt, refs,
+    selectedModelKey: 'google:gemini-nano-banana-2.1', aspectRatio: '1:1', imageSize: '2K', quality: 'high',
+  })
+}
+
+it.each([
+  { choice: '另开草稿', resultingPrompt: cardPrompt, count: 2 },
+  { choice: '替换当前草稿', resultingPrompt: cardPrompt, count: 1 },
+  { choice: '继续当前草稿', resultingPrompt: '共享草稿', count: 1 },
+])('uses the shared draft conflict flow for a same-page card import: $choice', async ({ choice, resultingPrompt, count }) => {
+  const assetFetch = mockCardSource()
+  await saveCardDraft('共享草稿')
+  const tab = mountCardImport()
+  const decision = await screen.findByRole('button', { name: choice })
+  expect((screen.getByLabelText('提示词') as HTMLTextAreaElement).value).toBe('共享草稿')
+  expect(assetFetch).toHaveBeenCalledWith(expect.objectContaining({ cache: 'no-store' }))
+
+  await userEvent.setup().click(decision)
+  await waitFor(async () => {
+    const catalog = await readDraftCatalog(cardDraftScope)
+    expect(catalog.drafts).toHaveLength(count)
+    expect(catalog.drafts.find(draft => draft.id === catalog.activeId)?.prompt).toBe(resultingPrompt)
+    expect(catalog.drafts.find(draft => draft.id === 'current')?.prompt)
+      .toBe(choice === '替换当前草稿' ? cardPrompt : '共享草稿')
+    expect(tab.router.state.location).toMatchObject({ search: '?other=1', hash: '#draft', state: null })
+  })
+
+  await act(async () => { await tab.router.navigate(-1) })
+  expect(screen.getByText('画廊')).toBeTruthy()
+  await act(async () => { await tab.router.navigate(1) })
+  await waitFor(() => expect((screen.getByLabelText('提示词') as HTMLTextAreaElement).value).toBe(resultingPrompt))
+  const refreshedEntry = tab.router.state.location
+  tab.unmount()
+  mountCardImport(refreshedEntry)
+  await waitFor(() => expect((screen.getByLabelText('提示词') as HTMLTextAreaElement).value).toBe(resultingPrompt))
+  expect(screen.queryByRole('button', { name: '替换当前草稿' })).toBeNull()
+  expect(assetFetch).toHaveBeenCalledOnce()
+  expect((await readDraftCatalog(cardDraftScope)).drafts).toHaveLength(count)
+})
+
+it('loads a same-page source directly into an empty draft', async () => {
+  mockCardSource()
+  await saveCardDraft('  ')
+  const tab = mountCardImport()
+  await waitFor(async () => {
+    expect(tab.router.state.location).toMatchObject({ search: '?other=1', state: null })
+    expect(await readDraftCatalog(cardDraftScope)).toMatchObject({ activeId: 'current', drafts: [{ id: 'current', prompt: cardPrompt, sourceAssetId: 'card' }] })
+  })
+  expect(screen.queryByRole('button', { name: '替换当前草稿' })).toBeNull()
+})
+
+it('waits for the same-page source before offering a conflict with a reference-only draft', async () => {
+  let finishFetch!: (response: Response) => void
+  const assetFetch = mockCardSource(() => new Promise(resolve => { finishFetch = resolve }))
+  await saveCardDraft('', [{ id: 'ref', serverFilename: 'current.png' }])
+  const tab = mountCardImport()
+  await waitFor(() => expect(assetFetch).toHaveBeenCalledOnce())
+  expect((screen.getByLabelText('提示词') as HTMLTextAreaElement).readOnly).toBe(true)
+  expect(screen.queryByRole('button', { name: '替换当前草稿' })).toBeNull()
+  expect(tab.router.state.location.search).toBe(cardSource.search)
+  finishFetch(Response.json({ id: 'card', prompt: cardPrompt, referenceImages: [], width: 1024, height: 1024 }))
+  expect(await screen.findByRole('button', { name: '替换当前草稿' })).toBeTruthy()
+  expect(tab.container.querySelector('img[src*="current.png"]')).not.toBeNull()
+})
+
+it.each([404, 410, 'deleted'])('drops an unavailable same-page source (%s) without changing the current draft', async status => {
+  mockCardSource(async () => status === 'deleted'
+    ? Response.json({ id: 'card', deletedAt: '2026-11-24' }) : Response.json({}, { status }))
+  await saveCardDraft('共享草稿')
+  const original = await readDraftCatalog(cardDraftScope)
+  const tab = mountCardImport()
+  expect(await screen.findByText(/来源条目不存在或已移入回收站/)).toBeTruthy()
+  expect(tab.router.state.location).toMatchObject({ search: '?other=1', state: null })
+  expect((screen.getByLabelText('提示词') as HTMLTextAreaElement).value).toBe('共享草稿')
+  expect(await readDraftCatalog(cardDraftScope)).toEqual(original)
+})
+
+it('keeps the same-page intent available on a network error and prompts on retry', async () => {
+  const assetFetch = mockCardSource(vi.fn()
+    .mockRejectedValueOnce(new TypeError('Network failure'))
+    .mockResolvedValueOnce(Response.json({ id: 'card', prompt: cardPrompt, referenceImages: [], width: 1024, height: 1024 })))
+  await saveCardDraft('共享草稿')
+  const original = await readDraftCatalog(cardDraftScope)
+  const tab = mountCardImport()
+  const retry = await screen.findByRole('button', { name: '重试读取来源' })
+  expect(retry.closest('[role="alert"]')?.textContent).toContain('读取来源条目失败')
+  expect(tab.router.state.location).toMatchObject(cardSource)
+  expect(await readDraftCatalog(cardDraftScope)).toEqual(original)
+
+  await userEvent.setup().click(retry)
+  expect(await screen.findByRole('button', { name: '替换当前草稿' })).toBeTruthy()
+  expect((screen.getByLabelText('提示词') as HTMLTextAreaElement).value).toBe('共享草稿')
+  expect(assetFetch).toHaveBeenCalledTimes(2)
 })
 
 it('opens a fresh asset draft without changing the shared active draft and restores it from tab history', async () => {

@@ -1,11 +1,12 @@
 import { CopyWorkCodeButton } from './CopyWorkCodeButton'
 import { memo, useState } from 'react'
-import { ArrowUpRight, Check, Ellipsis, FolderPlus, Heart, Sparkles, Trash2 } from 'lucide-react'
+import { Check, Ellipsis, FolderPlus, Heart, Sparkles, Trash2, Wand } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import { generateFromAssetHref } from '@/lib/generate-state'
 import { cn } from '@/lib/utils'
 import { useThumbnail } from '@/hooks/useThumbnail'
 import { assetTitle } from '@/lib/gallery-query'
-import type { GalleryImage } from '@/types'
+import type { GalleryImage, GenerateFromAssetState } from '@/types'
 
 interface ImageCardProps {
   onAddToCollection?: (image: GalleryImage) => void
@@ -48,6 +49,7 @@ export const ImageCard = memo(function ImageCard({
     compact ? 'w-[22px] [@media(hover:none)]:w-8' : 'w-8',
   )
   const likeLabel = image.favorited ? '取消喜欢' : '喜欢'
+  const generateLabel = image.assetType === 'recipe' ? '用此配方生成' : '转入生成'
   const dockId = `asset-actions-${image.id}`
 
   return (
@@ -129,8 +131,9 @@ export const ImageCard = memo(function ImageCard({
           {image.assetType !== 'recipe' && onExtractRecipe && <button type="button" aria-label="提炼成配方" title="提炼成配方"
             className={actionStyle} disabled={extracting} onClick={() => onExtractRecipe(image.id)}><Sparkles size={15} /></button>}
           {image.workCode && <CopyWorkCodeButton code={image.workCode} iconOnly className={actionStyle} />}
-          <a href={generateFromAssetHref(image.id)} target="_blank" rel="noopener" aria-label="另开进生成页" title="另开进生成页"
-            className={actionStyle} onClick={event => event.stopPropagation()}><ArrowUpRight size={15} /></a>
+          <Link to={generateFromAssetHref(image.id)} state={{ fromAssetMode: 'incoming' } satisfies GenerateFromAssetState}
+            aria-label={generateLabel} title={generateLabel} className={actionStyle}
+            onClick={event => event.stopPropagation()}><Wand size={15} /></Link>
           {onDelete && <div className="flex shrink-0 items-center">
             <span aria-hidden className="h-4 w-px bg-white/15" />
             <button type="button" aria-label="移入回收站" title="移入回收站" className={cn(actionStyle, 'hover:text-red-400')}

@@ -187,6 +187,11 @@ export interface GeneratePageState {
   outputFormat?: 'jpeg' | 'png'
 }
 
+/** 画廊卡片在同一标签页转入生成时随 fromAsset 链接携带的 state。 */
+export interface GenerateFromAssetState {
+  fromAssetMode: 'incoming'
+}
+
 export interface ArchiveStatus {
   enabled: boolean
   counts: Record<'pending' | 'waiting_disk' | 'failed' | 'conflict' | 'published' | 'cancelled', number>
