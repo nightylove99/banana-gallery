@@ -875,7 +875,7 @@ export default function GeneratePage() {
 
   const retryHistoryGeneration = async (job: GenerationTask) => {
     const { provider } = job.input
-    if (!isImageGenerationProviderName(provider) || !canGenerateAgain(job)) throw new Error('这项任务不能直接重新生成，请查看原因或另开草稿')
+    if (!isImageGenerationProviderName(provider) || !canGenerateAgain(job)) throw new Error('这项任务不能直接再次尝试，请查看原因或另开草稿')
     if (generating) throw new Error('正在提交其它任务，请稍后再试')
     if (receiptReadFailed) throw new Error('提交记录无法读取，已暂停新提交')
     const existing = pendingSubmission
@@ -1087,7 +1087,7 @@ export default function GeneratePage() {
     toast.success('已存为配方！')
   }
   const showHistoryResult = (job: GenerationTask) => { if (job.result) { setResult({ ...job.result, taskId: job.id, workAssetId: job.workAssetId, automaticWork: job.workSavePending !== undefined || !!job.workAssetId, referenceFilenames: job.input.referenceFilenames, sourceAssetId: job.input.sourceAssetId }); setActionBanner(null); requestAnimationFrame(() => resultSectionRef.current?.scrollIntoView({block:'start'})) } }
-  const draftFromHistory = (job: GenerationTask, alternate?: GenerationModelStatus) => {
+  const draftFromHistory = (job: GenerationTask) => {
     historyNavigation.current++
     const input = job.input
     return openHistoryDraft({
@@ -1097,24 +1097,11 @@ export default function GeneratePage() {
       refs: input.referenceFilenames.map((filename, index) => ({
         id: crypto.randomUUID(), serverFilename: filename, note: input.referenceNotes?.[index],
       })),
-      selectedModelKey: alternate ? imageGenerationModelKey(alternate.provider, alternate.model) : `${input.provider}:${input.model}`,
+      selectedModelKey: `${input.provider}:${input.model}`,
       aspectRatio: input.aspectRatio,
       imageSize: input.imageSize || '2K',
       quality: input.quality || 'high',
     })
-  }
-  const availableRetryModels = modelOptions.filter(model => model.available && model.provider !== 'demo')
-  const alternateModelFor = (job: GenerationTask) => {
-    if (modelStatus !== 'ready' || availableRetryModels.length < 2) return undefined
-    const { provider, model, referenceFilenames } = job.input
-    const originalKey = imageGenerationModelKey(provider, model)
-    const alternates = availableRetryModels.filter(option => imageGenerationModelKey(option.provider, option.model) !== originalKey)
-    const compatible = alternates.filter(option => option.maxReferenceImages >= referenceFilenames.length)
-    return compatible.find(option => option.provider !== provider) ?? compatible[0] ?? alternates[0]
-  }
-  const switchHistoryChannel = async (job: GenerationTask) => {
-    const alternate = alternateModelFor(job)
-    if (alternate) await draftFromHistory(job, alternate)
   }
   const continueFromHistory = async (job: GenerationTask) => {
     if (!job.result) return
@@ -1629,7 +1616,7 @@ export default function GeneratePage() {
                   <span className="text-xs text-zinc-500">共 {historyMeta.total} 条任务</span>
                 )}
               </header>
-            <GenerationHistory key={taskScope} revision={historyRevision} requestFull={requestFullHistory} fullRetryKey={fullHistoryRetryKey} onHistoryMeta={setHistoryMeta} onTasks={handleHistoryTasks} pendingQueryIds={pendingQueryIds} pendingSubmission={!!pendingSubmission} pendingRetryId={pendingSubmission?.historyTaskId} onRetryGeneration={retryHistoryGeneration} canSwitchChannel={job => !!alternateModelFor(job)} onSwitchChannel={switchHistoryChannel} onResumeResult={resumeHistoryResult} onRetrySave={async job=>{if(!job.result)return;await saveGeneratedToGallery({taskId:job.id,filename:job.result.filename,prompt:job.input.prompt,width:job.result.width,height:job.result.height,referenceFilenames:job.input.referenceFilenames,assetType:'work'});toast.success('作品已保存')}} onSaveRecipe={saveHistoryRecipe} onResult={showHistoryResult} onPreview={job => { if (job.result) setLightbox({ src: imageAssetUrl(job.result.filename), alt: '生成历史大图', downloadFilename: job.result.filename, taskId: job.id, workAssetId: job.workAssetId }) }} onPreviewReference={(filename, label) => setLightbox({ src: referenceAssetUrl(filename), alt: label, downloadFilename: filename })} onDraft={job => { void draftFromHistory(job) }} onContinue={async job => { await continueFromHistory(job) }} hasWork={job => recentWorks.some(work => work.job.id === job.id && work.saved)} works={<>
+            <GenerationHistory key={taskScope} revision={historyRevision} requestFull={requestFullHistory} fullRetryKey={fullHistoryRetryKey} onHistoryMeta={setHistoryMeta} onTasks={handleHistoryTasks} pendingQueryIds={pendingQueryIds} pendingSubmission={!!pendingSubmission} pendingRetryId={pendingSubmission?.historyTaskId} onRetryGeneration={retryHistoryGeneration} onResumeResult={resumeHistoryResult} onRetrySave={async job=>{if(!job.result)return;await saveGeneratedToGallery({taskId:job.id,filename:job.result.filename,prompt:job.input.prompt,width:job.result.width,height:job.result.height,referenceFilenames:job.input.referenceFilenames,assetType:'work'});toast.success('作品已保存')}} onSaveRecipe={saveHistoryRecipe} onResult={showHistoryResult} onPreview={job => { if (job.result) setLightbox({ src: imageAssetUrl(job.result.filename), alt: '生成历史大图', downloadFilename: job.result.filename, taskId: job.id, workAssetId: job.workAssetId }) }} onPreviewReference={(filename, label) => setLightbox({ src: referenceAssetUrl(filename), alt: label, downloadFilename: filename })} onDraft={job => { void draftFromHistory(job) }} onContinue={async job => { await continueFromHistory(job) }} hasWork={job => recentWorks.some(work => work.job.id === job.id && work.saved)} works={<>
             <div className="grid grid-cols-2 gap-3 @min-[520px]:grid-cols-3 @min-[860px]:grid-cols-4 @min-[1100px]:grid-cols-5">
               {recentWorks.slice(0, recentWorkLimit).map(({ image, job }) => {
                 const duration = generationTaskDuration(job)

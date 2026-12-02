@@ -191,8 +191,8 @@ function mergeHistoryTasks(full: GenerationTask[] | null, recent: GenerationTask
  return [...merged.values()]
 }
 
-type Props={works?:ReactNode;hasWork?:(job:GenerationTask)=>boolean;revision:number;requestFull?:boolean;fullRetryKey?:number;onHistoryMeta?:(meta:GenerationHistoryMeta)=>void;onResult:(job:GenerationTask)=>void;onPreview:(job:GenerationTask)=>void;onPreviewReference?:(filename:string,label:string)=>void;onDraft:(job:GenerationTask)=>void;onContinue:(job:GenerationTask)=>Promise<void>;onSaveRecipe:(job:GenerationTask)=>Promise<void>;onTasks?:(tasks:GenerationTask[],options?:{fullHistory?:boolean;recentTasks?:GenerationTask[]})=>void;onRetryGeneration?:(job:GenerationTask)=>Promise<void>;canSwitchChannel?:(job:GenerationTask)=>boolean;onSwitchChannel?:(job:GenerationTask)=>Promise<void>;onResumeResult?:(job:GenerationTask)=>Promise<void>;onRetrySave?:(job:GenerationTask)=>Promise<void>;pendingQueryIds?:string[];pendingRetryId?:string;pendingSubmission?:boolean}
-export function GenerationHistory({works,hasWork,revision,requestFull=false,fullRetryKey=0,onHistoryMeta,onResult,onPreview,onPreviewReference,onDraft,onContinue,onSaveRecipe,onTasks,onRetryGeneration,canSwitchChannel,onSwitchChannel,onResumeResult,onRetrySave,pendingQueryIds=[],pendingRetryId,pendingSubmission=false}:Props){
+type Props={works?:ReactNode;hasWork?:(job:GenerationTask)=>boolean;revision:number;requestFull?:boolean;fullRetryKey?:number;onHistoryMeta?:(meta:GenerationHistoryMeta)=>void;onResult:(job:GenerationTask)=>void;onPreview:(job:GenerationTask)=>void;onPreviewReference?:(filename:string,label:string)=>void;onDraft:(job:GenerationTask)=>void;onContinue:(job:GenerationTask)=>Promise<void>;onSaveRecipe:(job:GenerationTask)=>Promise<void>;onTasks?:(tasks:GenerationTask[],options?:{fullHistory?:boolean;recentTasks?:GenerationTask[]})=>void;onRetryGeneration?:(job:GenerationTask)=>Promise<void>;onResumeResult?:(job:GenerationTask)=>Promise<void>;onRetrySave?:(job:GenerationTask)=>Promise<void>;pendingQueryIds?:string[];pendingRetryId?:string;pendingSubmission?:boolean}
+export function GenerationHistory({works,hasWork,revision,requestFull=false,fullRetryKey=0,onHistoryMeta,onResult,onPreview,onPreviewReference,onDraft,onContinue,onSaveRecipe,onTasks,onRetryGeneration,onResumeResult,onRetrySave,pendingQueryIds=[],pendingRetryId,pendingSubmission=false}:Props){
  const [expanded,setExpanded]=useState(false)
  const listId=useId()
  const standalone=works===undefined
@@ -475,7 +475,7 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
   const pending=pendingRetryId===job.id
   const submitted=submittedKeys.has(historyRetryKey(job))
   const label=rowBusy[job.id]==='retry'?'提交中…':pending?'核对原提交':submitted?'已重新提交':
-   job.status==='cancelled'&&!hasPriorGeneration(job)?'重新排队':'重新生成'
+   job.status==='cancelled'&&!hasPriorGeneration(job)?'重新排队':'再次尝试'
   return <button type="button" disabled={bulkBusy||!!rowBusy[job.id]||(!pending&&submitted)}
    onClick={()=>void runJob(job,'retry',()=>onRetryGeneration(job))}>{label}</button>
  }
@@ -513,10 +513,6 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
    {rowBusy[job.id] === 'retry-now' ? '提交中…' : '立即试一次'}
   </button>}
  {renderRetryButton(job)}
- {!job.deletedAt && isFailure(job.status) && onSwitchChannel && canSwitchChannel?.(job) &&
-  <button type="button" onClick={() => leaveDrawer(() => void runJob(job, 'switch-channel', () => onSwitchChannel(job)))}>
-   换渠道重试
-  </button>}
  {!job.deletedAt&&(canResumeResult(job)||pendingQueryIds.includes(job.id))&&onResumeResult&&<button onClick={()=>void runJob(job,'resume',()=>onResumeResult(job))}>{rowBusy[job.id]==='resume'?'核对中…':pendingQueryIds.includes(job.id)?'核对获取请求':'继续获取结果'}</button>}
  {job.result&&job.workSavePending&&job.workSaveError&&onRetrySave&&<button onClick={()=>void runJob(job,'save-work',()=>onRetrySave(job))}>{rowBusy[job.id]==='save-work'?'保存中…':'重试保存'}</button>}
  {!isActive(job.status)&&!job.executing&&<button onClick={()=>void action(job,job.deletedAt?'restore':'trash')}>{job.deletedAt?'恢复':'移入历史回收站'}</button>}

@@ -277,7 +277,7 @@ it('在任务抽屉外展示最新失败，可重画、查看详情和按任务�
  const notice=await screen.findByRole('status')
  const summary='Google · Nano Banana 2 · 响应中断 · 请求结果未确认，未自动重试'
  expect(within(notice).getByTitle(summary)).toBeTruthy()
- await user.click(within(notice).getByRole('button',{name:'重新生成'}))
+ await user.click(within(notice).getByRole('button',{name:'再次尝试'}))
  expect(onRetryGeneration).toHaveBeenCalledWith(latest)
  await user.click(within(notice).getByRole('button',{name:'查看详情'}))
  const drawer=await screen.findByRole('dialog')
@@ -556,19 +556,29 @@ it('已有原任务的等待是获取结果，不出现停止查询或取消排�
  await screen.findByText(/结果暂未取回/)
  expect(screen.queryByRole('button',{name:/取消排队|停止自动/})).toBeNull()
 })
-it('临时失败和结果未确认可手动重新生成，输入拒绝和已有原任务不可重投',async()=>{
+it('原任务无法继续获取结果时允许再次尝试，仍可获取结果的原任务不可重投',async()=>{
  const onRetryGeneration=vi.fn<(job:GenerationTask)=>Promise<void>>(async()=>{})
- const failed={...completed,result:undefined,status:'failed' as const,failure:{category:'network' as const,message:'连接暂时失败',retryable:true,uncertain:false}}
+ const failed={...uncertain,id:'resumable',status:'failed',upstreamTaskId:'remote',
+  input:{...uncertain.input,provider:'kling',model:'kling/kling-v3-omni-image-generation'},
+  failure:{category:'network',message:'连接暂时失败',retryable:true,uncertain:false}} satisfies GenerationTask
+ const ended={...failed,id:'ended',failure:{...failed.failure,category:'no_image' as const,retryable:false}}
  const {user}=setup([
   failed,
-  {...failed,id:'invalid',failure:{...failed.failure,category:'invalid_input'}},
+  ended,
   {...uncertain,id:'existing-upstream',upstreamTaskId:'remote'},
+  {...completed,id:'already-has-result',status:'failed'},
   uncertain,
  ],{onRetryGeneration})
- const buttons=await screen.findAllByRole('button',{name:'重新生成',exact:true})
- expect(buttons).toHaveLength(2)
- for(const button of buttons)await user.click(button)
- expect(onRetryGeneration.mock.calls.map(([job])=>job.id)).toEqual(['done','blocked'])
+ const cards=await screen.findAllByRole('article')
+ const card=(id:string)=>within(cards.find(element=>element.dataset.taskId===id)!)
+ expect(card('resumable').getByRole('button',{name:'继续获取结果'})).toBeTruthy()
+ for(const id of ['resumable','existing-upstream','already-has-result']){
+  expect(card(id).queryByRole('button',{name:/再次尝试|重新生成/})).toBeNull()
+ }
+ expect(card('ended').queryByRole('button',{name:'继续获取结果'})).toBeNull()
+ await user.click(card('ended').getByRole('button',{name:'再次尝试',exact:true}))
+ await user.click(card(uncertain.id).getByRole('button',{name:'再次尝试',exact:true}))
+ expect(onRetryGeneration.mock.calls.map(([job])=>job.id)).toEqual([ended.id,uncertain.id])
 })
 it('取消过的首次排队可重新排队，旧版取消的原任务可继续获取结果',async()=>{
  setup([{...completed,status:'cancelled',result:undefined},{...retrying,id:'recover',status:'cancelled',upstreamTaskId:'remote',input:{...retrying.input,provider:'kling',model:'kling/kling-v3-omni-image-generation'}}])
@@ -589,7 +599,7 @@ it('图片存在但入作品失败时只重试保存，不重新生成',async()=
  const {user}=setup([{...completed,workSavePending:true,workSaveError:'空间不足'}],{onRetrySave})
  await user.click(await screen.findByRole('button',{name:'重试保存'}))
  expect(onRetrySave).toHaveBeenCalledOnce()
- expect(screen.queryByRole('button',{name:'重新生成'})).toBeNull()
+ expect(screen.queryByRole('button',{name:'再次尝试'})).toBeNull()
 })
 it('取消撞上执行时刷新真实状态，不错误显示取消成功',async()=>{
  const {fetch,tasks,user}=setup([{...completed,status:'queued',result:undefined}])

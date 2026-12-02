@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import type { GenerationFailure } from '../../src/types'
 
 const generateImageMock = vi.fn()
 const saveGeneratedToGalleryMock = vi.fn()
@@ -390,12 +391,12 @@ it('保存当前草稿失败时保留内容和滚动位置，不切到历史草�
  }finally{write.mockRestore()}
 })
 
-it.each(['failed','uncertain'] as const)('%s 后从页外提示重新生成使用历史输入，不覆盖当前草稿',async(status)=>{
+it.each(['failed','uncertain'] as const)('%s 后从页外提示再次尝试使用历史输入，不覆盖当前草稿',async(status)=>{
  const old=retryableHistoryJob('failed-old')
  historyTasks.push({...old,status,result:undefined,failure:{category:'network',message:'网络临时错误',retryable:status==='failed',uncertain:status==='uncertain'}})
  generateImageMock.mockResolvedValue({...old.result,filename:'retried.png'})
  const {user,textarea}=await renderPage();await user.clear(textarea);await user.type(textarea,'正在编辑的新内容')
- const retry=await screen.findByRole('button',{name:'重新生成',exact:true})
+ const retry=await screen.findByRole('button',{name:'再次尝试',exact:true})
  expect(retry.closest('[role="status"]')).not.toBeNull()
  await user.click(retry)
  await waitFor(()=>expect(generateImageMock).toHaveBeenCalledOnce())
@@ -407,7 +408,7 @@ it('直接再试丢回执后核对同一key，不能复制出第二次生成',as
  generateImageMock.mockRejectedValueOnce(new ApiHttpError(500,'回执丢失')).mockResolvedValueOnce(old.result)
  const {user}=await renderPage()
  await user.click(screen.getByRole('button',{name:'任务记录'}))
- await user.click(await screen.findByRole('button',{name:'重新生成',exact:true}))
+ await user.click(await screen.findByRole('button',{name:'再次尝试',exact:true}))
  await user.click(await screen.findByRole('button',{name:'核对原提交',exact:true}))
  expect(generateImageMock.mock.calls[1][0]).toEqual(generateImageMock.mock.calls[0][0])
 })
@@ -441,7 +442,7 @@ it('同一失败记录提交成功后显示已重新提交，避免快速连点�
  generateImageMock.mockResolvedValue(old.result)
  const {user}=await renderPage()
  await user.click(screen.getByRole('button',{name:'任务记录'}))
- await user.click(await screen.findByRole('button',{name:'重新生成',exact:true}))
+ await user.click(await screen.findByRole('button',{name:'再次尝试',exact:true}))
  const done=await screen.findByRole('button',{name:'已重新提交',exact:true})
  expect(done).toHaveProperty('disabled',true)
  await user.click(done);expect(generateImageMock).toHaveBeenCalledOnce()
@@ -746,35 +747,35 @@ it.each([
   expect(generateImageMock.mock.calls[1][0].prompt).toBe('重新提交原草稿')
 })
 
-it('换渠道重试只打开兼容的草稿，确认提交前不生成', async () => {
-  const job = retryableHistoryJob('switch-provider')
-  historyTasks.push({ ...job, status: 'uncertain', result: undefined,
-    input: { ...job.input, imageSize: '4K' },
-  })
-  const { user, textarea } = await renderPage()
-  await user.type(textarea, '暂存的另一份草稿')
-  await user.click(screen.getByRole('button', { name: '任务记录' }))
-  const drawer = within(await screen.findByRole('dialog', { name: '任务记录' }))
-  await user.click(await drawer.findByRole('button', { name: '换渠道重试' }))
-  await waitFor(() => expect(textarea).toHaveProperty('value', job.input.prompt))
-  expect(screen.queryByRole('dialog')).toBeNull()
-  expect(screen.getByLabelText('模型')).toHaveProperty('value', 'seedream:doubao-seedream-5-5-261028')
-  expect(screen.getByLabelText('宽高比')).toHaveProperty('value', '16:9')
-  expect(screen.getByLabelText('分辨率')).toHaveProperty('value', '2K')
-  expect(screen.getByAltText('参考图 1').getAttribute('src')).toBe('/api/assets/references/ref-one.png')
-  expect(screen.getByAltText('参考图 2').getAttribute('src')).toBe('/api/assets/references/ref-two.png')
-  expect(generateImageMock).not.toHaveBeenCalled()
-})
-
-it('只有一个配置可用的非 demo 模型时不显示换渠道重试', async () => {
-  const options = await fetchGenerationModelsMock()
-  fetchGenerationModelsMock.mockResolvedValueOnce({
-    ...options, models: options.models.map(model => ({ ...model, available: model.provider === 'seedream' })),
-  })
-  historyTasks.push({ ...retryableHistoryJob('no-alternative'), status: 'failed', result: undefined })
+it('即使有其他可用模型，任务记录也不提供换渠道重试', async () => {
+  historyTasks.push({ ...retryableHistoryJob('no-channel-switch'), status: 'failed', result: undefined })
   const { user } = await renderPage()
+  await screen.findByRole('option', { name: /Google · Nano Banana 2.1/ })
+  expect(screen.getByRole('option', { name: /Seedream · 5.5/ })).toHaveProperty('disabled', false)
   await user.click(screen.getByRole('button', { name: '任务记录' }))
   const drawer = within(await screen.findByRole('dialog', { name: '任务记录' }))
   await drawer.findByRole('button', { name: '另开草稿' })
   expect(drawer.queryByRole('button', { name: '换渠道重试' })).toBeNull()
+})
+
+const retryFailureCategories: (GenerationFailure['category'] | 'legacy')[] = [
+  'no_image', 'blocked', 'invalid_input', 'quota', 'auth', 'storage', 'download',
+  'unknown', 'rate_limit', 'unavailable', 'network', 'legacy',
+]
+
+it.each(retryFailureCategories)('失败类别 %s 可在任务记录中按原参数再次尝试', async category => {
+  const job = retryableHistoryJob('retry-original')
+  historyTasks.push({
+    ...job,
+    status: 'failed',
+    result: undefined,
+    failure: category === 'legacy' ? undefined : { category, message: '生成失败', retryable: false, uncertain: false },
+  })
+  generateImageMock.mockResolvedValue(job.result)
+  const { user } = await renderPage()
+  await waitFor(() => expect(screen.getByLabelText('模型')).toHaveProperty('value', 'seedream:doubao-seedream-5-5-261028'))
+  await user.click(screen.getByRole('button', { name: '任务记录' }))
+  const drawer = within(await screen.findByRole('dialog', { name: '任务记录' }))
+  await user.click(await drawer.findByRole('button', { name: '再次尝试', exact: true }))
+  expect(generateImageMock).toHaveBeenCalledExactlyOnceWith({ ...job.input, key: 'history-retry-retry-original' })
 })

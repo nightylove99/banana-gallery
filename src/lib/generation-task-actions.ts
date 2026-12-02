@@ -25,13 +25,10 @@ export function canResumeResult(job: GenerationTask) {
 export function canGenerateAgain(job: GenerationTask) {
   if (isRetiredGenerationProvider(job.input.provider)) return false
   if (isRetiredSeedreamRequest(job.input.provider, job.input.model, job.input.imageSize)) return false
-  if (!/^[\w-]{1,110}$/.test(job.id) || job.deletedAt || job.purgePending || job.result || job.upstreamTaskId) return false
-  // An explicit retry uses a new submission key; an existing upstream job can only be queried.
-  if (job.status === 'uncertain') return true
-  if (job.status === 'cancelled') return true
-  return job.status === 'failed' && !!job.failure &&
-    (['rate_limit', 'network', 'unavailable'].includes(job.failure.category) || job.failure.retryable) &&
-    !['quota', 'auth', 'invalid_input', 'blocked', 'no_image', 'storage', 'unknown'].includes(job.failure.category)
+  if (!/^[\w-]{1,110}$/.test(job.id) || job.deletedAt || job.purgePending || job.result) return false
+  // Prefer recovering an existing result and avoid resubmitting an unconfirmed upstream task.
+  if (canResumeResult(job) || (job.status === 'uncertain' && job.upstreamTaskId)) return false
+  return job.status === 'failed' || job.status === 'uncertain' || job.status === 'cancelled'
 }
 export function hasPriorGeneration(job: GenerationTask) {
   return !!job.retryCount || !!job.requestStartedAt || !!job.attempts?.some(attempt => attempt.sent)
