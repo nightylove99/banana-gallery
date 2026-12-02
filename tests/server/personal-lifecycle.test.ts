@@ -25,7 +25,7 @@ it('completes the personal lifecycle and restores images, history, materials, gr
   expect(task.status).toBe(202)
   await vi.waitFor(async()=>expect((await request(app).get('/api/generation-tasks')).body.tasks[0].status).toBe('completed'))
   const work=(await request(app).post('/api/generate/save').send({taskId:task.body.id,assetType:'work'})).body
-  expect(warmed).toEqual([path.join(imagesDir,recipe.filename),path.join(imagesDir,recipe.filename),path.join(imagesDir,work.filename),path.join(imagesDir,work.filename)])
+  expect(warmed).toEqual([path.join(imagesDir,recipe.filename),path.join(imagesDir,work.filename)])
   const group=(await request(app).post('/api/groups').send({name:'同一轮结果',assetType:'work',imageIds:[work.id]})).body
   expect((await request(app).patch(`/api/groups/${group.id}`).send({expectedVersion:0,bestId:work.id})).status).toBe(200)
   const recipeGroup=await request(app).post('/api/groups').send({name:'同一轮结果',assetType:'recipe',imageIds:[recipe.id]});expect(recipeGroup.status).toBe(201)

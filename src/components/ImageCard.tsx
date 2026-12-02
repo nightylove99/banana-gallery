@@ -25,6 +25,7 @@ interface ImageCardProps {
   fetchPriority?: 'high' | 'low' | 'auto'
   initiallyLoaded?: boolean
   onImageLoad?: (image: GalleryImage) => void
+  /** @deprecated Thumbnails always use the standard size. */
   preview?: boolean
   prepare?: boolean
 }
@@ -32,13 +33,13 @@ interface ImageCardProps {
 export const ImageCard = memo(function ImageCard({
   image, onOpen, onToggleFavorite, fit = 'cover', selected, onSelect, onAddToCollection,
   onExtractRecipe, onDelete, extracting, deleting, compact, loading = 'lazy',
-  fetchPriority = 'auto', initiallyLoaded = false, onImageLoad, preview = false, prepare = true,
+  fetchPriority = 'auto', initiallyLoaded = false, onImageLoad, prepare = true,
 }: ImageCardProps) {
   const [dockOpen, setDockOpen] = useState(false)
   const [loaded, setLoaded] = useState(initiallyLoaded)
   const [loadError, setLoadError] = useState(false)
   const [retry, setRetry] = useState(0)
-  const thumbnail = useThumbnail(image, { preview, priority: fetchPriority, retry, enabled: prepare })
+  const thumbnail = useThumbnail(image, { priority: fetchPriority, retry, enabled: prepare })
   const failed = loadError || (!!thumbnail.error && !thumbnail.src)
   const ready = loaded || thumbnail.ready
   const imageLabel = assetTitle(image) || image.prompt.slice(0, 60).trim()
@@ -96,7 +97,6 @@ export const ImageCard = memo(function ImageCard({
 
       {failed && <button type="button" onClick={() => { setLoadError(false); setLoaded(false); setRetry(value => value + 1) }}
         className="relative rounded bg-zinc-800 px-3 py-2 text-xs text-zinc-300">重试加载</button>}
-      {thumbnail.error && thumbnail.src && !loadError && <button aria-label="重试清晰图" title={thumbnail.error} onClick={() => setRetry(value => value + 1)} className="absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded bg-black/75 px-3 py-2 text-xs text-zinc-200">重试清晰图</button>}
       {onSelect && <label onClick={event => event.stopPropagation()} className="absolute left-2 top-2 z-10 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full">
         <input aria-label={`选择 ${imageLabel || image.id}`} type="checkbox" checked={!!selected} onChange={() => onSelect(image)} className="peer sr-only" />
         <span aria-hidden="true" className={cn(

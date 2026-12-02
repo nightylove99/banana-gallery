@@ -23,31 +23,30 @@ interface GalleryGridProps {
 const EMPTY_COLLECTIONS: CollectionPreview[] = []
 const MIN_COLUMN_WIDTH = { compact: 150, standard: 220, roomy: 320 }
 
-function viewportWindow(total: number, density: GridDensity, saveData: boolean, width: number, height: number, top: number, direction: 'up' | 'down', speed: number) {
+const PREFETCH_ROWS = 2
+const SCROLL_SETTLE_MS = 150
+
+function viewportWindow(total: number, density: GridDensity, saveData: boolean, width: number, height: number, top: number, direction: 'up' | 'down', scrolling: boolean) {
   const columns = Math.max(1, Math.floor((width - 40 + 12) / (MIN_COLUMN_WIDTH[density] + 12)))
   const rowHeight = ((width - 40 - (columns - 1) * 12) / columns) * 1.5 + 12
   const rows = Math.ceil(total / columns)
   const visibleStart = Math.min(Math.max(0, rows - 1), Math.max(0, Math.floor((top - 20) / rowHeight)))
   const visibleEnd = Math.min(rows, Math.ceil((top + height - 20) / rowHeight))
-  const visibleRows = Math.max(1, visibleEnd - visibleStart)
-  const maxWindowRows = Math.max(visibleRows, Math.floor(120 / columns))
-  const forwardScreens = Math.max(2, Math.min(6, Math.ceil(speed * (getThumbnailLoader()?.latencyMs || 200) / height) + 1))
-  const forwardRows = Math.min(visibleRows * forwardScreens, Math.max(0, maxWindowRows - visibleRows * 2))
-  const beforeRows = saveData ? 0 : direction === 'up' ? forwardRows : visibleRows
-  const afterRows = saveData ? 0 : direction === 'down' ? forwardRows : visibleRows
-  const start = total > 60 ? Math.max(0, visibleStart - beforeRows) : 0
-  const end = total > 60 ? Math.min(rows, visibleEnd + afterRows) : rows
-  const aheadStart = direction === 'down' ? visibleEnd : Math.max(0, visibleStart - visibleRows * forwardScreens)
-  const aheadEnd = direction === 'down' ? Math.min(rows, visibleEnd + visibleRows * forwardScreens) : visibleStart
-  return { columns, rowHeight, rows, start, end, visibleStart, visibleEnd, aheadStart, aheadEnd, fast: speed > height * 2 / 1000 }
+  // Render a small overscan for scroll stability without fetching its thumbnails.
+  const overscan = saveData ? 0 : 1
+  const start = total > 60 ? Math.max(0, visibleStart - overscan) : 0
+  const end = total > 60 ? Math.min(rows, visibleEnd + overscan) : rows
+  const prefetchRows = scrolling || saveData ? 0 : PREFETCH_ROWS
+  const aheadStart = direction === 'down' ? visibleEnd : Math.max(0, visibleStart - prefetchRows)
+  const aheadEnd = direction === 'down' ? Math.min(rows, visibleEnd + prefetchRows) : visibleStart
+  return { columns, rowHeight, rows, start, end, visibleStart, visibleEnd, aheadStart, aheadEnd }
 }
 
 type ViewportWindow = ReturnType<typeof viewportWindow>
 function sameWindow(previous: ViewportWindow, next: ViewportWindow) {
   return previous.columns === next.columns && previous.rowHeight === next.rowHeight && previous.rows === next.rows &&
     previous.start === next.start && previous.end === next.end && previous.visibleStart === next.visibleStart &&
-    previous.visibleEnd === next.visibleEnd && previous.aheadStart === next.aheadStart && previous.aheadEnd === next.aheadEnd &&
-    previous.fast === next.fast
+    previous.visibleEnd === next.visibleEnd && previous.aheadStart === next.aheadStart && previous.aheadEnd === next.aheadEnd
 }
 
 function thumbnailKey(image: GalleryImage) {
@@ -57,19 +56,19 @@ function thumbnailKey(image: GalleryImage) {
 export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(function GalleryGrid({ images, loading, emptyTitle, emptyDescription, onOpen, onToggleFavorite, density = 'standard', fit = 'cover', selected, onSelect, collections = EMPTY_COLLECTIONS, onOpenCollection, onAddToCollection, onExtractRecipe, onDelete, pendingActions }, ref) {
   const root = useRef<HTMLDivElement>(null)
   const [loadedThumbnails] = useState(() => new Set<string>())
-  const position = useRef({ top: 0, time: 0, direction: 'down' as 'up' | 'down', speed: 0 })
+  const position = useRef({ top: 0, direction: 'down' as 'up' | 'down', scrolling: false })
   const settleTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const prefetches = useRef(new Map<string, AbortController>())
   const saveData = !!(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData
   const total = collections.length + images.length
-  const [viewport, setViewport] = useState(() => viewportWindow(total, density, saveData, 1000, 800, 0, 'down', 0))
+  const [viewport, setViewport] = useState(() => viewportWindow(total, density, saveData, 1000, 800, 0, 'down', false))
   const publishedViewport = useRef(viewport)
   const onImageLoad = useCallback((image: GalleryImage) => { loadedThumbnails.add(thumbnailKey(image)) }, [loadedThumbnails])
   const measure = useCallback((container: HTMLElement) => {
     const top = container.scrollTop
     const motion = position.current
     const publish = () => {
-      const next = viewportWindow(total, density, saveData, container.clientWidth || 1000, container.clientHeight || 800, motion.top, motion.direction, motion.speed)
+      const next = viewportWindow(total, density, saveData, container.clientWidth || 1000, container.clientHeight || 800, motion.top, motion.direction, motion.scrolling)
       // Pixel updates stay in the ref; React only sees changes to the rendered/prepared rows.
       if (sameWindow(publishedViewport.current, next)) return
       publishedViewport.current = next
@@ -77,22 +76,18 @@ export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(funct
     }
 
     if (top !== motion.top) {
-      const now = performance.now()
       motion.direction = top < motion.top ? 'up' : 'down'
-      motion.speed = Math.abs(top - motion.top) / Math.max(16, now - motion.time)
       motion.top = top
-      motion.time = now
+      motion.scrolling = true
       clearTimeout(settleTimer.current)
       settleTimer.current = undefined
-    } else if (!motion.time) {
-      motion.time = performance.now()
     }
-    if (motion.speed && settleTimer.current === undefined) {
+    if (motion.scrolling && settleTimer.current === undefined) {
       settleTimer.current = setTimeout(() => {
         settleTimer.current = undefined
-        motion.speed = 0
+        motion.scrolling = false
         publish()
-      }, 150)
+      }, SCROLL_SETTLE_MS)
     }
     publish()
   }, [total, density, saveData])
@@ -115,21 +110,21 @@ export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(funct
       settleTimer.current = undefined
     }
   }, [measure])
-  const { columns, rowHeight, rows, visibleStart, visibleEnd, start, end, aheadStart, aheadEnd, fast } = viewport
+  const { columns, rowHeight, rows, visibleStart, visibleEnd, start, end, aheadStart, aheadEnd } = viewport
   useEffect(() => {
     const loader=getThumbnailLoader(), desired=new Map<string,{filename:string;version:string}>()
     if(loader && !saveData && !loading) {
-      for(let index=aheadStart*columns;index<aheadEnd*columns && desired.size<120;index++) {
+      for(let index=aheadStart*columns;index<aheadEnd*columns;index++) {
         const image=index<collections.length ? collections[index]?.cover : images[index-collections.length]
-        if(image?.thumbnailVersion)desired.set(JSON.stringify([image.filename,image.thumbnailVersion,fast]),{filename:image.filename,version:image.thumbnailVersion})
+        if(image?.thumbnailVersion)desired.set(JSON.stringify([image.filename,image.thumbnailVersion]),{filename:image.filename,version:image.thumbnailVersion})
       }
     }
     for(const [key,controller] of prefetches.current)if(!desired.has(key)){controller.abort();prefetches.current.delete(key)}
     if(loader)for(const [key,image] of desired)if(!prefetches.current.has(key)){
       const controller=new AbortController();prefetches.current.set(key,controller)
-      void loader.acquire({...image,size:fast?'preview':'standard',priority:'background'},controller.signal).then(lease=>lease.release(),()=>{})
+      void loader.acquire({...image,size:'standard',priority:'background'},controller.signal).then(lease=>lease.release(),()=>{})
     }
-  },[images,collections,columns,aheadStart,aheadEnd,fast,saveData,loading])
+  },[images,collections,columns,aheadStart,aheadEnd,saveData,loading])
   useEffect(()=>{
     const requests=prefetches.current
     return ()=>{for(const controller of requests.values())controller.abort();requests.clear()}
@@ -170,17 +165,17 @@ export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(funct
         const index = start * columns + offset
         const row = Math.floor(index / columns)
         const fetchPriority = row >= visibleStart && row < visibleEnd ? 'high' : 'low'
-        const prepare = !saveData || fetchPriority === 'high'
+        const prepare = fetchPriority === 'high'
         const collection = collections[index]
         if (collection) return <CollectionCard
           key={`collection-${collection.group.id}-${collection.cover?.filename}-${collection.cover?.thumbnailVersion}`}
-          collection={collection} fit={fit} fetchPriority={fetchPriority} preview={fast} prepare={prepare} onOpen={onOpenCollection}
+          collection={collection} fit={fit} fetchPriority={fetchPriority} prepare={prepare} onOpen={onOpenCollection}
         />
         const image = images[index - collections.length]
         if (!image) return null
         const key = thumbnailKey(image)
         return <ImageCard
-          key={`${image.id}:${key}`} image={image} fit={fit} loading="eager" fetchPriority={fetchPriority} preview={fast} prepare={prepare}
+          key={`${image.id}:${key}`} image={image} fit={fit} loading="eager" fetchPriority={fetchPriority} prepare={prepare}
           initiallyLoaded={loadedThumbnails.has(key)} onImageLoad={onImageLoad} selected={selected?.has(image.id)}
           onSelect={onSelect} onOpen={onOpen} onToggleFavorite={onToggleFavorite} onAddToCollection={onAddToCollection}
           compact={density === 'compact'} onExtractRecipe={onExtractRecipe} onDelete={onDelete}
@@ -190,9 +185,9 @@ export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(funct
     </div>}
   </div>
 })
-const CollectionCard = memo(function CollectionCard({ collection: { group, count, cover, assetType }, onOpen, fit, fetchPriority, preview, prepare }: { collection: CollectionPreview; onOpen?: (id: string) => void; fit: 'cover' | 'contain'; fetchPriority: 'high' | 'low'; preview:boolean;prepare:boolean }) {
+const CollectionCard = memo(function CollectionCard({ collection: { group, count, cover, assetType }, onOpen, fit, fetchPriority, prepare }: { collection: CollectionPreview; onOpen?: (id: string) => void; fit: 'cover' | 'contain'; fetchPriority: 'high' | 'low'; prepare: boolean }) {
   const [failed, setFailed] = useState(false)
-  const thumbnail=useThumbnail(cover,{preview,priority:fetchPriority,enabled:prepare})
+  const thumbnail=useThumbnail(cover,{priority:fetchPriority,enabled:prepare})
   return <button data-collection-id={group.id} aria-label={`打开收藏夹 ${group.name}`} onClick={() => onOpen?.(group.id)} className="group relative aspect-[2/3] overflow-hidden rounded-lg border border-indigo-400/20 bg-[#171726] text-left transition-colors hover:border-indigo-400/60 focus-visible:outline-2 focus-visible:outline-indigo-400">
     {cover && !failed && !thumbnail.error ? <img src={thumbnail.src} data-thumbnail-size={thumbnail.size} alt="" decoding="async" loading="eager" fetchPriority={fetchPriority} onError={() => setFailed(true)} className={`h-full w-full ${fit === 'contain' ? 'object-contain' : 'object-cover'} opacity-80 transition-transform duration-300 motion-safe:group-hover:scale-[1.03]`} /> : <div className="flex h-full items-center justify-center pb-12 text-indigo-300/30"><Folder size={64} strokeWidth={1} /></div>}
     <div className="absolute inset-0 bg-gradient-to-t from-[#11111e] via-transparent to-black/20" />

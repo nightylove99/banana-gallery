@@ -221,14 +221,15 @@ const runtimeServers = startRuntimeListeners({
 })
 
 export async function shutdownRuntime() {
+  stopThumbnailWarmup()
   await app.locals.stopTaskQueue()
   await app.locals.stopWorkArchive()
   localQwenRuntime.stop()
-  stopThumbnailWarmup()
   await Promise.all(runtimeServers.map((server) => new Promise<void>((resolve, reject) => {
     server.close((error) => error ? reject(error) : resolve())
     server.closeIdleConnections?.()
   })))
+  await app.locals.finishStartedThumbnails()
   await proxyDispatcher?.destroy()
 }
 

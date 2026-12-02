@@ -17,7 +17,7 @@ const abortError = () => new DOMException('Thumbnail request cancelled', 'AbortE
 const cacheWrites = new Map<string, Promise<void>>()
 
 export function thumbnailUrl(request: ThumbnailRequest): string {
-  return `/api/assets/images/${encodeURIComponent(request.filename)}?thumbnail=true&size=${request.size}&v=${encodeURIComponent(request.version)}`
+  return `/api/assets/images/${encodeURIComponent(request.filename)}?thumbnail=true&size=standard&v=${encodeURIComponent(request.version)}`
 }
 
 /** Authenticated, bounded cache. Only this loader's owned caches are ever deleted. */
@@ -185,7 +185,7 @@ export class ThumbnailLoader {
     if (!job) {
       let resolve!: (entry: Entry) => void, reject!: (error: unknown) => void
       const promise = new Promise<Entry>((onResolve,onReject) => { resolve=onResolve; reject=onReject })
-      job = { request: { ...request }, controller: new AbortController(), consumers: new Set(), started: false, promise, resolve, reject }
+      job = { request: { ...request, size: 'standard' }, controller: new AbortController(), consumers: new Set(), started: false, promise, resolve, reject }
       this.jobs.set(key,job)
     } else if (request.priority === 'foreground') job.request.priority = 'foreground'
     const consumer = Symbol(); job.consumers.add(consumer)
@@ -208,7 +208,7 @@ export class ThumbnailLoader {
   acquireMemory(filename: string, version: string): ThumbnailLease | undefined {
     if (this.stopped) return
     const request = { filename, version, size: 'standard', priority: 'foreground' } as const
-    const entry = this.memoryEntry(this.key(request)) ?? this.memoryEntry(this.key({ ...request, size: 'preview' }))
+    const entry = this.memoryEntry(this.key(request))
     if (entry) return this.lease(entry)
   }
 
@@ -238,10 +238,6 @@ export class ThumbnailLoader {
     }
   }
   private async load(job: Job): Promise<Entry> {
-    if(job.request.size==='preview') {
-      const standard=await this.cached({ ...job.request,size:'standard' },job)
-      if(standard)return standard
-    }
     const cached=await this.cached(job.request,job)
     if(cached)return cached
     this.check(job)

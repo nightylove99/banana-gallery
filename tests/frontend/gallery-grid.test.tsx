@@ -21,24 +21,14 @@ it('bounds mounted cards in a 5000-entry gallery and can jump to an unmounted an
  expect(view.container.querySelectorAll('[data-asset-id]').length).toBeLessThanOrEqual(120)
 })
 
-it('loads the visible viewport eagerly before the forward preparation window',()=>{
+it('loads visible cards eagerly and does not request images for overscan cards',()=>{
  const view=render(<div><GalleryGrid images={galleryImages(5000)} loading={false} emptyTitle="empty" emptyDescription="" onOpen={()=>{}} onToggleFavorite={()=>{}}/></div>)
  const visible=view.container.querySelector<HTMLImageElement>('#asset-0 img')!
- const prepared=view.container.querySelector<HTMLImageElement>('#asset-20 img')!
+ const prepared=view.container.querySelector<HTMLImageElement>('#asset-12 img')!
  expect(visible.getAttribute('loading')).toBe('eager')
  expect(visible.getAttribute('fetchpriority')).toBe('high')
- expect(prepared.getAttribute('loading')).toBe('eager')
+ expect(prepared.hasAttribute('src')).toBe(false)
  expect(prepared.getAttribute('fetchpriority')).toBe('low')
-})
-
-it('moves the larger preparation window above the viewport after reversing upward',()=>{
- const ref=createRef<GalleryGridHandle>()
- const view=render(<div><GalleryGrid ref={ref} images={galleryImages(5000)} loading={false} emptyTitle="empty" emptyDescription="" onOpen={()=>{}} onToggleFavorite={()=>{}}/></div>)
- act(()=>{ref.current!.scrollToImage('3200');ref.current!.scrollToImage('2400')})
- const mounted=Array.from(view.container.querySelectorAll<HTMLElement>('[data-asset-id]'),element=>Number(element.dataset.assetId))
- const behind=mounted.filter(id=>id<2400).length
- const ahead=mounted.filter(id=>id>2403).length
- expect(behind).toBeGreaterThan(ahead)
 })
 
 it('coalesces repeated scroll measurements into one animation frame',()=>{
@@ -55,7 +45,7 @@ it('coalesces repeated scroll measurements into one animation frame',()=>{
  expect(view.container.querySelector('#asset-0')).toBeNull()
 })
 
-it('does not commit a render for slow scroll measurements inside the same virtual rows', () => {
+it('does not commit additional renders for scroll measurements inside the same virtual rows', () => {
  const frames: FrameRequestCallback[] = []
  vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
    frames.push(callback)
@@ -74,6 +64,7 @@ it('does not commit a render for slow scroll measurements inside the same virtua
    container.scrollTop = top
    fireEvent.scroll(container)
    act(() => frames.shift()!(16))
+   if (top === 1) onRender.mockClear()
  }
  expect(onRender).not.toHaveBeenCalled()
 })
@@ -84,28 +75,26 @@ it('keeps overlapping cards memoized when a slow scroll expands the window', () 
    frames.push(callback)
    return frames.length
  })
- const now = vi.spyOn(performance, 'now').mockReturnValue(1000)
  const images = galleryImages(5000)
  const prompt = vi.fn(() => 'prepared card')
- Object.defineProperty(images[20], 'prompt', { get: prompt })
+ Object.defineProperty(images[4], 'prompt', { get: prompt })
  const name = vi.fn(() => 'My collection')
  const collections = [{ group: { id: 'group', get name() { return name() }, imageIds: [], version: 0, createdAt: '', updatedAt: '' }, count: 0, assetType: 'recipe' as const }]
  const view = render(<div data-testid="scroll">
    <GalleryGrid images={images} collections={collections} loading={false} emptyTitle="empty" emptyDescription="" onOpen={() => {}} onToggleFavorite={() => {}} />
  </div>)
- expect(view.container.querySelector('#asset-40')).toBeNull()
+ expect(view.container.querySelector('#asset-16')).toBeNull()
  expect(prompt).toHaveBeenCalled()
  expect(name).toHaveBeenCalled()
  prompt.mockClear()
  name.mockClear()
 
- now.mockReturnValue(2000)
  const container = screen.getByTestId('scroll')
  container.scrollTop = 350
  fireEvent.scroll(container)
  act(() => frames.shift()!(16))
 
- expect(view.container.querySelector('#asset-40')).not.toBeNull()
+ expect(view.container.querySelector('#asset-16')).not.toBeNull()
  expect(prompt).not.toHaveBeenCalled()
  expect(name).not.toHaveBeenCalled()
 })
@@ -144,11 +133,11 @@ it('keeps the first cold-load fade brief',()=>{
  expect(image.classList.contains('duration-500')).toBe(false)
 })
 
-it('temporarily expands the forward preparation window for a large jump without exceeding the card cap',()=>{
+it('keeps the mounted window small after a large scroll jump',()=>{
  const ref=createRef<GalleryGridHandle>()
  const view=render(<div><GalleryGrid ref={ref} images={galleryImages(5000)} loading={false} emptyTitle="empty" emptyDescription="" onOpen={()=>{}} onToggleFavorite={()=>{}}/></div>)
  act(()=>{ref.current!.scrollToImage('2000')})
  const mounted=view.container.querySelectorAll('[data-asset-id]').length
- expect(mounted).toBeGreaterThan(48)
- expect(mounted).toBeLessThanOrEqual(120)
+ expect(view.container.querySelector('#asset-2000')).not.toBeNull()
+ expect(mounted).toBeLessThanOrEqual(20)
 })

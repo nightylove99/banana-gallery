@@ -77,7 +77,7 @@ describe('Gemini web extension import API', () => {
       .field('tags', '[]')
       .attach('image', tinyPng, { filename: 'manual.png', contentType: 'image/png' })
     expect(response.status).toBe(200)
-    expect(warmed).toEqual(['standard','preview'].map(size=>({source:path.join(root,'images',response.body.filename),size})))
+    expect(warmed).toEqual(['standard'].map(size=>({source:path.join(root,'images',response.body.filename),size})))
   })
 
   it('导入完成后异步预热缩略图，不阻塞保存响应', async () => {
@@ -100,7 +100,7 @@ describe('Gemini web extension import API', () => {
         new Promise<never>((_resolve, reject) => { timeout = setTimeout(() => reject(new Error('import waited for thumbnail warmup')), 500) }),
       ])
       expect(response.status).toBe(200)
-      expect(warmed).toEqual(['standard','preview'].map(size=>({source:path.join(root,'images',response.body.filename),size})))
+      expect(warmed).toEqual(['standard'].map(size=>({source:path.join(root,'images',response.body.filename),size})))
     } finally {
       if (timeout) clearTimeout(timeout)
     }

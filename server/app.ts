@@ -138,7 +138,7 @@ interface CreateAppOptions {
     windowMs: number
     max: number
   }>>
-  thumbnailCache?: Pick<ThumbnailCache, 'get' | 'warm'>
+  thumbnailCache?: Pick<ThumbnailCache, 'get' | 'warm'> & Partial<Pick<ThumbnailCache, 'has' | 'keyFor' | 'pruneOrphans' | 'clear' | 'finishStarted'>>
   /** 本地 GPU 的实时可用状态；不改变其他供应商配置 */
   localQwenStatus?: () => Promise<{ available: boolean; reason?: string }>
   localKreaStatus?: () => Promise<{ available: boolean; reason?: string }>
@@ -452,7 +452,10 @@ export function createApp({
   mutations.post('/api/personal/storage/clear-cache', async (req, res) => {
     const scope = requireSessionScope(req, res); if (!scope) return
     if (req.body?.confirm !== true) return res.status(400).json({error:'请确认清理缩略图缓存'})
-    await fs.promises.rm(path.join(path.dirname(dataFile),'cache','thumbnails'),{recursive:true,force:true})
+    thumbnailWarmup?.abort()
+    if (thumbnailCache.clear) await thumbnailCache.clear()
+    else await fs.promises.rm(thumbnailDirectory, { recursive: true, force: true })
+    if (!thumbnailWarmupStopped) startThumbnailWarmup()
     res.json({ok:true})
   })
 
@@ -657,10 +660,10 @@ export function createApp({
       : images.some((image) => image.referenceImages.includes(filename))
   }
 
-  const thumbnailCache = injectedThumbnailCache ?? new ThumbnailCache(path.join(path.dirname(dataFile), 'cache', 'thumbnails'))
-  const warmImageThumbnail = (filename:string) => {
-    void thumbnailCache.warm(assetStorage.getImagePath(filename)).catch(() => {})
-    void thumbnailCache.warm(assetStorage.getImagePath(filename), 'preview').catch(() => {})
+  const thumbnailDirectory = path.join(path.dirname(dataFile), 'cache', 'thumbnails')
+  const thumbnailCache = injectedThumbnailCache ?? new ThumbnailCache(thumbnailDirectory)
+  const warmImageThumbnail = (filename: string) => {
+    void thumbnailCache.warm(assetStorage.getImagePath(filename), 'standard', undefined, `images/${filename}`).catch(() => {})
   }
   async function withThumbnailVersions(images: readonly GalleryImage[], markMissing = false): Promise<GalleryImage[]> {
     const result: GalleryImage[] = []
@@ -679,36 +682,115 @@ export function createApp({
     }
     return result
   }
-  app.locals.startThumbnailWarmup = () => {
+  let thumbnailWarmup: AbortController | undefined
+  let thumbnailWarmupStopped = false
+
+  async function pruneThumbnailOrphans(signal: AbortSignal) {
+    if (!thumbnailCache.pruneOrphans || !thumbnailCache.keyFor) return
+    const scannedAt = Date.now()
+    const validKeys = new Set<string>()
+    for (const [kind, root] of [['images', imagesDir], ['references', referencesDir]] as const) {
+      signal.throwIfAborted()
+      const directory = await fs.promises.opendir(root).catch(error => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      })
+      if (!directory) continue
+      for await (const entry of directory) {
+        signal.throwIfAborted()
+        if (!entry.isFile() && !entry.isSymbolicLink()) continue
+        const source = path.join(root, entry.name)
+        try {
+          validKeys.add(thumbnailCache.keyFor(source, await thumbnailVersion(source), `${kind}/${entry.name}`))
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+      }
+    }
+    await thumbnailCache.pruneOrphans(validKeys, signal, scannedAt)
+  }
+
+  const isThumbnailQueueBusy = (error: unknown) => error instanceof Error && /^Thumbnail (queue busy|background job superseded)$/.test(error.message)
+
+  function startThumbnailWarmup() {
+    thumbnailWarmup?.abort()
     const controller = new AbortController()
+    thumbnailWarmup = controller
     const { signal } = controller
     const pause = (ms: number) => delay(ms, undefined, { signal, ref: false })
     void (async () => {
-      // Give the first foreground requests a head start and warm only one screen.
+      // Give startup and the first foreground page a head start.
       await pause(400)
       const images = (await galleryRepository.listImages()).filter(image => !image.deletedAt)
       images.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
-      const filenames = [...new Set(images.map(image => image.filename))].slice(0, 24)
+      const filenames = new Set(images.map(image => sanitizeAssetFilename(image.filename)))
       for (const filename of filenames) {
-        if (signal.aborted) return
+        signal.throwIfAborted()
+        if (!filename) continue
         const source = assetStorage.getImagePath(filename)
-        if (!fs.existsSync(source)) continue
-        await thumbnailCache.warm(source, 'preview').catch(() => {})
-        await pause(100)
-        await thumbnailCache.warm(source).catch(() => {})
-        await pause(100)
+        const key = `images/${filename}`
+        try {
+          const version = await thumbnailVersion(source)
+          if (await thumbnailCache.has?.(source, version, key)) continue
+          // The cache only starts background encodes when no foreground job is running or queued.
+          for (;;) {
+            try {
+              await thumbnailCache.warm(source, 'standard', signal, key, version)
+              break
+            } catch (error) {
+              if (!isThumbnailQueueBusy(error)) throw error
+              await pause(35)
+            }
+          }
+          await pause(35)
+        } catch {
+          // Missing or undecodable originals do not prevent the rest of the library from warming.
+          signal.throwIfAborted()
+        }
+      }
+      if (thumbnailCache.pruneOrphans) {
+        await writeCoordinator.run(() => pruneThumbnailOrphans(signal))
       }
     })().catch(error => {
       if (!signal.aborted) console.warn('[thumbnails] 启动预热失败', error)
+    }).finally(() => {
+      if (thumbnailWarmup === controller) thumbnailWarmup = undefined
     })
-    return () => controller.abort()
   }
 
-  async function sendThumbnail(res: express.Response, filePath: string, size?: 'preview' | 'standard', version?: string) {
-    const cached = await thumbnailCache.get(filePath, size, version)
-    await new Promise<void>((resolve, reject) => {
-      res.sendFile(cached, error => error ? reject(error) : resolve())
-    })
+  app.locals.startThumbnailWarmup = () => {
+    thumbnailWarmupStopped = false
+    startThumbnailWarmup()
+    return () => {
+      thumbnailWarmupStopped = true
+      thumbnailWarmup?.abort()
+    }
+  }
+  app.locals.finishStartedThumbnails = () => thumbnailCache.finishStarted?.()
+
+  async function sendThumbnail(req: express.Request, res: express.Response, filePath: string, key: string, version?: string) {
+    const controller = new AbortController()
+    const abort = () => {
+      if (!res.writableEnded) controller.abort()
+    }
+    // IncomingMessage can close after a normally consumed request, before its response is sent.
+    const onRequestClose = () => {
+      if (!req.complete || req.socket.destroyed) abort()
+    }
+    req.once('close', onRequestClose)
+    res.once('close', abort)
+    try {
+      if (res.destroyed) return
+      const cached = await thumbnailCache.get(filePath, 'standard', version, controller.signal, key)
+      if (controller.signal.aborted) return
+      await new Promise<void>((resolve, reject) => {
+        res.sendFile(cached, error => error ? reject(error) : resolve())
+      })
+    } catch (error) {
+      if (!controller.signal.aborted) throw error
+    } finally {
+      req.off('close', onRequestClose)
+      res.off('close', abort)
+    }
   }
 
   async function sendProtectedAsset(
@@ -741,23 +823,25 @@ export function createApp({
 
     res.setHeader('Cache-Control', 'private, no-store')
     if (req.query.thumbnail === 'true') {
+      const key = `${kind}/${filename}`
       if (req.query.size !== undefined) {
         const size = req.query.size
         if (size !== 'preview' && size !== 'standard') return res.status(400).json({ error: '缩略图尺寸无效' })
         try {
           const version = req.query.v === undefined ? undefined : await thumbnailVersion(filePath)
+          if (res.destroyed) return
           if (version !== undefined && req.query.v !== version) return res.status(409).json({ error: '图片版本已变化，请刷新图库' })
-          return await sendThumbnail(res, filePath, size, version)
+          return await sendThumbnail(req, res, filePath, key, version)
         }
         catch (error) {
           if (res.headersSent || res.destroyed) throw error
           const busy = (error as NodeJS.ErrnoException).code === 'ENOENT'
-            || error instanceof Error && /queue|superseded/i.test(error.message)
+            || isThumbnailQueueBusy(error)
           if (busy) res.setHeader('Retry-After', '1')
           return res.status(busy ? 503 : 422).json({ error: busy ? '缩略图正在准备，请重试' : '图片无法生成缩略图' })
         }
       }
-      try { return await sendThumbnail(res, filePath) } catch (error) {
+      try { return await sendThumbnail(req, res, filePath, key) } catch (error) {
         if (res.headersSent || res.destroyed) throw error
         // Original remains available when generation or cache delivery fails.
       }

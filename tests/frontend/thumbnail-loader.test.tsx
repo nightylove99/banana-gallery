@@ -101,10 +101,9 @@ it('cancels obsolete work and cannot persist late bytes after logout', async () 
   await loader.flush(); expect(disk.names.has(loader.cacheName)).toBe(false)
 })
 
-it('uses a cached standard image during fast scrolling rather than fetching a preview', async () => {
+it('normalizes a cold legacy preview request to the standard variant', async () => {
   const { ThumbnailLoader } = await moduleUnderTest(), fetcher = vi.fn(async () => png())
   const loader = new ThumbnailLoader('preview', { storage: null, fetch: fetcher })
-  const standard = await loader.acquire(image); standard.release()
   const preview = await loader.acquire({ ...image, size: 'preview' }); preview.release()
   expect(preview.size).toBe('standard'); expect(fetcher).toHaveBeenCalledTimes(1)
   await loader.dispose()

@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import sharp from 'sharp'
 import { expect,it,vi } from 'vitest'
 import { ThumbnailCache, thumbnailVersion } from '../../server/storage/thumbnails'
@@ -17,14 +19,14 @@ it('creates cached bounded thumbnails without changing originals and rebuilds mi
  } finally {await fs.rm(root,{recursive:true,force:true})}
 })
 
-it('creates a separate lightweight preview without changing the standard cache or original', async () => {
+it('aliases legacy preview requests to the same standard thumbnail', async () => {
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'banana-preview-'))
  try {
   const source=path.join(root,'original.png');await sharp({create:{width:2048,height:3072,channels:3,background:'#aabbcc'}}).png().toFile(source)
   const original=await fs.readFile(source),cache=new ThumbnailCache(path.join(root,'cache'))
   const standard=await cache.get(source),preview=await cache.get(source,'preview')
-  expect(preview).not.toBe(standard)
-  const meta=await sharp(await fs.readFile(preview)).metadata();expect(meta.width).toBe(96);expect(meta.height).toBe(144)
+  expect(preview).toBe(standard)
+  const meta=await sharp(await fs.readFile(preview)).metadata();expect(meta.width).toBe(480);expect(meta.height).toBe(720)
   expect(await fs.readFile(source)).toEqual(original)
  }finally{await fs.rm(root,{recursive:true,force:true})}
 })
@@ -40,17 +42,29 @@ it('releases a WebP original after encoding its thumbnail', async () => {
  } finally { await fs.rm(root, { recursive: true, force: true }) }
 })
 
-it('invalidates disk thumbnails when a restored file has the same size and modification time',async()=>{
- const root=await fs.mkdtemp(path.join(os.tmpdir(),'banana-thumbnail-restore-'))
+it('reuses a persisted thumbnail after metadata and parent-directory changes', async () => {
+ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'banana-thumbnail-relocation-'))
  try {
-  const source=path.join(root,'source.png');await fs.writeFile(source,'first');await fs.utimes(source,1700000000,1700000000)
-  const cache=new ThumbnailCache(path.join(root,'cache'),{encode:(from,to)=>fs.copyFile(from,to)})
-  const first=await cache.get(source),stat=await fs.stat(source)
-  const replacement=source+'.new';await fs.writeFile(replacement,'other');await fs.utimes(replacement,stat.atime,stat.mtime);await fs.rename(replacement,source)
-  const restored=await cache.get(source)
-  expect(await fs.readFile(first,'utf8')).toBe('first')
-  expect(await fs.readFile(restored,'utf8')).toBe('other')
- }finally{await fs.rm(root,{recursive:true,force:true})}
+  const oldDir = path.join(root, 'old'), newDir = path.join(root, 'new')
+  await fs.mkdir(oldDir)
+  const source = path.join(oldDir, 'source.png')
+  await fs.writeFile(source, 'fixture')
+  await fs.utimes(source, 1700000000, 1700000000)
+  const version = await thumbnailVersion(source)
+  const encode = vi.fn((from: string, to: string) => fs.copyFile(from, to))
+  const cache = new ThumbnailCache(path.join(oldDir, 'cache'), { encode })
+  const thumbnail = await cache.get(source)
+  await fs.chmod(source, 0o600)
+  expect(await thumbnailVersion(source)).toBe(version)
+  await fs.rename(oldDir, newDir)
+  const restored = path.join(newDir, 'source.png')
+  expect(await thumbnailVersion(restored)).toBe(version)
+  const reopened = new ThumbnailCache(path.join(newDir, 'cache'), { encode })
+  expect(await reopened.get(restored)).toBe(path.join(newDir, 'cache', path.basename(thumbnail)))
+  expect(encode).toHaveBeenCalledTimes(1)
+  await fs.utimes(restored, 1700000010, 1700000010)
+  expect(await thumbnailVersion(restored)).not.toBe(version)
+ } finally { await fs.rm(root, { recursive: true, force: true }) }
 })
 
 it('returns file-based thumbnail versions and explicit failures for modern thumbnail requests', async () => {
@@ -111,14 +125,19 @@ it('backfills personal thumbnails one at a time and can stop before the next ima
   await fs.mkdir(imagesDir,{recursive:true});await fs.mkdir(referencesDir,{recursive:true})
   const images=['one.png','two.png'].map((filename,index)=>({id:String(index),filename,prompt:'fixture',referenceImages:[],tags:[],favorited:false,assetType:'work',createdAt:'2026-09-19',width:1,height:1}))
   await fs.writeFile(dataFile,JSON.stringify({images}));await Promise.all(images.map(image=>fs.writeFile(path.join(imagesDir,image.filename),image.filename)))
-  const warmed:string[]=[];let release!:()=>void
+  const warmed:string[]=[];let warmSignal: AbortSignal | undefined;let release!:()=>void
   const held=new Promise<string>(resolve=>{release=()=>resolve('done')})
-  const app=createApp({ai:{models:{generateContent:async()=>({candidates:[]})}},strategy:{mode:'apiKey',apiKey:'fixture'},dataFile,imagesDir,referencesDir,userAuthMode:'local',localAuthSession:{user:{id:'test',email:'test@local'},workspace:{id:'test',name:'Test'}},thumbnailCache:{get:async source=>source,warm:source=>{warmed.push(source);return held}}})
+  const app=createApp({ai:{models:{generateContent:async()=>({candidates:[]})}},strategy:{mode:'apiKey',apiKey:'fixture'},dataFile,imagesDir,referencesDir,userAuthMode:'local',localAuthSession:{user:{id:'test',email:'test@local'},workspace:{id:'test',name:'Test'}},thumbnailCache:{get:async source=>source,warm:(source, _size, signal)=>{
+   warmSignal=signal;warmed.push(source)
+   return warmed.length === 1 ? Promise.reject(new Error('Thumbnail queue busy')) : held
+  }}})
   expect(typeof app.locals.startThumbnailWarmup).toBe('function')
   const stop=app.locals.startThumbnailWarmup()
-  await vi.waitFor(()=>expect(warmed).toHaveLength(1))
+  await vi.waitFor(()=>expect(warmed).toHaveLength(2))
+  expect(warmed[0]).toBe(warmed[1])
   stop();release();await new Promise(resolve=>setTimeout(resolve,0))
-  expect(warmed).toHaveLength(1)
+  expect(warmSignal?.aborted).toBe(true)
+  expect(warmed).toHaveLength(2)
  }finally{await fs.rm(root,{recursive:true,force:true})}
 })
 
@@ -191,7 +210,7 @@ it('leaves an encoder slot free for visible images while warming in the backgrou
   }
 })
 
-it('reuses an already resolved source revision and throttles foreground cache touches', async () => {
+it('reuses an already resolved source revision and does not touch persisted assets on default foreground hits', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'banana-thumbnail-hot-hit-'))
   const stat = vi.spyOn(fs, 'stat')
   const touch = vi.spyOn(fs, 'utimes')
@@ -206,7 +225,7 @@ it('reuses an already resolved source revision and throttles foreground cache to
     await cache.get(source, 'standard', version)
     await cache.get(source, 'standard', version)
     expect(stat).not.toHaveBeenCalledWith(source, { bigint: true })
-    expect(touch).toHaveBeenCalledTimes(1)
+    expect(touch).not.toHaveBeenCalled()
     await fs.unlink(cached)
     expect(await cache.get(source, 'standard', version)).toBe(cached)
   } finally {
@@ -214,4 +233,171 @@ it('reuses an already resolved source revision and throttles foreground cache to
     touch.mockRestore()
     await fs.rm(root, { recursive: true, force: true })
   }
+})
+
+it('withdraws all abandoned queued requests but finishes an abandoned encode', async () => {
+ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'banana-thumbnail-withdraw-'))
+ let release!: () => void
+ const held = new Promise<void>(resolve => { release = resolve })
+ const requests: Promise<unknown>[] = []
+ try {
+  const source = path.join(root, 'fixture.png')
+  await fs.writeFile(source, 'fixture')
+  const version = await thumbnailVersion(source)
+  const started: string[] = []
+  const cache = new ThumbnailCache(path.join(root, 'cache'), {
+   concurrency: 1,
+   encode: async (input, target) => {
+    started.push(input)
+    await held
+    await fs.copyFile(source, target)
+   },
+  })
+  const active = new AbortController(), queued = new AbortController()
+  const running = cache.get(source, 'standard', version, active.signal).catch(error => error)
+  requests.push(running)
+  await vi.waitFor(() => expect(started).toEqual([source]))
+  const abandoned = path.join(root, 'abandoned.png'), visible = path.join(root, 'visible.png')
+  const queuedRequests = Array.from({ length: 2 }, () =>
+   cache.get(abandoned, 'standard', version, queued.signal).catch(error => error))
+  requests.push(...queuedRequests)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  queued.abort()
+  active.abort()
+  await vi.waitFor(async () => {
+   expect(await Promise.race([running, Promise.resolve('pending')])).toMatchObject({ name: 'AbortError' })
+  }, { timeout: 200 })
+  for (const abandonedRequest of queuedRequests) {
+   await expect(abandonedRequest).resolves.toMatchObject({ name: 'AbortError' })
+  }
+  const next = cache.get(visible, 'standard', version)
+  requests.push(next)
+  release()
+  await next
+  await fs.access(await cache.get(source))
+  expect(started).toEqual([source, visible])
+ } finally {
+  release()
+  await Promise.allSettled(requests)
+  await fs.rm(root, { recursive: true, force: true })
+ }
+})
+
+it('backfills more than 24 works in newest-first order, then prunes only old orphan WebPs', async () => {
+ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'banana-thumbnail-library-'))
+ const request = (await import('supertest')).default
+ let stop: (() => void) | undefined
+ try {
+  const dataFile = path.join(root, 'gallery.json'), imagesDir = path.join(root, 'images')
+  const referencesDir = path.join(root, 'references'), directory = path.join(root, 'cache', 'thumbnails')
+  await Promise.all([imagesDir, referencesDir, directory].map(dir => fs.mkdir(dir, { recursive: true })))
+  const images = Array.from({ length: 26 }, (_, index) => ({
+   id: String(index), filename: `${index}.png`, prompt: 'fixture', referenceImages: [], tags: [],
+   favorited: false, assetType: 'work', createdAt: new Date(1700000000000 + index * 1000).toISOString(), width: 1, height: 1,
+  }))
+  const deleted = { ...images[0], id: 'deleted', filename: 'deleted.png', deletedAt: '2026-10-10' }
+  const duplicate = { ...images[25], id: 'duplicate' }
+  await fs.writeFile(dataFile, JSON.stringify({ images: [...images, deleted, duplicate] }))
+  await Promise.all([...images, deleted].map(image => fs.writeFile(path.join(imagesDir, image.filename), image.filename)))
+  const encode = vi.fn((source: string, target: string) => fs.copyFile(source, target))
+  const cache = new ThumbnailCache(directory, { encode })
+  const app = createApp({
+   ai: { models: { generateContent: async () => ({ candidates: [] }) } },
+   strategy: { mode: 'apiKey', apiKey: 'fixture' }, dataFile, imagesDir, referencesDir, userAuthMode: 'local',
+   localAuthSession: { user: { id: 'test', email: 'test@local' }, workspace: { id: 'test', name: 'Test' } },
+   thumbnailCache: cache,
+  })
+  const keepImage = await cache.get(path.join(imagesDir, '25.png'), 'standard', undefined, undefined, 'images/25.png')
+  const reference = path.join(referencesDir, '25.png')
+  await fs.copyFile(path.join(imagesDir, '25.png'), reference)
+  const originalStat = await fs.stat(path.join(imagesDir, '25.png'))
+  await fs.utimes(reference, originalStat.atime, originalStat.mtimeMs / 1000)
+  const keepReference = await cache.get(reference, 'standard', undefined, undefined, 'references/25.png')
+  expect(keepImage).not.toBe(keepReference)
+  const orphan = path.join(directory, 'a'.repeat(64) + '.webp')
+  const recent = path.join(directory, 'b'.repeat(64) + '.webp')
+  const unrelated = path.join(directory, 'notes.webp')
+  for (const file of [orphan, recent, unrelated]) await fs.writeFile(file, 'fixture')
+  for (const file of [keepImage, keepReference, orphan, unrelated]) await fs.utimes(file, 1, 1)
+  encode.mockClear()
+  stop = app.locals.startThumbnailWarmup()
+  await vi.waitFor(async () => {
+   expect(await fs.readdir(directory)).not.toContain(path.basename(orphan))
+  }, { timeout: 4000 })
+  expect(encode.mock.calls.map(([source]) => path.basename(source))).toEqual(images.slice(0, 25).reverse().map(image => image.filename))
+  for (const file of [keepImage, keepReference, recent, unrelated]) await fs.access(file)
+
+  await request(app).post('/api/personal/storage/clear-cache').send({ confirm: true }).expect(200)
+  await vi.waitFor(async () => { await fs.access(keepImage) }, { timeout: 2000 })
+ } finally {
+  stop?.()
+  await fs.rm(root, { recursive: true, force: true })
+ }
+})
+
+it('cancels a disconnected HTTP waiter and serves the same private WebP to both size spellings', async () => {
+ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'banana-thumbnail-http-'))
+ const imagesDir = path.join(root, 'images'), referencesDir = path.join(root, 'references')
+ const dataFile = path.join(root, 'gallery.json')
+ const controller = new AbortController()
+ let release!: () => void
+ const held = new Promise<void>(resolve => { release = resolve })
+ const png = await sharp({ create: { width: 640, height: 960, channels: 3, background: 'red' } }).png().toBuffer()
+ const cache = new ThumbnailCache(path.join(root, 'cache'), {
+  concurrency: 1,
+  encode: async (source, target) => {
+   if (path.basename(source) === 'visible.png') await held
+   await sharp(await fs.readFile(source)).resize({ width: 480, height: 720 }).webp().toFile(target)
+  },
+ })
+ const encodeRequests = vi.spyOn(cache, 'get')
+ const server = createServer(createApp({
+  ai: { models: { generateContent: async () => ({ candidates: [] }) } },
+  strategy: { mode: 'apiKey', apiKey: 'fixture' }, dataFile, imagesDir, referencesDir, userAuthMode: 'local',
+  localAuthSession: { user: { id: 'test', email: 'test@local' }, workspace: { id: 'test', name: 'Test' } },
+  thumbnailCache: cache,
+ }))
+ try {
+  await Promise.all([imagesDir, referencesDir].map(dir => fs.mkdir(dir, { recursive: true })))
+  const images = ['visible', 'abandoned'].map(id => ({
+   id, filename: id + '.png', prompt: 'fixture', referenceImages: [], tags: [],
+   favorited: false, assetType: 'work', createdAt: '2026-10-12', width: 640, height: 960,
+  }))
+  await fs.writeFile(dataFile, JSON.stringify({ images }))
+  await Promise.all(images.map(image => fs.writeFile(path.join(imagesDir, image.filename), png)))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address() as { port: number }
+  const url = (name: string, size: string, version: string) =>
+   `http://127.0.0.1:${port}/api/assets/images/${name}.png?thumbnail=true&size=${size}&v=${version}`
+  const version = await thumbnailVersion(path.join(imagesDir, 'visible.png'))
+  const abandonedVersion = await thumbnailVersion(path.join(imagesDir, 'abandoned.png'))
+  const visible = fetch(url('visible', 'preview', version))
+  await vi.waitFor(() => expect(encodeRequests).toHaveBeenCalledTimes(1))
+  const abandoned = fetch(url('abandoned', 'standard', abandonedVersion), { signal: controller.signal }).catch(error => error)
+  await vi.waitFor(() => expect(encodeRequests).toHaveBeenCalledTimes(2))
+  const disconnected = encodeRequests.mock.calls[1][3]
+  expect(disconnected?.aborted).toBe(false)
+  controller.abort()
+  await expect(abandoned).resolves.toMatchObject({ name: 'AbortError' })
+  await vi.waitFor(() => expect(disconnected?.aborted).toBe(true))
+  release()
+  const preview = await visible
+  const standard = await fetch(url('visible', 'standard', version))
+  for (const response of [preview, standard]) {
+   expect(response.status).toBe(200)
+   expect(response.headers.get('cache-control')).toBe('private, no-store')
+   expect(response.headers.get('content-type')).toBe('image/webp')
+  }
+  const bytes = await preview.arrayBuffer()
+  expect(await standard.arrayBuffer()).toEqual(bytes)
+  expect(await sharp(Buffer.from(bytes)).metadata()).toMatchObject({ width: 480, height: 720 })
+  expect(await fs.readdir(path.join(root, 'cache'))).toHaveLength(1)
+ } finally {
+  controller.abort()
+  release()
+  await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() })
+  await cache.finishStarted()
+  await fs.rm(root, { recursive: true, force: true })
+ }
 })

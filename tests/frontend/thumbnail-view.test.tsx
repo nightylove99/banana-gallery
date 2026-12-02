@@ -28,17 +28,31 @@ it('loads gallery images through scoped blobs and reuses them after remount',asy
  await waitFor(()=>expect(second.container.querySelector('img')?.src).toMatch(/^blob:/))
  expect(fetcher).toHaveBeenCalledTimes(1)
 })
-it('shows previews after a fast jump and upgrades visible cards when scrolling settles',async()=>{
- const calls:string[]=[]
- vi.stubGlobal('fetch',async(url:string)=>{calls.push(url);return new Response('thumbnail',{headers:{'content-type':'image/webp'}})})
+it('requests only visible standard thumbnails while scrolling, then prefetches two rows in the scroll direction', async () => {
+ const calls: string[] = []
+ vi.stubGlobal('fetch', async (url: string) => {
+  calls.push(url)
+  return new Response('thumbnail', { headers: { 'content-type': 'image/webp' } })
+ })
  await login()
- const ref=createRef<GalleryGridHandle>()
- const view=render(<div><GalleryGrid ref={ref} images={Array.from({length:5000},(_,i)=>image(String(i)))} loading={false} emptyTitle="empty" emptyDescription="" onOpen={()=>{}} onToggleFavorite={()=>{}}/></div>)
- await waitFor(()=>expect(view.container.querySelector('#asset-0 img')?.src).toMatch(/^blob:/))
- act(()=>{ref.current!.scrollToImage('2000')})
- await waitFor(()=>expect(calls.some(url=>url.includes('/2000.png?')&&url.includes('size=preview'))).toBe(true))
- await waitFor(()=>expect(calls.some(url=>url.includes('/2000.png?')&&url.includes('size=standard'))).toBe(true))
+ const ref = createRef<GalleryGridHandle>()
+ const view = render(<div><GalleryGrid ref={ref} images={Array.from({ length: 5000 }, (_, i) => image(String(i)))} loading={false} emptyTitle="empty" emptyDescription="" onOpen={() => {}} onToggleFavorite={() => {}}/></div>)
+ await waitFor(() => expect(view.container.querySelector('#asset-0 img')?.src).toMatch(/^blob:/))
+ calls.length = 0
+ act(() => { ref.current!.scrollToImage('2000') })
+ await waitFor(() => expect(calls.some(url => url.includes('/2000.png?'))).toBe(true))
+ const requestedIds = () => calls.map(url => Number(url.match(/images\/(\d+)\.png/)?.[1]))
+ expect(requestedIds().every(id => id >= 2000 && id < 2012)).toBe(true)
+ await waitFor(() => expect(requestedIds()).toContain(2019))
+ expect(requestedIds().every(id => id >= 2000 && id < 2020)).toBe(true)
+ expect(calls.every(url => url.includes('size=standard'))).toBe(true)
+ expect(new Set(calls).size).toBe(calls.length)
  expect(view.container.querySelectorAll('[data-asset-id]').length).toBeLessThanOrEqual(120)
+
+ calls.length = 0
+ act(() => { ref.current!.scrollToImage('1200') })
+ await waitFor(() => expect(requestedIds()).toContain(1192))
+ expect(requestedIds().every(id => id >= 1192 && id < 1212)).toBe(true)
 })
 it('shows a recoverable thumbnail failure without requesting the original',async()=>{
  const fetcher=vi.fn(async()=>new Response('busy',{status:503}));vi.stubGlobal('fetch',fetcher);await login()
@@ -47,46 +61,39 @@ it('shows a recoverable thumbnail failure without requesting the original',async
  expect(fetcher.mock.calls[0][0]).toContain('size=standard')
 })
 
-it('keeps a visible preview in flight while upgrading, and never downgrades a standard image',async()=>{
- let finishPreview!:(response:Response)=>void,finishStandard!:(response:Response)=>void
- vi.stubGlobal('fetch',async(url:string)=>{
-  if(url.includes('/2000.png?'))return new Promise<Response>(resolve=>{if(url.includes('size=preview'))finishPreview=resolve;else finishStandard=resolve})
-  return new Response('thumbnail',{headers:{'content-type':'image/webp'}})
- })
- await login();const ref=createRef<GalleryGridHandle>()
- const view=render(<div><GalleryGrid ref={ref} images={Array.from({length:5000},(_,i)=>image(String(i)))} loading={false} emptyTitle="empty" emptyDescription="" onOpen={()=>{}} onToggleFavorite={()=>{}}/></div>)
- act(()=>ref.current!.scrollToImage('2000'))
- await waitFor(()=>expect(finishPreview).toBeTypeOf('function'))
- await waitFor(()=>expect(finishStandard).toBeTypeOf('function'))
- finishPreview(new Response('preview',{headers:{'content-type':'image/webp'}}))
- await waitFor(()=>expect(view.container.querySelector('#asset-2000 img')?.getAttribute('data-thumbnail-size')).toBe('preview'))
- finishStandard(new Response('standard',{headers:{'content-type':'image/webp'}}))
- await waitFor(()=>expect(view.container.querySelector('#asset-2000 img')?.getAttribute('data-thumbnail-size')).toBe('standard'))
-})
-
-it('keeps a preview visible and offers a retry when its clear-image upgrade fails',async()=>{
- vi.stubGlobal('fetch',async(url:string)=>url.includes('size=preview') ? new Response('preview',{headers:{'content-type':'image/webp'}}) : new Response('busy',{status:503}))
- await login();const props={image:image('one'),onOpen:()=>{},onToggleFavorite:()=>{}}
- const view=render(<ImageCard {...props} preview />)
- await waitFor(()=>expect(view.container.querySelector('img')?.src).toMatch(/^blob:/))
- view.rerender(<ImageCard {...props} preview={false}/>)
- await screen.findByRole('button',{name:'重试清晰图'})
- expect(view.container.querySelector('img')?.src).toMatch(/^blob:/)
-})
-
-it('ignores a failed old preview after a clear image has already succeeded',async()=>{
- let failPreview!:(response:Response)=>void
- vi.stubGlobal('fetch',async(url:string)=>{
-  if(url.includes('size=preview'))return new Promise<Response>(resolve=>{failPreview=resolve})
-  return new Response('standard',{headers:{'content-type':'image/webp'}})
- })
+it('treats the legacy preview prop as standard without a second request', async () => {
+ const fetcher = vi.fn<typeof fetch>(async () => new Response('thumbnail', { headers: { 'content-type': 'image/webp' } }))
+ vi.stubGlobal('fetch', fetcher)
  await login()
- const props={image:image('late-preview'),onOpen:()=>{},onToggleFavorite:()=>{}}
- const view=render(<ImageCard {...props} preview/>)
- await waitFor(()=>expect(failPreview).toBeTypeOf('function'))
+ const props = { image: image('one'), onOpen: () => {}, onToggleFavorite: () => {} }
+ const view = render(<ImageCard {...props} preview />)
+ await waitFor(() => expect(view.container.querySelector('img')?.getAttribute('data-thumbnail-size')).toBe('standard'))
  view.rerender(<ImageCard {...props} preview={false}/>)
- await waitFor(()=>expect(view.container.querySelector('img')?.getAttribute('data-thumbnail-size')).toBe('standard'))
- await act(async()=>{failPreview(new Response('obsolete preview failed',{status:422}))})
- expect(screen.queryByRole('button',{name:'重试清晰图'})).toBeNull()
- expect(view.container.querySelector('img')?.getAttribute('data-thumbnail-size')).toBe('standard')
+ expect(fetcher).toHaveBeenCalledTimes(1)
+ expect(fetcher.mock.calls[0][0]).toContain('size=standard')
+})
+
+
+it('does not prefetch offscreen thumbnails with saveData enabled', async () => {
+ const calls: string[] = []
+ vi.stubGlobal('fetch', async (url: string) => {
+  calls.push(url)
+  return new Response('thumbnail', { headers: { 'content-type': 'image/webp' } })
+ })
+ const original = Object.getOwnPropertyDescriptor(navigator, 'connection')
+ Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true } })
+ try {
+  await login()
+  const ref = createRef<GalleryGridHandle>()
+  render(<div><GalleryGrid ref={ref} images={Array.from({ length: 100 }, (_, i) => image(String(i)))} loading={false} emptyTitle="empty" emptyDescription="" onOpen={() => {}} onToggleFavorite={() => {}}/></div>)
+  await waitFor(() => expect(calls).toHaveLength(12))
+  calls.length = 0
+  act(() => { ref.current!.scrollToImage('40') })
+  await waitFor(() => expect(calls).toHaveLength(12))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 180)) })
+  expect(calls).toHaveLength(12)
+ } finally {
+  if (original) Object.defineProperty(navigator, 'connection', original)
+  else Reflect.deleteProperty(navigator, 'connection')
+ }
 })

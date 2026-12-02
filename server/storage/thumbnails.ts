@@ -1,143 +1,257 @@
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
-import { createHash,randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import sharp from 'sharp'
 import { readSharpInput } from './sharp-input.js'
 
 type ThumbnailPriority = 'foreground' | 'background'
 export type ThumbnailSize = 'standard' | 'preview'
-export async function thumbnailVersion(source: string): Promise<string> {
- const stat = await fs.stat(source, { bigint: true })
- return createHash('sha256').update(`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:thumbnails-v2`).digest('hex')
-}
-interface ThumbnailJob {
- key:string
- source:string
- target:string
- priority:ThumbnailPriority
- size:ThumbnailSize
- started:boolean
- resolve:(target:string)=>void
- reject:(error:unknown)=>void
-}
-interface ThumbnailCacheOptions {
- concurrency?:number
- maxBytes?:number
- evictionDelayMs?:number
- encode?:(source:string,target:string,size:ThumbnailSize)=>Promise<void>
-}
 
-const DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+const FORMAT_VERSION = 'thumbnails-v3-standard'
+const CACHE_FILE = /^[a-f0-9]{64}\.webp$/
+const ORPHAN_GRACE_MS = 60_000
 const EVICTION_DELAY_MS = 30_000
 const ACCESS_TOUCH_INTERVAL_MS = 60_000
 const MAX_RECENT_TOUCHES = 4096
 
-/** Rebuildable disk cache with foreground-first, bounded thumbnail encoding. */
+export async function thumbnailVersion(source: string): Promise<string> {
+ const stat = await fs.stat(source, { bigint: true })
+ // Match the millisecond precision preserved by backup and restore.
+ const mtimeMs = Math.round(Number(stat.mtimeNs) / 1_000_000)
+ return createHash('sha256').update(`${stat.size}:${mtimeMs}:${FORMAT_VERSION}`).digest('hex')
+}
+
+interface ThumbnailWaiter {
+ priority: ThumbnailPriority
+ resolve: () => void
+ reject: (error: unknown) => void
+}
+interface ThumbnailJob {
+ key: string
+ source: string
+ target: string
+ started: boolean
+ waiters: Set<ThumbnailWaiter>
+}
+interface ThumbnailCacheOptions {
+ concurrency?: number
+ maxBytes?: number
+ evictionDelayMs?: number
+ encode?: (source: string, target: string, size: ThumbnailSize) => Promise<void>
+}
+
+/** Persistent, rebuildable derivatives with a foreground-first encoder queue. */
 export class ThumbnailCache {
- private active=0
- private queue:ThumbnailJob[]=[]
- private pending=new Map<string,{promise:Promise<string>;job:ThumbnailJob}>()
- private readonly directory:string
- private readonly concurrency:number
- private readonly maxBytes:number
- private readonly evictionDelayMs:number
+ private readonly active = new Set<Promise<void>>()
+ private readonly queue: ThumbnailJob[] = []
+ private readonly pending = new Map<string, ThumbnailJob>()
+ private readonly directory: string
+ private readonly concurrency: number
+ private readonly maxBytes?: number
+ private readonly evictionDelayMs: number
  private readonly recentTouches = new Map<string, number>()
  private evictionTimer?: ReturnType<typeof setTimeout>
  private evicting = false
  private evictionRequested = false
- private readonly encode:(source:string,target:string,size:ThumbnailSize)=>Promise<void>
+ private clearing?: Promise<void>
+ private readonly encode: NonNullable<ThumbnailCacheOptions['encode']>
 
- constructor(directory:string,options:ThumbnailCacheOptions={}){
-  this.directory=directory
-  this.concurrency=Math.max(1,options.concurrency??2)
-  this.maxBytes = options.maxBytes !== undefined && Number.isSafeInteger(options.maxBytes) && options.maxBytes >= 0
-   ? options.maxBytes : DEFAULT_MAX_BYTES
+ constructor(directory: string, options: ThumbnailCacheOptions = {}) {
+  this.directory = directory
+  this.concurrency = Math.max(1, options.concurrency ?? Math.min(4, Math.max(2, Math.floor(os.cpus().length / 2))))
+  const { maxBytes } = options
+  this.maxBytes = maxBytes !== undefined && Number.isSafeInteger(maxBytes) && maxBytes >= 0 ? maxBytes : undefined
   this.evictionDelayMs = options.evictionDelayMs ?? EVICTION_DELAY_MS
-  this.encode=options.encode??(async(source,target,size)=>{
-   const preview=size==='preview'
-   await sharp(await readSharpInput(source),{limitInputPixels:100_000_000}).rotate().resize({width:preview?96:480,height:preview?144:720,fit:'inside',withoutEnlargement:true}).webp({quality:preview?50:75}).toFile(target)
+  this.encode = options.encode ?? (async (source, target) => {
+   await sharp(await readSharpInput(source), { limitInputPixels: 100_000_000 })
+    .rotate()
+    .resize({ width: 480, height: 720, fit: 'inside', withoutEnlargement: true })
+    .webp({ quality: 75, effort: 2 })
+    .toFile(target)
   })
   this.scheduleEviction()
  }
 
- async get(source:string,size:ThumbnailSize='standard',version?:string):Promise<string>{return this.request(source,'foreground',size,version)}
- async warm(source:string,size:ThumbnailSize='standard'):Promise<string>{return this.request(source,'background',size)}
+ // The legacy size argument remains accepted; both spellings share a single derivative.
+ async get(source: string, size: ThumbnailSize = 'standard', version?: string, signal?: AbortSignal, logicalKey?: string): Promise<string> {
+  void size
+  return this.request(source, 'foreground', version, signal, logicalKey)
+ }
 
- private async request(source:string,priority:ThumbnailPriority,size:ThumbnailSize,version?:string):Promise<string>{
-  const revision=version ?? await thumbnailVersion(source)
-  const key=createHash('sha256').update(`${source}:${revision}:${size==='preview'?'96:webp:50':'480:webp:75'}:v2`).digest('hex')
-  const target=path.join(this.directory,`${key}.webp`)
+ async warm(source: string, size: ThumbnailSize = 'standard', signal?: AbortSignal, logicalKey?: string, version?: string): Promise<string> {
+  void size
+  return this.request(source, 'background', version, signal, logicalKey)
+ }
+
+ keyFor(source: string, version: string, logicalKey = path.basename(source)): string {
+  return createHash('sha256').update(JSON.stringify([FORMAT_VERSION, logicalKey, version])).digest('hex')
+ }
+
+ async has(source: string, version: string, logicalKey?: string): Promise<boolean> {
+  return this.cacheHit(this.targetFor(this.keyFor(source, version, logicalKey)))
+ }
+
+ private targetFor(key: string): string {
+  return path.join(this.directory, `${key}.webp`)
+ }
+
+ private async cacheHit(target: string, touchKey?: string): Promise<boolean> {
   try {
    const now = Date.now()
-   const lastTouch = this.recentTouches.get(key)
-   if (priority === 'foreground' && (lastTouch === undefined || now - lastTouch >= ACCESS_TOUCH_INTERVAL_MS)) {
-    // Reserve the touch before awaiting so concurrent hits also share it.
-    this.recentTouches.delete(key)
-    this.recentTouches.set(key, now)
+   const lastTouch = touchKey === undefined ? undefined : this.recentTouches.get(touchKey)
+   if (touchKey !== undefined && (lastTouch === undefined || now - lastTouch >= ACCESS_TOUCH_INTERVAL_MS)) {
+    this.recentTouches.delete(touchKey)
+    this.recentTouches.set(touchKey, now)
     if (this.recentTouches.size > MAX_RECENT_TOUCHES) {
      const oldest = this.recentTouches.keys().next().value
      if (oldest !== undefined) this.recentTouches.delete(oldest)
     }
-    try {
-     const time = new Date(now)
-     await fs.utimes(target, time, time)
-    } catch (error) {
-     if (this.recentTouches.get(key) === now) this.recentTouches.delete(key)
-     throw error
-    }
+    const time = new Date(now)
+    await fs.utimes(target, time, time)
    } else {
     await fs.access(target)
    }
-   return target
+   return true
   } catch (error) {
+   if (touchKey !== undefined) this.recentTouches.delete(touchKey)
    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-   this.recentTouches.delete(key)
+   return false
   }
-  const existing=this.pending.get(key)
-  if(existing){
-   if(priority==='foreground'&&!existing.job.started)existing.job.priority='foreground'
-   return existing.promise
-  }
-  if(this.queue.length>=64){
-   if(priority==='background')throw new Error('Thumbnail queue busy')
-   let evictedIndex=-1
-   for(let index=this.queue.length-1;index>=0;index--)if(this.queue[index].priority==='background'){evictedIndex=index;break}
-   if(evictedIndex<0)throw new Error('Thumbnail queue busy')
-   const [evicted]=this.queue.splice(evictedIndex,1)
-   this.pending.delete(evicted.key)
-   evicted.reject(new Error('Thumbnail background job superseded'))
-  }
-  let resolve!:(target:string)=>void,reject!:(error:unknown)=>void
-  const promise=new Promise<string>((onResolve,onReject)=>{resolve=onResolve;reject=onReject})
-  const job:ThumbnailJob={key,source,target,priority,size,started:false,resolve,reject}
-  this.pending.set(key,{promise,job});this.queue.push(job);this.pump()
-  return promise
  }
 
- private pump(){
-  while(this.active<this.concurrency&&this.queue.length){
-   const foreground=this.queue.findIndex(job=>job.priority==='foreground')
+ private async request(source: string, priority: ThumbnailPriority, version?: string, signal?: AbortSignal, logicalKey?: string): Promise<string> {
+  signal?.throwIfAborted()
+  const revision = version ?? await thumbnailVersion(source)
+  const key = this.keyFor(source, revision, logicalKey)
+  const target = this.targetFor(key)
+  if (this.clearing) await this.clearing
+  const touchKey = this.maxBytes !== undefined && priority === 'foreground' ? key : undefined
+  const cached = await this.cacheHit(target, touchKey)
+  signal?.throwIfAborted()
+  if (cached) return target
+
+  let job = this.pending.get(key)
+  if (!job) {
+   if (this.queue.length >= 64) {
+    const evicted = priority === 'foreground' ? this.queue.findLast(candidate => !this.isForeground(candidate)) : undefined
+    if (!evicted) throw new Error('Thumbnail queue busy')
+    this.removeQueued(evicted)
+    for (const waiter of evicted.waiters) waiter.reject(new Error('Thumbnail background job superseded'))
+   }
+   job = { key, source, target, started: false, waiters: new Set() }
+   this.pending.set(key, job)
+   this.queue.push(job)
+  }
+  return this.waitFor(job, priority, signal)
+ }
+
+ private waitFor(job: ThumbnailJob, priority: ThumbnailPriority, signal?: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+   const cancel = () => {
+    waiter.reject(signal?.reason ?? new DOMException('Thumbnail request cancelled', 'AbortError'))
+    job.waiters.delete(waiter)
+    if (!job.started && !job.waiters.size) this.removeQueued(job)
+    this.pump()
+   }
+   const cleanup = () => signal?.removeEventListener('abort', cancel)
+   const waiter: ThumbnailWaiter = {
+    priority,
+    resolve: () => { cleanup(); resolve(job.target) },
+    reject: error => { cleanup(); reject(error) },
+   }
+   job.waiters.add(waiter)
+   signal?.addEventListener('abort', cancel, { once: true })
+   this.pump()
+  })
+ }
+
+ private isForeground(job: ThumbnailJob): boolean {
+  for (const waiter of job.waiters) {
+   if (waiter.priority === 'foreground') return true
+  }
+  return false
+ }
+
+ private removeQueued(job: ThumbnailJob) {
+  this.queue.splice(this.queue.indexOf(job), 1)
+  this.pending.delete(job.key)
+ }
+
+ private pump() {
+  if (this.clearing) return
+  while (this.active.size < this.concurrency && this.queue.length) {
+   const foreground = this.queue.findIndex(job => this.isForeground(job))
    // A warmup may run alone, but never occupy additional encoder slots.
-   if (foreground < 0 && this.active > 0) return
-   const [job]=this.queue.splice(foreground>=0?foreground:0,1)
-   job.started=true;this.active++
-   void this.generate(job.source,job.target,job.size)
-    .then(job.resolve,job.reject)
-    .finally(()=>{this.pending.delete(job.key);this.active--;this.pump()})
+   if (foreground < 0 && this.active.size > 0) return
+   const [job] = this.queue.splice(foreground >= 0 ? foreground : 0, 1)
+   job.started = true
+   const running = this.generate(job)
+    .then(
+     () => { for (const waiter of job.waiters) waiter.resolve() },
+     error => { for (const waiter of job.waiters) waiter.reject(error) },
+    )
+    .finally(() => {
+     this.pending.delete(job.key)
+     this.active.delete(running)
+     this.pump()
+    })
+   this.active.add(running)
   }
  }
 
- private async generate(source:string,target:string,size:ThumbnailSize){
-  const temporary=`${target}.${randomUUID()}.tmp`
-  try{
-   await fs.mkdir(this.directory,{recursive:true})
-   await this.encode(source,temporary,size)
-   await fs.rename(temporary,target)
-   this.scheduleEviction()
-   return target
-  }finally{await fs.rm(temporary,{force:true}).catch(()=>{})}
+ private async generate({ source, target }: ThumbnailJob) {
+  const temporary = `${target}.${randomUUID()}.tmp`
+  try {
+   await fs.mkdir(this.directory, { recursive: true })
+   await this.encode(source, temporary, 'standard')
+   await fs.rename(temporary, target)
+  } catch (error) {
+   await fs.rm(temporary, { force: true }).catch(() => {})
+   throw error
+  }
+  this.scheduleEviction()
  }
+
+ async finishStarted(): Promise<void> {
+  await Promise.all(this.active)
+ }
+
+ clear(): Promise<void> {
+  this.clearing ??= this.finishStarted().then(() =>
+   fs.rm(this.directory, { recursive: true, force: true }),
+  ).finally(() => {
+   this.recentTouches.clear()
+   this.clearing = undefined
+   this.pump()
+  })
+  return this.clearing
+ }
+
+ async pruneOrphans(validKeys: ReadonlySet<string>, signal?: AbortSignal, scannedAt = Date.now()): Promise<void> {
+  signal?.throwIfAborted()
+  const directory = await fs.opendir(this.directory).catch(error => {
+   if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  })
+  if (!directory) return
+  for await (const entry of directory) {
+   signal?.throwIfAborted()
+   if (!entry.isFile() || !CACHE_FILE.test(entry.name)) continue
+   const key = entry.name.slice(0, -5)
+   if (validKeys.has(key) || this.pending.has(key)) continue
+   const file = path.join(this.directory, entry.name)
+   const stat = await fs.lstat(file).catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+   })
+   signal?.throwIfAborted()
+   if (stat?.isFile() && stat.mtimeMs < scannedAt - ORPHAN_GRACE_MS && !this.pending.has(key)) {
+    await fs.rm(file, { force: true })
+   }
+  }
+ }
+
  private scheduleEviction() {
+  if (this.maxBytes === undefined) return
   this.evictionRequested = true
   if (this.evictionTimer || this.evicting) return
   this.evictionTimer = setTimeout(() => {
@@ -154,6 +268,8 @@ export class ThumbnailCache {
  }
 
  private async evict() {
+  const { maxBytes } = this
+  if (maxBytes === undefined) return
   const entries: Array<{ file: string; bytes: number; accessedAt: number }> = []
   let totalBytes = 0
   const directory = await fs.opendir(this.directory)
@@ -167,7 +283,7 @@ export class ThumbnailCache {
    entries.push({ file, bytes: stat.size, accessedAt: stat.mtimeMs })
    totalBytes += stat.size
   }
-  if (totalBytes <= this.maxBytes) return
+  if (totalBytes <= maxBytes) return
   entries.sort((first, second) => first.accessedAt - second.accessedAt)
   for (const entry of entries) {
    const current = await fs.stat(entry.file).catch(error => {
@@ -180,7 +296,7 @@ export class ThumbnailCache {
    }
    if (current) await fs.rm(entry.file, { force: true })
    totalBytes -= entry.bytes
-   if (totalBytes <= this.maxBytes) return
+   if (totalBytes <= maxBytes) return
   }
  }
 

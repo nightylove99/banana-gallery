@@ -156,6 +156,8 @@ export class GalleryBackups {
       const after = await fs.promises.stat(source)
       if (digest.bytes !== stat.size || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs ||
         after.ino !== stat.ino || after.dev !== stat.dev) throw new Error(`备份时源文件发生变化：${relative}`)
+      // Derivative keys depend on the original's modification time, not its inode.
+      await fs.promises.utimes(dest, stat.atime, stat.mtime)
       return { path: relative, ...digest }
     }
     let entry: BackupFile | undefined
@@ -219,11 +221,16 @@ export class GalleryBackups {
       await fs.promises.mkdir(staging, { recursive: true, mode: 0o700 })
       try {
         for (const entry of manifest.files) {
-          const buffer = await fs.promises.readFile(path.join(this.paths.backupDir, id, entry.path))
+          const source = path.join(this.paths.backupDir, id, entry.path)
+          const buffer = await fs.promises.readFile(source)
           if (hash(buffer) !== entry.sha256) throw new Error('备份复制时校验失败')
           const dest = path.join(staging, entry.path)
           await fs.promises.mkdir(path.dirname(dest), { recursive: true })
           await fs.promises.writeFile(dest, buffer, { mode: 0o600 })
+          if (entry.path.startsWith('public/')) {
+            const stat = await fs.promises.stat(source)
+            await fs.promises.utimes(dest, stat.atime, stat.mtime)
+          }
         }
         await fs.promises.mkdir(path.join(staging, 'public/images'), { recursive: true })
         await fs.promises.mkdir(path.join(staging, 'public/references'), { recursive: true })

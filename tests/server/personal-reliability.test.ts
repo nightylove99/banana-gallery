@@ -4,6 +4,8 @@ import path from 'node:path'
 import request from 'supertest'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createApp } from '../../server/app'
+import { GalleryBackups } from '../../server/personal/backups'
+import { ThumbnailCache, thumbnailVersion } from '../../server/storage/thumbnails'
 import { ProviderConfig } from '../../server/personal/provider-config'
 import { JsonGalleryRepository } from '../../server/gallery/json-gallery-repository'
 const roots: string[] = []
@@ -340,4 +342,26 @@ it('uses the new OpenAI client on new submissions without interrupting an execut
     finishOld()
     await app.locals.stopTaskQueue()
   }
+})
+
+
+it('keeps existing thumbnail keys after backing up and restoring images and references in place', async () => {
+  const { root, imagesDir, repo, entry } = setup()
+  const referencesDir = path.join(root, 'references')
+  const source = path.join(imagesDir, 'main.png'), reference = path.join(referencesDir, 'ref.png')
+  await fs.promises.writeFile(reference, 'reference')
+  await repo.saveImages([{ ...entry, referenceImages: ['ref.png'] }])
+  await fs.promises.utimes(source, 1700000000, 1700000000.0017)
+  await fs.promises.utimes(reference, 1700000000, 1700000000.0124)
+  const versions = await Promise.all([thumbnailVersion(source), thumbnailVersion(reference)])
+  const encode = vi.fn((file: string, target: string) => fs.promises.copyFile(file, target))
+  const thumbnails = new ThumbnailCache(path.join(root, 'cache'), { encode })
+  const cached = await thumbnails.get(source)
+  const backups = new GalleryBackups({ dataFile: path.join(root, 'gallery.json'), imagesDir, referencesDir, backupDir: path.join(root, 'backups') })
+  const backup = await backups.create()
+  await fs.promises.utimes(source, 1700000100, 1700000100)
+  await backups.restoreInPlace(backup.id)
+  expect(await Promise.all([thumbnailVersion(source), thumbnailVersion(reference)])).toEqual(versions)
+  expect(await thumbnails.get(source)).toBe(cached)
+  expect(encode).toHaveBeenCalledTimes(1)
 })
