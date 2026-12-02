@@ -2,7 +2,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { ArchiveStatus, GalleryImage } from '../../src/types'
-import { archiveRoot, archiveSubdir, readArchiveConfig, type ArchiveConfig } from './archive-config'
+import { archiveRoot, matchingArchiveRule, readArchiveConfig, type ArchiveConfig } from './archive-config'
 import { archiveCanRetry, archiveIsUnpublished, type ArchiveRecord } from './archive-record'
 import { ArchiveConflict, ArchiveDiskUnavailable, archiveDigest, openArchiveTarget, publishArchiveFile } from './archive-target'
 import type { JsonGalleryRepository } from './json-gallery-repository'
@@ -17,7 +17,7 @@ const archiveErrorMessages = {
 }
 
 export class WorkArchive {
-  private readonly root?: string
+  private readonly targetRoots = new Map<string, string>()
   private readonly config?: ArchiveConfig
   private readonly publication: GalleryWriteCoordinator
   private readonly repository?: JsonGalleryRepository
@@ -41,10 +41,16 @@ export class WorkArchive {
     this.writes = writes
     this.imagePath = imagePath
     this.retryBaseMs = retryBaseMs
-    this.root = archiveRoot(archiveDir)
-    if (this.root && repository) {
-      try { this.config = readArchiveConfig(dataFile) }
+    const root = archiveRoot(archiveDir)
+    if (root && repository) {
+      try { this.config = readArchiveConfig(dataFile, root) }
       catch { console.warn('[work-archive] 归档配置不可用，请检查本机配置后重启') }
+      if (this.config) {
+        this.targetRoots.set(this.config.targetToken, root)
+        for (const { dir, targetToken } of Object.values(this.config.targets ?? {})) {
+          this.targetRoots.set(targetToken, dir)
+        }
+      }
     }
     const lock = path.resolve(`${dataFile}.archive.lock`)
     this.publication = new GalleryWriteCoordinator(lock, lock)
@@ -54,10 +60,13 @@ export class WorkArchive {
 
   recordFor(image: GalleryImage): ArchiveRecord | undefined {
     if (!this.config || image.assetType !== 'work') return
-    const subdir = archiveSubdir(image.prompt, this.config)
+    const rule = matchingArchiveRule(image.prompt, this.config)
+    const subdir = rule ? rule.subdir ?? '' : this.config.defaultSubdir
+    const targetToken = rule?.target === undefined ? this.config.targetToken
+      : this.config.targets![rule.target].targetToken
     const filename = formatWorkJpegFilename(image)
     return {
-      workId: image.id, targetToken: this.config.targetToken,
+      workId: image.id, targetToken,
       relativePath: subdir ? `${subdir}/${filename}` : filename,
       status: 'pending', sha256: null, error: null, updatedAt: new Date().toISOString(),
     }
@@ -178,7 +187,9 @@ export class WorkArchive {
     let temporary: string | undefined
     let target: Awaited<ReturnType<typeof openArchiveTarget>> | undefined
     try {
-      target = await openArchiveTarget(this.root!, record)
+      const root = this.targetRoots.get(record.targetToken)
+      if (!root) throw new ArchiveDiskUnavailable()
+      target = await openArchiveTarget(root, record)
       const expected = record.sha256
       if (expected) {
         const existing = await target.existingDigest()

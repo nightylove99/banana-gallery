@@ -10,10 +10,11 @@ export default defineConfig({
     },
   },
   test: {
-    // 这里只跑新增 smoke 用例，避免和现有 node:test 路线混用。
+    // Keep the default suite focused and separate from the node:test suite.
     include: [
       'tests/server-app.smoke.test.ts',
       'tests/app-shell.smoke.test.tsx',
+      'tests/server/local-archive.test.ts',
     ],
     environment: 'node',
   },
