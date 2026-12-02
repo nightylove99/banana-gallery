@@ -17,7 +17,7 @@ export interface AppAI {
 }
 
 export const DEFAULT_GEMINI_IMAGE_MODEL = 'gemini-nano-banana-2.1'
-const DEFAULT_GOOGLE_REQUEST_TIMEOUT_MS = 150_000
+const DEFAULT_GOOGLE_REQUEST_TIMEOUT_MS = 240_000
 
 // The SDK's ApiError keeps the status and JSON body but discards HTTP headers.
 // Pair the native fetch response with its own generation call, without replacing
