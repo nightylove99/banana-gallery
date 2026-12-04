@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
+import { createHash } from 'node:crypto'
 import sharp from 'sharp'
 import { expect,it,vi } from 'vitest'
 import { ThumbnailCache, thumbnailVersion } from '../../server/storage/thumbnails'
@@ -19,16 +20,40 @@ it('creates cached bounded thumbnails without changing originals and rebuilds mi
  } finally {await fs.rm(root,{recursive:true,force:true})}
 })
 
-it('aliases legacy preview requests to the same standard thumbnail', async () => {
+it('generates a separate 1920px WebP without invalidating the standard cache key', async () => {
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'banana-preview-'))
  try {
   const source=path.join(root,'original.png');await sharp({create:{width:2048,height:3072,channels:3,background:'#aabbcc'}}).png().toFile(source)
   const original=await fs.readFile(source),cache=new ThumbnailCache(path.join(root,'cache'))
-  const standard=await cache.get(source),preview=await cache.get(source,'preview')
-  expect(preview).toBe(standard)
-  const meta=await sharp(await fs.readFile(preview)).metadata();expect(meta.width).toBe(480);expect(meta.height).toBe(720)
+  const version = await thumbnailVersion(source)
+  const stat = await fs.stat(source, { bigint: true })
+  const legacyFormat = 'thumbnails-v3-standard'
+  const legacyVersion = createHash('sha256').update(`${stat.size}:${Math.round(Number(stat.mtimeNs) / 1_000_000)}:${legacyFormat}`).digest('hex')
+  const legacyKey = createHash('sha256').update(JSON.stringify([legacyFormat, 'original.png', legacyVersion])).digest('hex')
+  expect(version).toBe(legacyVersion)
+  const [standard, preview] = await Promise.all([cache.get(source), cache.get(source, 'preview')])
+  expect(path.basename(standard)).toBe(legacyKey + '.webp')
+  expect(preview).not.toBe(standard)
+  expect(await sharp(await fs.readFile(standard)).metadata()).toMatchObject({ format: 'webp', width: 480, height: 720 })
+  expect(await sharp(await fs.readFile(preview)).metadata()).toMatchObject({ format: 'webp', width: 1280, height: 1920 })
+  expect(await new ThumbnailCache(path.join(root, 'cache'), {
+   encode: async () => { throw new Error('Expected a persisted cache hit') },
+  }).get(source, 'preview')).toBe(preview)
   expect(await fs.readFile(source)).toEqual(original)
  }finally{await fs.rm(root,{recursive:true,force:true})}
+})
+
+it('rotates previews from EXIF without enlarging small originals', async () => {
+ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'banana-preview-orientation-'))
+ try {
+  const source = path.join(root, 'original.jpg')
+  await sharp({ create: { width: 80, height: 40, channels: 3, background: 'red' } })
+   .jpeg().withMetadata({ orientation: 6 }).toFile(source)
+  const preview = await new ThumbnailCache(path.join(root, 'cache')).get(source, 'preview')
+  expect(await sharp(await fs.readFile(preview)).metadata()).toMatchObject({ format: 'webp', width: 40, height: 80 })
+ } finally {
+  await fs.rm(root, { recursive: true, force: true })
+ }
 })
 
 it('releases a WebP original after encoding its thumbnail', async () => {
@@ -83,12 +108,12 @@ it('returns file-based thumbnail versions and explicit failures for modern thumb
   const patched=await request(app).patch('/api/images/one').send({ title:'Renamed', favorited:true }).expect(200)
   expect(patched.body).toMatchObject({title:'Renamed',favorited:true,thumbnailVersion:version})
   expect(JSON.parse(await fs.readFile(dataFile,'utf8')).images[0]).not.toHaveProperty('thumbnailVersion')
-  expect((await request(app).get('/api/assets/images/one.png?thumbnail=true&size=preview&v='+version)).status).toBe(503)
-  expect((await request(app).get('/api/assets/images/one.png?thumbnail=true&size=bad')).status).toBe(400)
-  expect((await request(app).get('/api/assets/images/one.png?thumbnail=true')).status).toBe(200)
+  await request(app).get('/api/assets/images/one.png?thumbnail=true&size=preview&v='+version).expect(503).expect('Cache-Control', 'private, no-store')
+  await request(app).get('/api/assets/images/one.png?thumbnail=true&size=bad').expect(400).expect('Cache-Control', 'private, no-store')
+  await request(app).get('/api/assets/images/one.png?thumbnail=true').expect(200).expect('Cache-Control', 'private, no-store')
   await sharp({create:{width:11,height:10,channels:3,background:'blue'}}).png().toFile(source)
   expect((await request(app).get('/api/images?limit=1')).body.items[0].thumbnailVersion).not.toBe(version)
-  expect((await request(app).get('/api/assets/images/one.png?thumbnail=true&size=standard&v='+version)).status).toBe(409)
+  await request(app).get('/api/assets/images/one.png?thumbnail=true&size=standard&v='+version).expect(409).expect('Cache-Control', 'private, no-store')
  }finally{await fs.rm(root,{recursive:true,force:true})}
 })
 
@@ -308,6 +333,7 @@ it('backfills more than 24 works in newest-first order, then prunes only old orp
    thumbnailCache: cache,
   })
   const keepImage = await cache.get(path.join(imagesDir, '25.png'), 'standard', undefined, undefined, 'images/25.png')
+  const keepPreview = await cache.get(path.join(imagesDir, '25.png'), 'preview', undefined, undefined, 'images/25.png')
   const reference = path.join(referencesDir, '25.png')
   await fs.copyFile(path.join(imagesDir, '25.png'), reference)
   const originalStat = await fs.stat(path.join(imagesDir, '25.png'))
@@ -318,14 +344,14 @@ it('backfills more than 24 works in newest-first order, then prunes only old orp
   const recent = path.join(directory, 'b'.repeat(64) + '.webp')
   const unrelated = path.join(directory, 'notes.webp')
   for (const file of [orphan, recent, unrelated]) await fs.writeFile(file, 'fixture')
-  for (const file of [keepImage, keepReference, orphan, unrelated]) await fs.utimes(file, 1, 1)
+  for (const file of [keepImage, keepPreview, keepReference, orphan, unrelated]) await fs.utimes(file, 1, 1)
   encode.mockClear()
   stop = app.locals.startThumbnailWarmup()
   await vi.waitFor(async () => {
    expect(await fs.readdir(directory)).not.toContain(path.basename(orphan))
   }, { timeout: 4000 })
   expect(encode.mock.calls.map(([source]) => path.basename(source))).toEqual(images.slice(0, 25).reverse().map(image => image.filename))
-  for (const file of [keepImage, keepReference, recent, unrelated]) await fs.access(file)
+  for (const file of [keepImage, keepPreview, keepReference, recent, unrelated]) await fs.access(file)
 
   await request(app).post('/api/personal/storage/clear-cache').send({ confirm: true }).expect(200)
   await vi.waitFor(async () => { await fs.access(keepImage) }, { timeout: 2000 })
@@ -335,7 +361,7 @@ it('backfills more than 24 works in newest-first order, then prunes only old orp
  }
 })
 
-it('cancels a disconnected HTTP waiter and serves the same private WebP to both size spellings', async () => {
+it('cancels a disconnected HTTP waiter and privately caches only versioned derivatives', async () => {
  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'banana-thumbnail-http-'))
  const imagesDir = path.join(root, 'images'), referencesDir = path.join(root, 'references')
  const dataFile = path.join(root, 'gallery.json')
@@ -345,9 +371,11 @@ it('cancels a disconnected HTTP waiter and serves the same private WebP to both 
  const png = await sharp({ create: { width: 640, height: 960, channels: 3, background: 'red' } }).png().toBuffer()
  const cache = new ThumbnailCache(path.join(root, 'cache'), {
   concurrency: 1,
-  encode: async (source, target) => {
+  encode: async (source, target, size) => {
    if (path.basename(source) === 'visible.png') await held
-   await sharp(await fs.readFile(source)).resize({ width: 480, height: 720 }).webp().toFile(target)
+   const input = sharp(await fs.readFile(source))
+   if (size === 'standard') input.resize({ width: 480, height: 720 })
+   await input.webp().toFile(target)
   },
  })
  const encodeRequests = vi.spyOn(cache, 'get')
@@ -386,13 +414,19 @@ it('cancels a disconnected HTTP waiter and serves the same private WebP to both 
   const standard = await fetch(url('visible', 'standard', version))
   for (const response of [preview, standard]) {
    expect(response.status).toBe(200)
-   expect(response.headers.get('cache-control')).toBe('private, no-store')
+   expect(response.headers.get('cache-control')).toBe('private, max-age=86400')
    expect(response.headers.get('content-type')).toBe('image/webp')
   }
-  const bytes = await preview.arrayBuffer()
-  expect(await standard.arrayBuffer()).toEqual(bytes)
-  expect(await sharp(Buffer.from(bytes)).metadata()).toMatchObject({ width: 480, height: 720 })
-  expect(await fs.readdir(path.join(root, 'cache'))).toHaveLength(1)
+  expect(await sharp(Buffer.from(await preview.arrayBuffer())).metadata()).toMatchObject({ width: 640, height: 960 })
+  expect(await sharp(Buffer.from(await standard.arrayBuffer())).metadata()).toMatchObject({ width: 480, height: 720 })
+  const unversioned = await fetch(url('visible', 'preview', version).split('&v=')[0])
+  expect(unversioned.headers.get('cache-control')).toBe('private, no-store')
+  expect(unversioned.headers.get('content-type')).toBe('image/webp')
+  await unversioned.arrayBuffer()
+  const original = await fetch(url('visible', 'preview', version).replace(/thumbnail=true&size=preview&/, ''))
+  expect(original.headers.get('cache-control')).toBe('private, no-store')
+  expect(Buffer.from(await original.arrayBuffer())).toEqual(png)
+  expect(await fs.readdir(path.join(root, 'cache'))).toHaveLength(2)
  } finally {
   controller.abort()
   release()

@@ -12,6 +12,7 @@ import { createApp } from '../../server/app'
 import { JsonGalleryRepository } from '../../server/gallery/json-gallery-repository'
 import { GalleryWriteCoordinator } from '../../server/gallery/write-coordinator'
 import { DiskAssetStorage } from '../../server/storage/disk-asset-storage'
+import { thumbnailVersion } from '../../server/storage/thumbnails'
 import { version } from '../../package.json'
 
 const tempRoots: string[] = []
@@ -111,6 +112,37 @@ async function createDualSecurityApp(options: Partial<Parameters<typeof createAp
     .set('X-Forwarded-Host', `localhost:${localAccessPort}`)
   return {local, remote, close, post}
 }
+
+it('checks Access credentials and ownership before serving a versioned thumbnail, even conditionally', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'banana-gallery-private-thumbnail-'))
+  tempRoots.push(root)
+  const imagesDir = path.join(root, 'images')
+  const dataFile = path.join(root, 'gallery-data.json')
+  fs.mkdirSync(imagesDir)
+  const source = path.join(imagesDir, 'visible.png')
+  await sharp({ create: { width: 10, height: 10, channels: 3, background: 'red' } }).png().toFile(source)
+  fs.copyFileSync(source, path.join(imagesDir, 'unowned.png'))
+  fs.writeFileSync(dataFile, JSON.stringify({ images: [{
+    id: 'visible', filename: 'visible.png', prompt: 'fixture', referenceImages: [], tags: [],
+    favorited: false, assetType: 'work', createdAt: '2026-10-12', width: 10, height: 10,
+  }] }))
+  const { remote, close } = await createDualSecurityApp({ dataFile, imagesDir, referencesDir: path.join(root, 'references') })
+  try {
+    const query = '?thumbnail=true&size=preview&v=' + await thumbnailVersion(source)
+    const route = '/api/assets/images/visible.png' + query
+    const authorized = await request(remote).get(route).set('cf-access-jwt-assertion', 'valid')
+      .expect(200).expect('Cache-Control', 'private, max-age=86400')
+    expect(authorized.headers.vary.toLowerCase().split(/,\s*/)).toEqual(expect.arrayContaining([
+      'cookie', 'cf-access-jwt-assertion', 'authorization',
+    ]))
+    await request(remote).get(route).set('If-None-Match', authorized.headers.etag)
+      .expect(401).expect('Cache-Control', 'private, no-store')
+    await request(remote).get('/api/assets/images/unowned.png' + query).set('cf-access-jwt-assertion', 'valid')
+      .expect(404).expect('Cache-Control', 'private, no-store')
+  } finally {
+    await close()
+  }
+})
 
 it.each(['/api/generation-tasks', '/api/references/upload'])('applies independent socket-based rate buckets to %s', async route => {
   const {local, remote, close, post} = await createDualSecurityApp()

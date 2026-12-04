@@ -8,7 +8,11 @@ import { readSharpInput } from './sharp-input.js'
 type ThumbnailPriority = 'foreground' | 'background'
 export type ThumbnailSize = 'standard' | 'preview'
 
-const FORMAT_VERSION = 'thumbnails-v3-standard'
+const STANDARD_FORMAT_VERSION = 'thumbnails-v3-standard'
+const THUMBNAIL_FORMATS = {
+ standard: { version: STANDARD_FORMAT_VERSION, width: 480, height: 720, quality: 75 },
+ preview: { version: 'thumbnails-v1-preview', width: 1920, height: 1920, quality: 82 },
+}
 const CACHE_FILE = /^[a-f0-9]{64}\.webp$/
 const ORPHAN_GRACE_MS = 60_000
 const EVICTION_DELAY_MS = 30_000
@@ -19,7 +23,7 @@ export async function thumbnailVersion(source: string): Promise<string> {
  const stat = await fs.stat(source, { bigint: true })
  // Match the millisecond precision preserved by backup and restore.
  const mtimeMs = Math.round(Number(stat.mtimeNs) / 1_000_000)
- return createHash('sha256').update(`${stat.size}:${mtimeMs}:${FORMAT_VERSION}`).digest('hex')
+ return createHash('sha256').update(`${stat.size}:${mtimeMs}:${STANDARD_FORMAT_VERSION}`).digest('hex')
 }
 
 interface ThumbnailWaiter {
@@ -31,6 +35,7 @@ interface ThumbnailJob {
  key: string
  source: string
  target: string
+ size: ThumbnailSize
  started: boolean
  waiters: Set<ThumbnailWaiter>
 }
@@ -63,29 +68,27 @@ export class ThumbnailCache {
   const { maxBytes } = options
   this.maxBytes = maxBytes !== undefined && Number.isSafeInteger(maxBytes) && maxBytes >= 0 ? maxBytes : undefined
   this.evictionDelayMs = options.evictionDelayMs ?? EVICTION_DELAY_MS
-  this.encode = options.encode ?? (async (source, target) => {
+  this.encode = options.encode ?? (async (source, target, size) => {
+   const { width, height, quality } = THUMBNAIL_FORMATS[size]
    await sharp(await readSharpInput(source), { limitInputPixels: 100_000_000 })
     .rotate()
-    .resize({ width: 480, height: 720, fit: 'inside', withoutEnlargement: true })
-    .webp({ quality: 75, effort: 2 })
+    .resize({ width, height, fit: 'inside', withoutEnlargement: true })
+    .webp({ quality, effort: 2 })
     .toFile(target)
   })
   this.scheduleEviction()
  }
 
- // The legacy size argument remains accepted; both spellings share a single derivative.
  async get(source: string, size: ThumbnailSize = 'standard', version?: string, signal?: AbortSignal, logicalKey?: string): Promise<string> {
-  void size
-  return this.request(source, 'foreground', version, signal, logicalKey)
+  return this.request(source, size, 'foreground', version, signal, logicalKey)
  }
 
  async warm(source: string, size: ThumbnailSize = 'standard', signal?: AbortSignal, logicalKey?: string, version?: string): Promise<string> {
-  void size
-  return this.request(source, 'background', version, signal, logicalKey)
+  return this.request(source, size, 'background', version, signal, logicalKey)
  }
 
- keyFor(source: string, version: string, logicalKey = path.basename(source)): string {
-  return createHash('sha256').update(JSON.stringify([FORMAT_VERSION, logicalKey, version])).digest('hex')
+ keyFor(source: string, version: string, logicalKey = path.basename(source), size: ThumbnailSize = 'standard'): string {
+  return createHash('sha256').update(JSON.stringify([THUMBNAIL_FORMATS[size].version, logicalKey, version])).digest('hex')
  }
 
  async has(source: string, version: string, logicalKey?: string): Promise<boolean> {
@@ -120,10 +123,10 @@ export class ThumbnailCache {
   }
  }
 
- private async request(source: string, priority: ThumbnailPriority, version?: string, signal?: AbortSignal, logicalKey?: string): Promise<string> {
+ private async request(source: string, size: ThumbnailSize, priority: ThumbnailPriority, version?: string, signal?: AbortSignal, logicalKey?: string): Promise<string> {
   signal?.throwIfAborted()
   const revision = version ?? await thumbnailVersion(source)
-  const key = this.keyFor(source, revision, logicalKey)
+  const key = this.keyFor(source, revision, logicalKey, size)
   const target = this.targetFor(key)
   if (this.clearing) await this.clearing
   const touchKey = this.maxBytes !== undefined && priority === 'foreground' ? key : undefined
@@ -139,7 +142,7 @@ export class ThumbnailCache {
     this.removeQueued(evicted)
     for (const waiter of evicted.waiters) waiter.reject(new Error('Thumbnail background job superseded'))
    }
-   job = { key, source, target, started: false, waiters: new Set() }
+   job = { key, source, target, size, started: false, waiters: new Set() }
    this.pending.set(key, job)
    this.queue.push(job)
   }
@@ -200,11 +203,11 @@ export class ThumbnailCache {
   }
  }
 
- private async generate({ source, target }: ThumbnailJob) {
+ private async generate({ source, target, size }: ThumbnailJob) {
   const temporary = `${target}.${randomUUID()}.tmp`
   try {
    await fs.mkdir(this.directory, { recursive: true })
-   await this.encode(source, temporary, 'standard')
+   await this.encode(source, temporary, size)
    await fs.rename(temporary, target)
   } catch (error) {
    await fs.rm(temporary, { force: true }).catch(() => {})

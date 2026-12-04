@@ -1,6 +1,6 @@
 {
   "name": "banana-gallery",
-  "version": "0.73.9",
+  "version": "0.73.10",
   "description": "Local-first AI image gallery and prompt iteration workbench with built-in Agent CLI and Skill",
   "repository": {
     "type": "git",

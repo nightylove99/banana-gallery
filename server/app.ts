@@ -25,7 +25,7 @@ import { createGenerationTaskPage, findGenerationTask, GenerationWorkIndex, limi
 import { galleryImageSummary } from './gallery/image-summary'
 import { resourceFiles } from './gallery/resource-files'
 import { createOrganizationRouter } from './routes/organization'
-import { ThumbnailCache, thumbnailVersion } from './storage/thumbnails'
+import { ThumbnailCache, thumbnailVersion, type ThumbnailSize } from './storage/thumbnails'
 import { createGalleryPage, GalleryPaginationCache, galleryStatistics } from './gallery/pagination'
 import express from 'express'
 import cors from 'cors'
@@ -700,7 +700,10 @@ export function createApp({
         if (!entry.isFile() && !entry.isSymbolicLink()) continue
         const source = path.join(root, entry.name)
         try {
-          validKeys.add(thumbnailCache.keyFor(source, await thumbnailVersion(source), `${kind}/${entry.name}`))
+          const version = await thumbnailVersion(source)
+          const key = `${kind}/${entry.name}`
+          validKeys.add(thumbnailCache.keyFor(source, version, key))
+          validKeys.add(thumbnailCache.keyFor(source, version, key, 'preview'))
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
         }
@@ -767,7 +770,7 @@ export function createApp({
   }
   app.locals.finishStartedThumbnails = () => thumbnailCache.finishStarted?.()
 
-  async function sendThumbnail(req: express.Request, res: express.Response, filePath: string, key: string, version?: string) {
+  async function sendThumbnail(req: express.Request, res: express.Response, filePath: string, key: string, size: ThumbnailSize = 'standard', version?: string) {
     const controller = new AbortController()
     const abort = () => {
       if (!res.writableEnded) controller.abort()
@@ -780,10 +783,13 @@ export function createApp({
     res.once('close', abort)
     try {
       if (res.destroyed) return
-      const cached = await thumbnailCache.get(filePath, 'standard', version, controller.signal, key)
+      const cached = await thumbnailCache.get(filePath, size, version, controller.signal, key)
       if (controller.signal.aborted) return
+      // Private HTTP caches must also distinguish different credentials in the same browser.
+      const headers = version === undefined ? undefined : { 'Cache-Control': 'private, max-age=86400' }
+      if (headers) res.vary('Cookie, Cf-Access-Jwt-Assertion, Authorization')
       await new Promise<void>((resolve, reject) => {
-        res.sendFile(cached, error => error ? reject(error) : resolve())
+        res.sendFile(cached, { headers }, error => error ? reject(error) : resolve())
       })
     } catch (error) {
       if (!controller.signal.aborted) throw error
@@ -798,6 +804,7 @@ export function createApp({
     res: express.Response,
     kind: 'images' | 'references',
   ) {
+    res.setHeader('Cache-Control', 'private, no-store')
     const scope = requireSessionScope(req, res)
     if (!scope) return
 
@@ -821,7 +828,6 @@ export function createApp({
       return
     }
 
-    res.setHeader('Cache-Control', 'private, no-store')
     if (req.query.thumbnail === 'true') {
       const key = `${kind}/${filename}`
       if (req.query.size !== undefined) {
@@ -831,10 +837,11 @@ export function createApp({
           const version = req.query.v === undefined ? undefined : await thumbnailVersion(filePath)
           if (res.destroyed) return
           if (version !== undefined && req.query.v !== version) return res.status(409).json({ error: '图片版本已变化，请刷新图库' })
-          return await sendThumbnail(req, res, filePath, key, version)
+          return await sendThumbnail(req, res, filePath, key, size, version)
         }
         catch (error) {
           if (res.headersSent || res.destroyed) throw error
+          res.setHeader('Cache-Control', 'private, no-store')
           const busy = (error as NodeJS.ErrnoException).code === 'ENOENT'
             || isThumbnailQueueBusy(error)
           if (busy) res.setHeader('Retry-After', '1')

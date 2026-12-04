@@ -1,4 +1,3 @@
-import { downloadWorkJpeg } from '@/lib/generation-downloads'
 import { CopyWorkCodeButton } from './CopyWorkCodeButton'
 import { createReferenceAsset } from '@/lib/reference-library'
 import { useEffect, useState, useRef, type ReactNode } from 'react'
@@ -11,7 +10,7 @@ import {
 } from '@/components/ui/dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { ChevronLeft, ChevronRight, FolderPlus, Pin, Heart, Download, Copy, Check, ChevronDown, ChevronUp, X, Plus, Sparkles, Trash2, Pencil } from 'lucide-react'
+import { ChevronLeft, ChevronRight, FolderPlus, Pin, Heart, Download, Copy, Check, ChevronDown, ChevronUp, X, Plus, Sparkles, Trash2, Pencil, Maximize } from 'lucide-react'
 import { toast } from 'sonner'
 import { createRecipeFromImage, imageAssetUrl } from '@/api'
 import { buildGeneratePageState } from '@/lib/generate-state'
@@ -101,6 +100,7 @@ export function DetailModal({
 
   useEffect(() => {
     setDeleteTargetId(null)
+    setZoomImage(null)
     setMoreOpen(false)
     setAddingTag(false)
     setNewTag('')
@@ -169,10 +169,21 @@ export function DetailModal({
   navigateRef.current = direction => { const action = direction === 'previous' ? onPrevious : onNext; if (action) requestAction(action) }
 
   const imgSrc = imageAssetUrl(image.filename)
+  const detailSrc = image.thumbnailVersion
+    ? `${imgSrc}?thumbnail=true&size=preview&v=${encodeURIComponent(image.thumbnailVersion)}`
+    : imgSrc
   const isLongPrompt = image.prompt.length > 200
   const isRecipe = image.assetType === 'recipe'
-  const canDownloadJpeg = image.assetType === 'work' && !image.deletedAt && !image.purgePending
   const zoomImageClass = getZoomImageClass(zoomImage)
+  const openWorkZoom = (src: string, img?: HTMLImageElement | null) => {
+    setZoomImage({
+      src,
+      alt: '作品大图',
+      closeOnClick: true,
+      width: image.width > 0 ? image.width : img?.naturalWidth,
+      height: image.height > 0 ? image.height : img?.naturalHeight,
+    })
+  }
   const generationSource = image.generation?.provider
     ? formatImageGenerationSource(
         image.generation.provider,
@@ -361,19 +372,14 @@ export function DetailModal({
                 type="button"
                 className="flex h-full w-full cursor-zoom-in items-center justify-center"
                 aria-label="查看大图"
-                onClick={(event) => {
-                  const img = event.currentTarget.querySelector('img')
-                  setZoomImage({
-                    src: imgSrc,
-                    alt: '作品大图',
-                    closeOnClick: true,
-                    width: image.width > 0 ? image.width : img?.naturalWidth,
-                    height: image.height > 0 ? image.height : img?.naturalHeight,
-                  })
-                }}
+                onClick={(event) => openWorkZoom(detailSrc, event.currentTarget.querySelector('img'))}
               >
-                <DetailOriginalImage key={`${imgSrc}:${image.thumbnailVersion ?? ''}`} src={imgSrc} image={image} />
+                <DetailMainImage key={detailSrc} src={detailSrc} image={image} />
               </button>
+              {detailSrc !== imgSrc && <button type="button" onClick={() => openWorkZoom(imgSrc)}
+                className={cn(secondaryAction, 'absolute bottom-3 right-3 bg-black/75 px-2 text-zinc-100 hover:bg-black/90')}>
+                <Maximize size={14} />查看原图
+              </button>}
             </div>
 
             {/* Right: Info panel */}
@@ -409,7 +415,7 @@ export function DetailModal({
                         closeDetail(); navigate('/generate', { state: { ...buildGeneratePageState(latest), referenceImages: [filename], referenceNotes: ['基于这张结果继续修改'] } })
                       } catch (error) { toast.error(error instanceof Error ? error.message : '加入参考图失败') }
                     })} className={secondaryAction}><Pencil size={14} />继续修改</button>
-                    <button aria-label="下载图片" onClick={canDownloadJpeg ? () => downloadWorkJpeg(image.id) : handleDownload}
+                    <button aria-label="下载图片" onClick={handleDownload}
                       className={secondaryAction}><Download size={14} />下载</button>
                   </div>
                 </>}
@@ -684,7 +690,7 @@ export function DetailModal({
   )
 }
 
-function DetailOriginalImage({ src, image }: { src: string; image: GalleryImage }) {
+function DetailMainImage({ src, image }: { src: string; image: GalleryImage }) {
   const [loading, setLoading] = useState(true)
   const [placeholder, setPlaceholder] = useState<string>()
   const { filename, thumbnailVersion } = image

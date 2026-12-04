@@ -175,6 +175,39 @@ test('DetailModal 点击主图时打开作品大图', async (t) => {
   assert.equal(page.closeCountRef(), 0)
 })
 
+test('DetailModal 默认显示预览图，按需查看原图，切换作品后恢复预览', async (t) => {
+  const image = { ...demoImage, thumbnailVersion: 'v+1' }
+  const nextImage = { ...image, id: 'img-2', filename: 'next.jpg' }
+  const { dom, user, view } = await renderDetailModal(image, { nextImage, primaryActions: <button>专用操作</button> })
+  t.after(() => { view.unmount(); dom.window.close() })
+  const { document } = dom.window
+  const body = within(document.body)
+  const mainImage = () => document.querySelector('button[aria-label="查看大图"] img')
+  const zoomImage = () => document.querySelector('img[alt="作品大图"]')
+  const original = '/api/assets/images/demo.jpg'
+  const preview = '?thumbnail=true&size=preview&v=v%2B1'
+  assert.equal(mainImage()?.getAttribute('src'), original + preview)
+  await user.click(body.getByRole('button', { name: '查看大图' }))
+  assert.equal(zoomImage()?.getAttribute('src'), original + preview)
+  await user.click(body.getByRole('button', { name: '关闭大图' }))
+  await user.click(body.getByRole('button', { name: '查看原图' }))
+  assert.equal(zoomImage()?.getAttribute('src'), original)
+  await user.click(body.getByRole('button', { name: '关闭大图' }))
+  await user.click(body.getByRole('button', { name: '下一张' }))
+  assert.equal(mainImage()?.getAttribute('src'), '/api/assets/images/next.jpg' + preview)
+})
+
+test('DetailModal 下载的是原图文件而非详情预览', async (t) => {
+  const { dom, user, view } = await renderDetailModal({ ...demoImage, thumbnailVersion: 'v1' })
+  t.after(() => { view.unmount(); dom.window.close() })
+  let download: [string | null, string] | undefined
+  dom.window.HTMLAnchorElement.prototype.click = function () {
+    download = [this.getAttribute('href'), this.download]
+  }
+  await user.click(within(dom.window.document.body).getByRole('button', { name: '下载图片' }))
+  assert.deepEqual(download, ['/api/assets/images/demo.jpg', 'demo.jpg'])
+})
+
 test('DetailModal 大图元素不会铺满整个遮罩点击区域', async (t) => {
   const page = await renderDetailModal()
 
