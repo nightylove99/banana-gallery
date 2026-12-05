@@ -1,6 +1,6 @@
 import { CopyWorkCodeButton } from './CopyWorkCodeButton'
 import { memo, useState } from 'react'
-import { Check, CopyPlus, Ellipsis, FolderPlus, Heart, Trash2, Wand } from 'lucide-react'
+import { Check, Ellipsis, FolderPlus, Heart, Trash2, Wand } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { generateFromAssetHref } from '@/lib/generate-state'
 import { cn } from '@/lib/utils'
@@ -10,9 +10,7 @@ import type { GalleryImage, GenerateFromAssetState } from '@/types'
 
 interface ImageCardProps {
   onAddToCollection?: (image: GalleryImage) => void
-  onCopyImage?: (id: string) => void
   onDelete?: (id: string) => void
-  copying?: boolean
   deleting?: boolean
   compact?: boolean
   selected?: boolean
@@ -32,7 +30,7 @@ interface ImageCardProps {
 
 export const ImageCard = memo(function ImageCard({
   image, onOpen, onToggleFavorite, fit = 'cover', selected, onSelect, onAddToCollection,
-  onCopyImage, onDelete, copying, deleting, compact, loading = 'lazy',
+  onDelete, deleting, compact, loading = 'lazy',
   fetchPriority = 'auto', initiallyLoaded = false, onImageLoad, prepare = true,
 }: ImageCardProps) {
   const [dockOpen, setDockOpen] = useState(false)
@@ -127,8 +125,6 @@ export const ImageCard = memo(function ImageCard({
           </button>
           {onAddToCollection && <button type="button" aria-label="加入收藏夹" title="加入收藏夹"
             className={actionStyle} onClick={() => onAddToCollection(image)}><FolderPlus size={15} /></button>}
-          {onCopyImage && <button type="button" aria-label="复制为新条目" title="复制为新条目"
-            className={actionStyle} disabled={copying} onClick={() => onCopyImage(image.id)}><CopyPlus size={15} /></button>}
           {image.workCode && <CopyWorkCodeButton code={image.workCode} iconOnly className={actionStyle} />}
           <Link to={generateFromAssetHref(image.id)} state={{ fromAssetMode: 'incoming' } satisfies GenerateFromAssetState}
             aria-label="转入生成" title="转入生成" className={actionStyle}

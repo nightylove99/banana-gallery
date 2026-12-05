@@ -15,7 +15,6 @@ interface GalleryGridProps {
   density?: GridDensity; fit?: 'cover' | 'contain'
   collections?: CollectionPreview[]; onOpenCollection?: (id: string) => void
   onAddToCollection?: (image: GalleryImage) => void
-  onCopyImage?: (id: string) => void
   onDelete?: (id: string) => void
   pendingActions?: ReadonlySet<string>
 }
@@ -53,7 +52,7 @@ function thumbnailKey(image: GalleryImage) {
   return `${image.filename}:${image.thumbnailVersion || ''}`
 }
 
-export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(function GalleryGrid({ images, loading, emptyTitle, emptyDescription, onOpen, onToggleFavorite, density = 'standard', fit = 'cover', selected, onSelect, collections = EMPTY_COLLECTIONS, onOpenCollection, onAddToCollection, onCopyImage, onDelete, pendingActions }, ref) {
+export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(function GalleryGrid({ images, loading, emptyTitle, emptyDescription, onOpen, onToggleFavorite, density = 'standard', fit = 'cover', selected, onSelect, collections = EMPTY_COLLECTIONS, onOpenCollection, onAddToCollection, onDelete, pendingActions }, ref) {
   const root = useRef<HTMLDivElement>(null)
   const [loadedThumbnails] = useState(() => new Set<string>())
   const position = useRef({ top: 0, direction: 'down' as 'up' | 'down', scrolling: false })
@@ -178,8 +177,8 @@ export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(funct
           key={`${image.id}:${key}`} image={image} fit={fit} loading="eager" fetchPriority={fetchPriority} prepare={prepare}
           initiallyLoaded={loadedThumbnails.has(key)} onImageLoad={onImageLoad} selected={selected?.has(image.id)}
           onSelect={onSelect} onOpen={onOpen} onToggleFavorite={onToggleFavorite} onAddToCollection={onAddToCollection}
-          compact={density === 'compact'} onCopyImage={onCopyImage} onDelete={onDelete}
-          copying={pendingActions?.has(`copy:${image.id}`)} deleting={pendingActions?.has(`delete:${image.id}`)}
+          compact={density === 'compact'} onDelete={onDelete}
+          deleting={pendingActions?.has(`delete:${image.id}`)}
         />
       })}
     </div>}
