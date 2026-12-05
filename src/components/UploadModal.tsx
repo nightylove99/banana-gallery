@@ -6,7 +6,7 @@ import {
   DialogDescription,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
-import { fetchImage, saveImageReferences, uploadImage } from '@/api'
+import { uploadImage, uploadReferences } from '@/api'
 import type { GalleryImage } from '@/types'
 import { ImagePlus, X, Loader2, Upload } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -39,6 +39,7 @@ export function UploadModal({ open, onClose, onUploaded, returnFocus }: UploadMo
   const [tags, setTags] = useState('')
   const [loading, setLoading] = useState(false)
   const uploading = useRef(false)
+  const uploadRequestId = useRef<string | null>(null)
   const [createdImage, setCreatedImage] = useState<GalleryImage | null>(null)
   const [uploadError, setUploadError] = useState('')
   const [mainDragging, setMainDragging] = useState(false)
@@ -64,12 +65,12 @@ export function UploadModal({ open, onClose, onUploaded, returnFocus }: UploadMo
   useEffect(() => revokePreviews, [revokePreviews])
 
   const handleMainFile = useCallback((file: File) => {
-    if (uploading.current || createdImage) return
+    if (uploading.current || uploadRequestId.current) return
     revokePreview(mainPreviewUrl.current)
     mainPreviewUrl.current = createPreview(file)
     setMainFile(file)
     setMainPreview(mainPreviewUrl.current)
-  }, [createdImage, createPreview, revokePreview])
+  }, [createPreview, revokePreview])
 
   const addMainFiles = useCallback((files: Iterable<File>) => {
     const { accepted, rejected } = splitReferenceImageFiles(files, SUPPORTED_UPLOAD_IMAGE_TYPES)
@@ -92,7 +93,7 @@ export function UploadModal({ open, onClose, onUploaded, returnFocus }: UploadMo
   }, [addMainFiles])
 
   const addRefFiles = useCallback((files: Iterable<File>) => {
-    if (uploading.current || createdImage) return 0
+    if (uploading.current || uploadRequestId.current) return 0
     const { accepted, rejected } = splitReferenceImageFiles(files, SUPPORTED_UPLOAD_IMAGE_TYPES)
     const remainingSlots = Math.max(MAX_UPLOAD_REFERENCE_IMAGES - refFiles.length, 0)
     const newFiles = accepted.slice(0, remainingSlots)
@@ -113,10 +114,10 @@ export function UploadModal({ open, onClose, onUploaded, returnFocus }: UploadMo
       ...newPreviews,
     ])
     return newFiles.length
-  }, [refFiles.length, createdImage, createPreview])
+  }, [refFiles.length, createPreview])
 
   const removeRef = (idx: number) => {
-    if (uploading.current || createdImage) return
+    if (uploading.current || uploadRequestId.current) return
     setRefFiles((prev) => prev.filter((_, i) => i !== idx))
     revokePreview(refPreviews[idx])
     setRefPreviews((prev) => prev.filter((_, i) => i !== idx))
@@ -129,7 +130,7 @@ export function UploadModal({ open, onClose, onUploaded, returnFocus }: UploadMo
   }, [addRefFiles])
 
   const handlePaste = useCallback((e: ClipboardEvent) => {
-    if (!pasteTarget || uploading.current || createdImage) return
+    if (!pasteTarget || uploading.current || uploadRequestId.current) return
 
     const pastedFiles = extractReferenceImagesFromClipboard(e.clipboardData, SUPPORTED_UPLOAD_IMAGE_TYPES)
     if (pastedFiles.length === 0) return
@@ -145,7 +146,7 @@ export function UploadModal({ open, onClose, onUploaded, returnFocus }: UploadMo
     if (addedCount > 0) {
       toast.success(`已粘贴 ${addedCount} 张参考图`)
     }
-  }, [addMainFiles, addRefFiles, pasteTarget, createdImage])
+  }, [addMainFiles, addRefFiles, pasteTarget])
 
   useEffect(() => {
     if (!open) return
@@ -163,24 +164,12 @@ export function UploadModal({ open, onClose, onUploaded, returnFocus }: UploadMo
         .split(',')
         .map((t) => t.trim())
         .filter(Boolean)
-      const img = createdImage || await uploadImage({ image: mainFile, prompt, tags: tagList })
+      const requestId = uploadRequestId.current ??= crypto.randomUUID()
+      const img = createdImage || await uploadImage({ image: mainFile, prompt, tags: tagList, uploadRequestId: requestId })
       setCreatedImage(img)
-      let uploadedImage = img
-      if (refFiles.length > 0) {
-        const base = img.referenceImages
-        const current = createdImage ? await fetchImage(img.id, 'no-store') : img
-        const sameBase = base.every((name, index) => current.referenceImages[index] === name)
-        if (sameBase && current.referenceImages.length === base.length) {
-          // The existing whole-list edit checks the original list atomically. Even if
-          // the first request is still in flight, replay cannot append the same batch.
-          uploadedImage = await saveImageReferences(img.id, [...base, ...refFiles], base, undefined, current.version ?? 0)
-        } else if (sameBase && current.referenceImages.length === base.length + refFiles.length &&
-          current.version === (img.version ?? 0) + 1) {
-          uploadedImage = current
-        } else {
-          throw new Error('作品参考图已发生变化，没有再次上传；请在作品详情中检查。')
-        }
-      }
+      const uploadedImage = refFiles.length
+        ? await uploadReferences(img.id, refFiles, undefined, requestId)
+        : img
       onUploaded(uploadedImage)
       handleReset(false)
     } catch (error) {
@@ -194,6 +183,7 @@ export function UploadModal({ open, onClose, onUploaded, returnFocus }: UploadMo
   const handleReset = (keepCreated = true) => {
     if (uploading.current && keepCreated) return
     if (keepCreated && createdImage) onUploaded(createdImage)
+    uploadRequestId.current = null
     setCreatedImage(null); setUploadError('')
     revokePreviews()
     setMainFile(null)
@@ -219,7 +209,7 @@ export function UploadModal({ open, onClose, onUploaded, returnFocus }: UploadMo
           上传生成的图片，填写提示词和可选的参考图
         </DialogDescription>
 
-        <fieldset disabled={loading || !!createdImage} className="space-y-4 py-2">
+        <fieldset disabled={loading || !!uploadError} className="space-y-4 py-2">
           {/* Main image drop zone */}
           <div
             data-testid="main-image-dropzone"
@@ -253,7 +243,7 @@ export function UploadModal({ open, onClose, onUploaded, returnFocus }: UploadMo
                   className="absolute right-2 top-2 rounded-full bg-black/60 p-1 text-white hover:bg-black/80"
                   onClick={(e) => {
                     e.stopPropagation()
-                    if (uploading.current || createdImage) return
+                    if (uploading.current || uploadRequestId.current) return
                     revokePreview(mainPreviewUrl.current)
                     mainPreviewUrl.current = null
                     setMainFile(null)

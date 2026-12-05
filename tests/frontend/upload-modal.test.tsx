@@ -11,13 +11,11 @@ const toastMocks = vi.hoisted(() => ({
   error: vi.fn(),
 }))
 const uploadImageMock = vi.fn()
-const saveImageReferencesMock = vi.fn()
-const fetchImageMock = vi.fn()
+const uploadReferencesMock = vi.fn()
 
 vi.mock('@/api', () => ({
   uploadImage: (...args: unknown[]) => uploadImageMock(...args),
-  fetchImage: (...args: unknown[]) => fetchImageMock(...args),
-  saveImageReferences: (...args: unknown[]) => saveImageReferencesMock(...args),
+  uploadReferences: (...args: unknown[]) => uploadReferencesMock(...args),
 }))
 
 vi.mock('sonner', () => ({
@@ -41,8 +39,7 @@ const baseImage: GalleryImage = {
 
 beforeEach(() => {
   uploadImageMock.mockResolvedValue({ ...baseImage })
-  fetchImageMock.mockResolvedValue({ ...baseImage })
-  saveImageReferencesMock.mockResolvedValue({
+  uploadReferencesMock.mockResolvedValue({
     ...baseImage,
     referenceImages: ['ref_server_1.png'],
   })
@@ -57,8 +54,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   uploadImageMock.mockReset()
-  fetchImageMock.mockReset()
-  saveImageReferencesMock.mockReset()
+  uploadReferencesMock.mockReset()
   vi.unstubAllGlobals()
 })
 
@@ -117,7 +113,7 @@ describe('UploadModal', () => {
     await user.click(screen.getByRole('button', { name: '上传' }))
 
     await waitFor(() => {
-      expect(saveImageReferencesMock).toHaveBeenCalledWith('image-1', [refFile], [], undefined, 0)
+      expect(uploadReferencesMock).toHaveBeenCalledWith('image-1', [refFile], undefined, expect.any(String))
     })
 
     await waitFor(() => {
@@ -163,7 +159,7 @@ describe('UploadModal', () => {
     await user.click(screen.getByRole('button', { name: '上传' }))
 
     await waitFor(() => {
-      expect(saveImageReferencesMock).toHaveBeenCalledWith('image-1', [refFile], [], undefined, 0)
+      expect(uploadReferencesMock).toHaveBeenCalledWith('image-1', [refFile], undefined, expect.any(String))
     })
   })
 
@@ -205,9 +201,9 @@ describe('UploadModal', () => {
     await user.click(screen.getByRole('button', { name: '上传' }))
 
     await waitFor(() => {
-      expect(saveImageReferencesMock).toHaveBeenCalledWith(
+      expect(uploadReferencesMock).toHaveBeenCalledWith(
         'image-1',
-        [...initialRefs, acceptedPastedRef], [], undefined, 0,
+        [...initialRefs, acceptedPastedRef], undefined, expect.any(String),
       )
     })
     expect(toastMocks.error).toHaveBeenCalledWith('最多支持 10 张参考图')
@@ -216,7 +212,7 @@ describe('UploadModal', () => {
 
 it('keeps the created main image and retries only references after a partial upload failure', async () => {
   const onUploaded=vi.fn(),user=userEvent.setup()
-  saveImageReferencesMock.mockRejectedValueOnce(new Error('参考图暂时不可用'))
+  uploadReferencesMock.mockRejectedValueOnce(new Error('参考图暂时不可用'))
   render(<UploadModal open onClose={()=>{}} onUploaded={onUploaded}/>)
   await user.upload(document.querySelector('input[type=file]:not([multiple])') as HTMLInputElement,new File(['main'],'main.png',{type:'image/png'}))
   await user.upload(document.querySelector('input[type=file][multiple]') as HTMLInputElement,new File(['ref'],'ref.png',{type:'image/png'}))
@@ -225,22 +221,24 @@ it('keeps the created main image and retries only references after a partial upl
   await user.click(screen.getByRole('button',{name:'重试参考图'}))
   await waitFor(()=>expect(onUploaded).toHaveBeenCalledWith(expect.objectContaining({referenceImages:['ref_server_1.png']})))
   expect(uploadImageMock).toHaveBeenCalledTimes(1)
-  expect(saveImageReferencesMock).toHaveBeenCalledTimes(2)
+  expect(uploadReferencesMock).toHaveBeenCalledTimes(2)
 })
 
 
 it('recovers a committed reference batch after a lost reply without appending it twice', async () => {
   const onUploaded = vi.fn(), user = userEvent.setup()
   uploadImageMock.mockResolvedValueOnce({ ...baseImage, version: 1 })
-  saveImageReferencesMock.mockRejectedValueOnce(new Error('连接中断'))
-  fetchImageMock.mockResolvedValueOnce({ ...baseImage, version: 2, referenceImages: ['already-saved.png'] })
+  uploadReferencesMock.mockRejectedValueOnce(new Error('连接中断'))
+  uploadReferencesMock.mockResolvedValueOnce({ ...baseImage, version: 2, referenceImages: ['already-saved.png'] })
   render(<UploadModal open onClose={() => {}} onUploaded={onUploaded} />)
   await user.upload(document.querySelector('input[type=file]:not([multiple])') as HTMLInputElement, new File(['main'], 'main.png', { type: 'image/png' }))
   await user.upload(document.querySelector('input[type=file][multiple]') as HTMLInputElement, new File(['ref'], 'ref.png', { type: 'image/png' }))
   await user.click(screen.getByRole('button', { name: '上传', exact: true }))
   await user.click(await screen.findByRole('button', { name: '重试参考图' }))
   await waitFor(() => expect(onUploaded).toHaveBeenCalledWith(expect.objectContaining({ referenceImages: ['already-saved.png'] })))
-  expect(saveImageReferencesMock).toHaveBeenCalledOnce()
+  expect(uploadReferencesMock).toHaveBeenCalledTimes(2)
+  expect(uploadReferencesMock.mock.calls[1]).toEqual(uploadReferencesMock.mock.calls[0])
+  expect(uploadReferencesMock.mock.calls[0][3]).toBe(uploadImageMock.mock.calls[0][0].uploadRequestId)
 })
 
 it('revokes replaced and remaining preview URLs even when unmounted without closing', async () => {
@@ -255,4 +253,18 @@ it('revokes replaced and remaining preview URLs even when unmounted without clos
   expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:old-main')
   view.unmount()
   expect(vi.mocked(URL.revokeObjectURL).mock.calls.flat().sort()).toEqual(['blob:new-main', 'blob:old-main', 'blob:ref'])
+})
+
+it('reuses the same client request ID when the main upload reply is lost', async () => {
+  const onUploaded = vi.fn(), user = userEvent.setup()
+  uploadImageMock.mockRejectedValueOnce(new Error('连接中断'))
+  render(<UploadModal open onClose={() => {}} onUploaded={onUploaded} />)
+  await user.upload(document.querySelector('input[type=file]:not([multiple])') as HTMLInputElement, new File(['main'], 'main.png', { type: 'image/png' }))
+  await user.click(screen.getByRole('button', { name: '上传', exact: true }))
+  await screen.findByRole('alert')
+  await user.click(screen.getByRole('button', { name: /上传/ }))
+  await waitFor(() => expect(onUploaded).toHaveBeenCalledOnce())
+  const [first, retry] = uploadImageMock.mock.calls
+  expect(first[0].uploadRequestId).toEqual(expect.any(String))
+  expect(retry[0].uploadRequestId).toBe(first[0].uploadRequestId)
 })

@@ -948,6 +948,9 @@ test('点参考图缩略图就近打开大图，删除按钮和拖完的点击�
 test('生成结果保存使用当次有序参考图，编辑下一轮输入不会改变已生成结果', async (t) => {
   const page = await renderGeneratePage({ pathname: '/generate', state: { prompt: 'original', referenceImages: ['a.png', 'b.png'] } }, {withSourceResultLink:true})
   t.after(() => cleanupPage(page.dom, page.unmount))
+  await act(async () => {
+    for (const index of [1, 2]) page.getByAltText(`参考图 ${index}`).dispatchEvent(new page.dom.window.Event('load'))
+  })
   await page.user.click(page.getByRole('button', { name: '提交生成', exact: true }))
   await flushEffects()
   await page.user.click(page.getByRole('button', {name:'任务记录'}))

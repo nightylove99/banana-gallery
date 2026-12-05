@@ -117,6 +117,7 @@ export interface GalleryImage {
   thumbnailVersion?: string
   contentHash?: string
   referenceHashes?: string[]
+  uploadRequestId?: string
   importRequestId?: string
   importFingerprint?: string
   sourceUrl?: string

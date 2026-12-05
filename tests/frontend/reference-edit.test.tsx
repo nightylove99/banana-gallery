@@ -121,3 +121,22 @@ describe('reference editor in details', () => {
   })
 
 })
+
+it('uses the latest version after liking and locks notes while saving', async () => {
+  const { useState } = await import('react')
+  function Detail() {
+    const [current,setCurrent] = useState({...image,version:3})
+    return <DetailModal image={current} onClose={() => {}} onToggleFavorite={() => setCurrent({...current,favorited:true,version:4})} />
+  }
+  save.mockReturnValue(new Promise(() => {}))
+  render(<MemoryRouter><Detail /></MemoryRouter>)
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('button',{name:'编辑参考图片'}))
+  const note = screen.getByLabelText('编辑参考图 1 用途') as HTMLInputElement
+  await user.type(note,'保留这条备注')
+  await user.click(screen.getByRole('button',{name:'喜欢',exact:true}))
+  await user.click(screen.getByRole('button',{name:'保存参考图片'}))
+  expect(save).toHaveBeenCalledWith('one',['a.png','b.png'],['a.png','b.png'],['保留这条备注',''],4)
+  expect(note.disabled).toBe(true)
+  expect((screen.getByRole('button',{name:'删除参考图 1'}) as HTMLButtonElement).disabled).toBe(true)
+})

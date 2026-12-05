@@ -40,14 +40,14 @@ export function CollectionDialog({ imageIds, groups, onSaved, onClose, onRefresh
           const included = imageIds.filter(id => group.imageIds.includes(id)).length
           const count = new Set([...group.imageIds, ...imageIds]).size
           const allIncluded = included === imageIds.length
-          return <button key={group.id} type="button" disabled={busy || allIncluded || count > 500} onClick={() => void save(group)} className="flex w-full items-center justify-between gap-3 rounded-xl border border-transparent bg-zinc-900/60 px-3 py-2.5 text-left transition-colors hover:border-zinc-700 hover:bg-zinc-800/80 disabled:opacity-45">
+          return <button key={group.id} type="button" disabled={busy || allIncluded} onClick={() => void save(group)} className="flex w-full items-center justify-between gap-3 rounded-xl border border-transparent bg-zinc-900/60 px-3 py-2.5 text-left transition-colors hover:border-zinc-700 hover:bg-zinc-800/80 disabled:opacity-45">
             <span className="flex min-w-0 items-center gap-2.5">
               <Folder size={16} className="shrink-0 text-indigo-300" aria-hidden="true" />
               <span className="truncate text-sm font-medium text-zinc-100">{group.name}</span>
               <span className="shrink-0 text-xs tabular-nums text-zinc-500">{group.imageIds.length} 张</span>
             </span>
             <span className="inline-flex shrink-0 items-center gap-1 text-xs text-zinc-400">
-              {allIncluded ? <><Check size={13} className="text-indigo-400" aria-hidden="true" />已加入</> : count > 500 ? '超过 500 张上限' : included ? '部分已加入' : '加入'}
+              {allIncluded ? <><Check size={13} className="text-indigo-400" aria-hidden="true" />已加入</> : count > 500 ? '检查剩余容量' : included ? '部分已加入' : '加入'}
             </span>
           </button>
         })}

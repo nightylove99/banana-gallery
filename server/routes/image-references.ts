@@ -1,4 +1,5 @@
-import { withWorkCode } from '../gallery/work-code'
+import { hashGalleryReferences } from '../gallery/import-duplicates'
+import { isAvailableWork, withWorkCode } from '../gallery/work-code'
 import { ImageIntakeError, isSupportedImageMimeType, normalizeIncomingPngFiles } from '../gallery/png-intake.js'
 import { IMAGE_INPUT_LIMIT_MESSAGE, PNG_INPUT_MAX_BYTES } from '../../src/lib/image-intake-policy.js'
 import { resourceFiles } from '../gallery/resource-files'
@@ -42,7 +43,7 @@ export function createImageReferencesRouter({ galleryRepository, assetStorage, w
   const authorizeUpload: RequestHandler = async (req, res, next) => {
     if (!req.authSession) { res.status(401).json({ error: 'UNAUTHORIZED' }); return }
     const scope = { workspaceId: req.authSession.workspace.id, ownerUserId: req.authSession.user.id, userId: req.authSession.user.id }
-    if (!(await galleryRepository.listImages(scope)).some(image => image.id === req.params.id && !image.deletedAt)) {
+    if (!(await galleryRepository.listImages(scope)).some(image => image.id === req.params.id && isAvailableWork(image))) {
       res.status(404).json({ error: 'Not found' }); return
     }
     next()
@@ -61,7 +62,7 @@ export function createImageReferencesRouter({ galleryRepository, assetStorage, w
           .find(field => body[field] !== undefined && typeof body[field] !== 'string')
         if (invalidField) throw new ReferenceEditError(400, `${invalidField} 必须是单个文本字段`)
         const images = await galleryRepository.listImages(scope)
-        const image = images.find(item => item.id === req.params.id && !item.deletedAt)
+        const image = images.find(item => item.id === req.params.id && isAvailableWork(item))
         if (!image) throw new ReferenceEditError(404, '条目不存在')
         if (body.expectedVersion !== undefined && (!/^\d+$/.test(body.expectedVersion) || Number(body.expectedVersion) !== (image.version || 0))) throw new ReferenceEditError(409, '条目已在其他窗口修改，请重新打开详情后再编辑')
         let order: unknown
@@ -101,11 +102,19 @@ export function createImageReferencesRouter({ galleryRepository, assetStorage, w
         const removed = [...new Set(image.referenceImages)].filter(name => !filenames.includes(name) && !protectedReferences.has(name) && !images.some(other => other.id !== image.id && other.referenceImages.includes(name)))
         // 逐张完成上传，任何失败都先等待当前上传结束，再回收本次文件。
         for (const file of files) await assetStorage.finalizeReferences([file.filename])
-        // 上传可能耗时；重新读取以保留期间发生的提示词、标签等修改。
+        const referenceHashes = await hashGalleryReferences(filenames, assetStorage)
         const latest = await galleryRepository.listImages(scope)
-        const index = latest.findIndex(item => item.id === image.id)
-        if (index < 0 || JSON.stringify(latest[index].referenceImages) !== JSON.stringify(base)) throw new ReferenceEditError(409, '条目已发生变化，请重新打开详情后再编辑')
-        const updated = { ...latest[index], referenceImages: filenames, ...(referenceNotes ? {referenceNotes} : {}), version: (latest[index].version || 0) + 1, updatedAt: new Date().toISOString() }
+        const index = latest.findIndex(item => item.id === image.id && isAvailableWork(item))
+        const current = latest[index]
+        if (!current || JSON.stringify(current.referenceImages) !== JSON.stringify(base) ||
+          JSON.stringify(current.referenceNotes) !== JSON.stringify(image.referenceNotes) ||
+          (body.expectedVersion !== undefined && Number(body.expectedVersion) !== (current.version ?? 0))) {
+          throw new ReferenceEditError(409, '条目已发生变化，请重新打开详情后再编辑')
+        }
+        const updated = {
+          ...current, referenceImages: filenames, referenceHashes,
+          ...(referenceNotes ? { referenceNotes } : {}), version: (current.version ?? 0) + 1, updatedAt: new Date().toISOString(),
+        }
         latest[index] = updated
         await galleryRepository.saveImages(latest, scope)
         keepFiles()

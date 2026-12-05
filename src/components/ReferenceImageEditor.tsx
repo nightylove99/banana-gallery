@@ -28,7 +28,6 @@ export function ReferenceImageEditor({ image, ref, onSaved, onPreview }: Props) 
   const [draft, setDraft] = useState<DraftReference[]>([])
   const [base, setBase] = useState<string[]>([])
   const [baseNotes, setBaseNotes] = useState<string[]>([])
-  const [baseVersion, setBaseVersion] = useState(0)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [dragging, setDragging] = useState(false)
@@ -59,7 +58,7 @@ export function ReferenceImageEditor({ image, ref, onSaved, onPreview }: Props) 
   }, [dirty])
 
   function start() {
-    setBase([...image.referenceImages]); setBaseNotes(image.referenceNotes || []); setBaseVersion(image.version || 0)
+    setBase([...image.referenceImages]); setBaseNotes(image.referenceNotes || [])
     setDraft(image.referenceImages.map((name, index) => ({ key: `old-${index}`, value: name, url: referenceAssetUrl(name), note: image.referenceNotes?.[index] })))
     setError('')
     setEditing(true)
@@ -68,11 +67,16 @@ export function ReferenceImageEditor({ image, ref, onSaved, onPreview }: Props) 
   async function save() {
     if (savingRef.current) return undefined
     if (!dirty) { cancel(); return image }
+    if (image.referenceImages.length !== base.length || image.referenceImages.some((name, index) =>
+      name !== base[index] || (image.referenceNotes?.[index] || '') !== (baseNotes[index] || ''))) {
+      setError('参考图已在其他窗口修改，请重新打开详情后再编辑')
+      return undefined
+    }
     savingRef.current = true
     setSaving(true)
     setError('')
     try {
-      const updated = await saveImageReferences(image.id, draft.map(item => item.value), base, draft.map(item => item.note || ''), baseVersion)
+      const updated = await saveImageReferences(image.id, draft.map(item => item.value), base, draft.map(item => item.note || ''), image.version ?? 0)
       onSaved?.(updated)
       cancel()
       toast.success('参考图片已更新')
@@ -141,7 +145,11 @@ export function ReferenceImageEditor({ image, ref, onSaved, onPreview }: Props) 
               draggedKey.current = null
             }}>
             <ReferenceImageThumbnail src={item.url} thumbnailSrc={typeof item.value === 'string' ? item.url + '?thumbnail=true' : undefined} index={index} onPreview={onPreview} />
-            {editing ? <input aria-label={`编辑参考图 ${index+1} 用途`} value={item.note || ''} maxLength={500} onChange={event => setDraft(items => items.map(ref => ref.key === item.key ? {...ref,note:event.target.value} : ref))} placeholder="用途备注" className="mt-1 w-full rounded bg-zinc-900 p-1 text-xs"/> : <ReferenceImageNote note={item.note} />}
+            {editing ? <input aria-label={`编辑参考图 ${index+1} 用途`} value={item.note || ''} maxLength={500} disabled={saving} onChange={event => {
+              if (savingRef.current) return
+              const note = event.currentTarget.value
+              setDraft(items => items.map(ref => ref.key === item.key ? { ...ref, note } : ref))
+            }} placeholder="用途备注" className="mt-1 w-full rounded bg-zinc-900 p-1 text-xs"/> : <ReferenceImageNote note={item.note} />}
             {editing && <div className="mt-1 space-y-0.5">
               <div className="flex justify-between">
                 <button type="button" className={buttonClass} aria-label={`替换参考图 ${index + 1}`} disabled={saving} onClick={() => { replaceKey.current = item.key; replaceInput.current?.click() }}>替换</button>

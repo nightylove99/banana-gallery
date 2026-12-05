@@ -444,3 +444,33 @@ it('keeps archive status and retry behind the Cloudflare Access session on the r
   expect(JSON.stringify(response.body)).not.toContain(target)
   await remote.post('/api/archive/retry').set('Cf-Access-Jwt-Assertion', 'valid').expect(202)
 })
+
+it('serializes batch trash with an archive already publishing its JPEG', async () => {
+  await initialize()
+  await makeApp()
+  const work = await manualSave('publication-race')
+  const filename = formatWorkJpegFilename(work)
+  const link = fs.link.bind(fs)
+  let entered!: () => void
+  const publishing = new Promise<void>(resolve => { entered = resolve })
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  vi.spyOn(fs, 'link').mockImplementation(async (source, destination) => {
+    if (destination === path.join(target, filename)) { entered(); await held }
+    return link(source, destination)
+  })
+  await app!.locals.startWorkArchive()
+  await publishing
+  const batch = localRequest().post('/api/organization/batch')
+    .send({targets:[{id:work.id,version:work.version ?? 0}],action:{type:'trash'}}).then(response => response)
+  try {
+    // Other gallery requests can proceed; trash cannot complete while publication holds its gate.
+    await localRequest().get('/api/trash').expect(200)
+    const completedWhilePublishing = await Promise.race([batch.then(() => true), new Promise<false>(resolve => setTimeout(() => resolve(false), 150))])
+    expect(completedWhilePublishing).toBe(false)
+  } finally {
+    release()
+    expect((await batch).body.results[0].ok).toBe(true)
+  }
+  expect((await localRequest().get('/api/trash')).body[0].id).toBe(work.id)
+})

@@ -94,6 +94,7 @@ import type {
 
 interface RefImage extends DraftReference {
   previewUrl: string
+  serverPreview?: 'ready' | 'missing'
 }
 
 interface ActionErrorBanner {
@@ -929,7 +930,10 @@ export default function GeneratePage() {
     if (generating || generatingClick.current) return
     if (receiptReadFailed) { toast.error('提交记录无法读取，已暂停新提交'); return }
     if (pendingSubmission || submissionFlight.current) { toast.error('请先核对上一次提交'); return }
-    if (refs.some(ref => ref.fileMissing && !ref.serverFilename)) { toast.error('有参考图文件未恢复，请重新添加或移除后再生成'); return }
+    const missing = refs.findIndex(ref => ref.serverPreview === 'missing' || (ref.fileMissing && !ref.serverFilename))
+    if (missing !== -1) { toast.error(`参考图 ${missing + 1} 文件缺失，请移除或重新添加后再生成`); return }
+    const checking = refs.findIndex(ref => ref.serverFilename && !ref.file && !ref.serverPreview)
+    if (checking !== -1) { toast.error(`正在检查参考图 ${checking + 1}，请稍候`); return }
     const promptSnapshot = prompt.trim()
     if (!promptSnapshot) {
       toast.error('请输入提示词')
@@ -1413,8 +1417,14 @@ export default function GeneratePage() {
               ) : null}
 
               <div className="flex flex-wrap items-start gap-3">
-                {refs.map((ref, i) => (
-                  <div
+                {refs.map((ref, i) => {
+                  const unavailable = ref.serverPreview === 'missing'
+                  const markServerPreview = (status: RefImage['serverPreview']) => {
+                    if (!ref.file && ref.serverFilename) setRefs(current => current.map(item =>
+                      item.id === ref.id && item.previewUrl === ref.previewUrl && item.serverPreview !== status
+                        ? { ...item, serverPreview: status } : item))
+                  }
+                  return <div
                     key={ref.id}
                     className={`group relative ${draggingRefId === ref.id ? 'opacity-50' : ''} ${
                       dragOverRefId === ref.id
@@ -1459,14 +1469,17 @@ export default function GeneratePage() {
                       onClick={() => {
                         // 拖动结束后的这次 click 不当作“看大图”；缺文件或没有预览地址时不弹。
                         if (Date.now() - lastRefDragEndRef.current < 200) return
-                        if (!ref.previewUrl) return
+                        if (!ref.previewUrl || unavailable) return
                         setLightbox({ src: ref.previewUrl, alt: `参考图 ${i + 1} 大图` })
                       }}
                       className="h-20 w-20 cursor-grab overflow-hidden rounded-lg border border-zinc-700 bg-zinc-900 active:cursor-grabbing"
                     >
-                      {ref.fileMissing && !ref.serverFilename ? <span role="alert" className="block p-2 text-xs text-amber-300">参考图文件未恢复，请重新添加</span> : <img
+                      {unavailable ? <span role="alert" className="block p-2 pt-4 text-xs text-amber-300">参考图 {i + 1} 已失效</span>
+                        : ref.fileMissing && !ref.serverFilename ? <span role="alert" className="block p-2 text-xs text-amber-300">参考图文件未恢复，请重新添加</span> : <img
                         src={ref.previewUrl}
                         alt={`参考图 ${i + 1}`}
+                        onLoad={() => markServerPreview('ready')}
+                        onError={() => markServerPreview('missing')}
                         draggable={false}
                         className="h-full w-full object-cover"
                       />}
@@ -1477,12 +1490,12 @@ export default function GeneratePage() {
                     <button
                       aria-label={`移除参考图 ${i + 1}`}
                       onClick={() => removeRef(ref.id)}
-                      className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-red-600 text-white md:opacity-0 md:group-hover:opacity-100 focus:opacity-100 transition-opacity"
+                      className={`absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-red-600 text-white ${unavailable ? '' : 'md:opacity-0 md:group-hover:opacity-100'} focus:opacity-100 transition-opacity`}
                     >
                       <X size={10} />
                     </button>
                   </div>
-                ))}
+                })}
 
                 {refs.length < maxReferenceImages && (
                   <button

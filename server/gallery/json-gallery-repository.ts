@@ -1,3 +1,4 @@
+import { pruneCollectionMembers } from './collections'
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
@@ -77,8 +78,11 @@ function writeIndex(file: string, serialized: string | Buffer): string | undefin
 function createSnapshot(raw: Record<string, unknown>, signature: string): Snapshot {
   const { images, writeSafe } = normalizeGalleryData(raw)
   const { gallery, tasks } = splitGenerationResources((raw.resources as ReadOnlyGalleryResources) || {})
-  const permissions = indexImageFiles(resourceFiles(gallery), images)
-  return { signature, raw, images, writeSafe, permissions, galleryResources: gallery, legacyTasks: tasks }
+  const galleryResources = writeSafe && Array.isArray(gallery.groups) && gallery.groups.length
+    ? { ...gallery, groups: pruneCollectionMembers(gallery.groups, new Set(images.map(image => image.id))) }
+    : gallery
+  const permissions = indexImageFiles(resourceFiles(galleryResources), images)
+  return { signature, raw, images, writeSafe, permissions, galleryResources, legacyTasks: tasks }
 }
 
 export class JsonGalleryRepository implements GalleryRepository {
@@ -121,17 +125,22 @@ export class JsonGalleryRepository implements GalleryRepository {
 
   async saveImages(images: GalleryImage[], scope?: GalleryScope, archive?: ArchiveRecord): Promise<void> {
     void scope
+    this.writeImages(images, {}, archive)
+  }
+
+  async saveImagesAndGroups(images: GalleryImage[], groups: ResultGroup[]): Promise<void> {
+    this.writeImages(images, { resources: { ...this.readOnlySnapshot().resources, groups } })
+  }
+
+  private writeImages(images: GalleryImage[], updates: Omit<GalleryData, 'images'>, archive?: ArchiveRecord): void {
     const records = (this.readMainIndex().raw.archiveRecords as ArchiveRecord[] | undefined) ?? []
     const next = records.length ? cancelRemovedArchives(records, images) : []
     const changed = next.some((record, index) => record !== records[index])
     this.writeData({
+      ...updates,
       images,
       ...(archive ? { archiveRecords: [...next, archive] } : changed ? { archiveRecords: next } : {}),
     })
-  }
-
-  async saveImagesAndGroups(images: GalleryImage[], groups: ResultGroup[]): Promise<void> {
-    this.writeData({ images, resources: { ...this.readOnlySnapshot().resources, groups } })
   }
 
   readArchiveSnapshot(): { records: readonly Readonly<ArchiveRecord>[]; images: readonly Readonly<GalleryImage>[] } {

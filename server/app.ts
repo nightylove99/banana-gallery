@@ -1,3 +1,4 @@
+import { pruneCollectionMembers } from './gallery/collections'
 import { WorkArchive } from './gallery/work-archive'
 import { isAvailableWork, withWorkCode, workCode } from './gallery/work-code'
 import { encodeWorkJpeg, formatWorkJpegFilename } from './gallery/work-download'
@@ -7,7 +8,7 @@ import {
 } from './gallery/png-intake.js'
 import { IMAGE_INPUT_LIMIT_MESSAGE, PNG_INPUT_MAX_BYTES } from '../src/lib/image-intake-policy.js'
 import { describeImageGenerationFailure } from './ai/generation-failure.ts'
-import { importCandidates, sha256 } from './gallery/import-duplicates'
+import { hashGalleryReferences, importCandidates, sha256 } from './gallery/import-duplicates'
 import { ReferenceUploadReceipts } from './gallery/reference-upload-receipts.js'
 import { boundReferenceUpload } from './gallery/reference-upload-intake.js'
 import { readObsidianAttachment } from './gallery/obsidian-import.js'
@@ -299,10 +300,14 @@ export function createApp({
     warmImageThumbnail(entry.filename)
   }
 
+  function withArchiveWrite<T>(operation: () => Promise<T>) {
+    return archive.withPublicationGate(() => writeCoordinator.run(operation))
+  }
+
   function archiveDeletion(route: string, handler: express.RequestHandler) {
     app.delete(route, async (req, res, next) => {
       if (!req.authSession) { res.status(401).json({ error: 'UNAUTHORIZED' }); return }
-      await archive.withPublicationGate(async () => writeCoordinator.run(() => handler(req, res, next)))
+      await withArchiveWrite(async () => handler(req, res, next))
     })
   }
 
@@ -896,7 +901,7 @@ export function createApp({
   app.use('/api/reference-library', createReferenceLibraryRouter({ repository: galleryRepository, storage: assetStorage, coordinator: writeCoordinator, canAccess: async (scope, kind, filename) => {
     return (kind === 'references' && referenceUploadReceipts.canClaim(scope, filename)) || await verifyAssetOwnership({ ...scope, ownerUserId: scope.ownerUserId || scope.userId }, kind, filename)
   } }))
-  app.use('/api', createOrganizationRouter(galleryRepository, writeCoordinator, assetStorage))
+  app.use('/api', createOrganizationRouter(galleryRepository, writeCoordinator, assetStorage, withArchiveWrite))
 
   async function computeGalleryState(images: readonly GalleryImage[]) {
     const versioned = await withThumbnailVersions(images)
@@ -1198,7 +1203,14 @@ export function createApp({
     if (!image) return res.json({ ok: true })
     if (!image.deletedAt) return res.status(409).json({ error: '请先将条目移入回收站' })
     const remainingImages = images.filter(item => item.id !== image.id)
-    const resourceReferences = resourceFiles(await galleryRepository.readResources?.(scope))
+    const resources = await galleryRepository.readResources?.(scope)
+    const resourceReferences = resourceFiles(resources)
+    const groups = resources?.groups || []
+    const cleanedGroups = pruneCollectionMembers(groups, new Set(remainingImages.map(item => item.id)), new Date().toISOString())
+    const groupsChanged = cleanedGroups.some((group, index) => group !== groups[index])
+    if (groupsChanged && !galleryRepository.saveImagesAndGroups) {
+      return res.status(503).json({ error: '当前存储不支持同时清理图库与收藏夹' })
+    }
     // 持久化不可恢复状态后才开始清文件；失败保留条目，让用户看到并重试清理。
     if (!image.purgePending) {
       await galleryRepository.saveImages(images.map(item => item.id === image.id ? { ...item, purgePending: true, version: (item.version ?? 0) + 1, updatedAt: new Date().toISOString() } : item), scope)
@@ -1209,7 +1221,8 @@ export function createApp({
     for (const filename of uniqueFilenames(image.referenceImages).filter(filename => !isReferenceFilenameReferenced(remainingImages, filename) && !resourceReferences.references.has(filename))) {
       await assetStorage.deleteReferences([filename])
     }
-    await galleryRepository.saveImages(remainingImages, scope)
+    if (groupsChanged) await galleryRepository.saveImagesAndGroups!(remainingImages, cleanedGroups, scope)
+    else await galleryRepository.saveImages(remainingImages, scope)
     res.json({ ok: true })
   })
 
@@ -1316,6 +1329,10 @@ export function createApp({
       return res.status(400).json({ error: `${invalidField} 必须是单个文本字段` })
     }
     const { prompt = '', tags: rawTags = '[]', createdAt } = body
+    const uploadRequestId: unknown = recipe ? undefined : body.uploadRequestId
+    if (uploadRequestId !== undefined && (typeof uploadRequestId !== 'string' || !/^[!-~]{1,128}$/.test(uploadRequestId))) {
+      return res.status(400).json({ error: '上传请求标识无效' })
+    }
     let tags: unknown
     try { tags = JSON.parse(rawTags) } catch { /* Invalid tags are rejected below. */ }
     if (!Array.isArray(tags) || !tags.every(tag => typeof tag === 'string')) {
@@ -1337,18 +1354,22 @@ export function createApp({
       width,
       height,
       assetType: recipe ? 'recipe' : 'work',
+      ...(uploadRequestId ? { uploadRequestId } : {}),
       ...metadata?.updates,
     }
 
-    await writeCoordinator.run(async () => {
+    const saved = await writeCoordinator.run(async () => {
       const images = await galleryRepository.listImages(scope)
+      const previous = uploadRequestId && images.find(image => image.uploadRequestId === uploadRequestId)
+      if (previous) return previous
       await assetStorage.finalizeImage(entry.filename)
       images.unshift(entry)
       await galleryRepository.saveImages(images, scope)
       keepFiles()
+      return entry
     })
-    warmImageThumbnail(entry.filename)
-    res.json(recipe ? publicRecipe(entry) : withWorkCode(entry))
+    if (saved === entry) warmImageThumbnail(saved.filename)
+    res.json(recipe ? publicRecipe(saved) : withWorkCode(saved))
   })
 
   postUpload(
@@ -1469,7 +1490,7 @@ export function createApp({
     return writeCoordinator.run(async () => {
       type ReferenceAppendEntry = GalleryImage & { referenceAppendReceipts?: string[] }
       const images: ReferenceAppendEntry[] = await galleryRepository.listImages(scope)
-      const index = images.findIndex(item => item.id === req.params.id)
+      const index = images.findIndex(item => item.id === req.params.id && isAvailableWork(item))
       if (index === -1) {
         return res.status(404).json({ error: 'Not found' })
       }
@@ -1485,10 +1506,15 @@ export function createApp({
       if (uploadedFiles.length === 0) return res.status(400).json({ error: 'No files' })
       if (prepared) throw prepared.error
       const filenames = uploadedFiles.map(file => file.filename)
-      const updated = { ...image, referenceImages: [...image.referenceImages, ...filenames] }
+      await assetStorage.finalizeReferences(filenames)
+      const referenceImages = [...image.referenceImages, ...filenames]
+      const updated = {
+        ...image, referenceImages, referenceHashes: await hashGalleryReferences(referenceImages, assetStorage),
+        ...(image.referenceNotes ? { referenceNotes: referenceImages.map((_, index) => image.referenceNotes?.[index] ?? '') } : {}),
+        version: (image.version ?? 0) + 1, updatedAt: new Date().toISOString(),
+      }
       images[index] = { ...images[index], ...updated }
       if (receipt) images[index].referenceAppendReceipts = [...referenceAppendReceipts, receipt]
-      await assetStorage.finalizeReferences(filenames)
       await galleryRepository.saveImages(images, scope)
       keepFiles()
       res.json(withWorkCode(updated))
@@ -1529,6 +1555,7 @@ export function createApp({
     type StagedEntry = GalleryImage & { contentHash: string }
     const staged: StagedFile[] = []
     const published = new Set<string>()
+    const missingImages: Array<{ line: number; prompt: string; imageFilename?: string }> = []
     const candidates = new Map<string, {
       prompt: string
       originalHash: string
@@ -1536,9 +1563,12 @@ export function createApp({
     }>()
 
     try {
-      for (const { prompt, imageFilename } of entries) {
-        const attachment = await readObsidianAttachment(root, imageFilename)
-        if (!attachment) continue
+      for (const { prompt, imageFilename, line } of entries) {
+        const attachment = imageFilename ? await readObsidianAttachment(root, imageFilename) : undefined
+        if (!attachment) {
+          missingImages.push({ line, prompt: prompt.slice(0, 100), imageFilename })
+          continue
+        }
         const { buffer, width, height, format } = attachment
         const originalHash = sha256(buffer)
         const importFingerprint = sha256(Buffer.from(JSON.stringify(['obsidian', note, prompt, originalHash])))
@@ -1600,7 +1630,8 @@ export function createApp({
       })
 
       for (const entry of importedImages) warmImageThumbnail(entry.filename)
-      res.json({ imported: importedImages.length, skipped: entries.length - importedImages.length, total: entries.length })
+      const skipped = entries.length - importedImages.length
+      res.json({ imported: importedImages.length, skipped, total: entries.length, duplicateSkipped: skipped - missingImages.length, missingImages })
     } finally {
       cleanupUploadedFiles(staged.filter(file => !published.has(file.filename)).map(file => file.path))
     }
@@ -2527,17 +2558,28 @@ function createInMemoryRateLimiter(options: {
 }
 
 function parseObsidianMarkdown(content: string) {
-  const results: Array<{ prompt: string; imageFilename: string }> = []
-  const re = /```[\s\S]*?\n([\s\S]*?)```\s*\n!\[\[([^\]]+)\]\]/g
-  let match: RegExpExecArray | null
-
-  while ((match = re.exec(content)) !== null) {
-    const prompt = match[1].trim()
-    const imageFilename = match[2].trim()
-    if (prompt && imageFilename) {
-      results.push({ prompt, imageFilename })
+  const results: Array<{ prompt: string; line: number; imageFilename?: string }> = []
+  const lines = content.split(/\r?\n/)
+  let open: { marker: string; start: number } | undefined
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
+    if (!open) {
+      const opener = /^ {0,3}(`{3,})([^`]*)$/.exec(line)
+      const tilde = /^ {0,3}(~{3,})(.*)$/.exec(line)
+      const fence = opener ?? tilde
+      if (fence) open = { marker: fence[1], start: index }
+      continue
     }
+    const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1]
+    if (!close?.startsWith(open.marker)) continue
+    if (open.marker.startsWith('`')) {
+      const prompt = lines.slice(open.start + 1, index).join('\n').trim()
+      let attachment = index + 1
+      while (attachment < lines.length && !lines[attachment].trim()) attachment++
+      const imageFilename = /^\s*!\[\[([^\]]+)\]\]/.exec(lines[attachment] ?? '')?.[1].trim() || undefined
+      if (prompt) results.push({ prompt, line: open.start + 1, imageFilename })
+    }
+    open = undefined
   }
-
   return results
 }

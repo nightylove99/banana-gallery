@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { FolderOpen, CheckCircle, AlertCircle, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { importMarkdown } from '@/api'
+import { importMarkdown, type MarkdownImportResult } from '@/api'
 
 interface MarkdownImportPanelProps {
   onImported?: () => void
@@ -26,7 +26,7 @@ export function MarkdownImportPanel({ onImported }: MarkdownImportPanelProps) {
   const [mdPath, setMdPath] = useState(() => readStoredValue(STORAGE_KEYS.markdownPath))
   const [vaultPath, setVaultPath] = useState(() => readStoredValue(STORAGE_KEYS.vaultPath))
   const [loading, setLoading] = useState(false)
-  const [result, setResult] = useState<{ imported: number; skipped: number; total: number } | null>(null)
+  const [result, setResult] = useState<MarkdownImportResult | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const canImport = useMemo(
@@ -42,7 +42,7 @@ export function MarkdownImportPanel({ onImported }: MarkdownImportPanelProps) {
     try {
       const response = await importMarkdown(mdPath.trim(), vaultPath.trim())
       setResult(response)
-      onImported?.()
+      if (response.imported > 0) onImported?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : '导入失败，请检查路径是否正确')
     } finally {
@@ -106,9 +106,17 @@ export function MarkdownImportPanel({ onImported }: MarkdownImportPanelProps) {
             <div className="text-sm text-emerald-300">
               <p className="font-medium">配方导入完成</p>
               <p>
-                成功导入 <strong>{result.imported}</strong> 个配方，跳过 <strong>{result.skipped}</strong>{' '}
-                条，共解析 <strong>{result.total}</strong> 条。
+                共解析 {result.total} 条，导入 {result.imported} 条，已存在（重复跳过）{result.duplicateSkipped} 条，
+                缺少对应图片（无法导入）{result.missingImages.length} 条。
               </p>
+              {result.missingImages.length > 0 && <details open className="mt-2 text-amber-200">
+                <summary className="cursor-pointer">需要补图的条目</summary>
+                <ul className="mt-1 max-h-48 list-disc space-y-1 overflow-y-auto break-words pl-5">
+                  {result.missingImages.map(({ line, prompt, imageFilename }) => (
+                    <li key={line}>第 {line} 行：{prompt}（{imageFilename ? `附件不可用：${imageFilename}` : '未附图片'}）</li>
+                  ))}
+                </ul>
+              </details>}
             </div>
           </div>
         )}

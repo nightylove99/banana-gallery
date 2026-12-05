@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { IDBObjectStore } from 'fake-indexeddb'
 import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom'
@@ -443,4 +443,17 @@ it('migrates legacy metadata, keeps referenced Blobs, then reclaims them on dele
   expect(await keys()).toEqual([kept])
   await deleteGenerationDraft(scope, 'draft', 0)
   expect(await keys()).toEqual([])
+})
+
+it('marks a restored server reference as missing when its preview fails, and removes it in one click', async () => {
+  mockSession()('missing-reference')
+  await saveGenerationDraft(JSON.stringify(['owner','missing-reference']), {
+    id:'lost',updatedAt:'2026-09-11',prompt:'旧草稿',selectedModelKey:'seedream:doubao-seedream-5-5-261028',
+    aspectRatio:'1:1',imageSize:'2K',quality:'high',refs:[{id:'ref',serverFilename:'gone.png'}],
+  })
+  mount()
+  fireEvent.error(await screen.findByAltText('参考图 1'))
+  expect(await screen.findByText('参考图 1 已失效')).toBeTruthy()
+  await userEvent.click(screen.getByRole('button',{name:'移除参考图 1'}))
+  expect(screen.queryByText('参考图 1 已失效')).toBeNull()
 })

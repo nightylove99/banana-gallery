@@ -131,3 +131,24 @@ it('rejects an array-shaped version field rather than coercing it to a scalar', 
   expect(response.body.error).toContain('expectedVersion')
   expect(fs.readdirSync(referencesDir).sort()).toEqual(['a.png', 'b.png'])
 })
+
+it.each([{deletedAt:'2026-01-01'}, {purgePending:true}])('does not append to an unavailable entry (%j)', async unavailable => {
+  const {app,repo,image,referencesDir} = setup()
+  await repo.saveImages([{...image,...unavailable}])
+  await request(app).post('/api/images/one/references').attach('references',png,'new.png').expect(404)
+  expect(fs.readdirSync(referencesDir).sort()).toEqual(['a.png','b.png'])
+})
+
+it('versions append and keeps the ordered hashes synchronized through reordering and removal', async () => {
+  const {app,repo,image,edit,referencesDir} = setup()
+  const { createHash } = await import('node:crypto')
+  const hashes = (names: string[]) => names.map(name => createHash('sha256').update(fs.readFileSync(path.join(referencesDir,name))).digest('hex'))
+  const different = await sharp(png).negate().png().toBuffer()
+  await repo.saveImages([{...image,version:2,referenceHashes:['outdated']}])
+  const {body:appended} = await request(app).post('/api/images/one/references').attach('references',different,'new.png').expect(200)
+  expect(appended).toMatchObject({version:3,updatedAt:expect.any(String),referenceHashes:hashes(appended.referenceImages)})
+  const reversed = [appended.referenceImages[2],appended.referenceImages[0]]
+  const {body:updated} = await edit(reversed.map(filename => ({filename})),appended.referenceImages).expect(200)
+  expect(updated).toMatchObject({version:4,referenceHashes:hashes(reversed)})
+  expect((await edit([],reversed).expect(200)).body.referenceHashes).toEqual([])
+})

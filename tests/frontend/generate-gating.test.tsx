@@ -316,6 +316,7 @@ it('lets a draft with intact references detach its missing history and resubmit'
  const {user}=await renderPage()
  await user.click(screen.getByRole('button',{name:'任务记录'}))
  await user.click(await screen.findByRole('button',{name:'另开草稿',exact:true}))
+ for (const index of [1, 2]) fireEvent.load(await screen.findByAltText(`参考图 ${index}`))
  await user.click(screen.getByRole('button',{name:'提交生成'}))
  expect(generateImageMock.mock.calls[0][0].sourceTaskId).toBe('purged-parent')
  await user.click(await screen.findByRole('button',{name:'解除来源绑定并提交'}))
@@ -324,6 +325,23 @@ it('lets a draft with intact references detach its missing history and resubmit'
  expect(second.sourceTaskId).toBeUndefined()
  expect(second.prompt).toBe(first.prompt)
  expect(second.referenceFilenames).toEqual(job.input.referenceFilenames)
+})
+
+it('blocks submission for a missing server reference and can submit after removing that image', async () => {
+ const job = historyJob()
+ historyTasks.push(job)
+ generateImageMock.mockResolvedValueOnce(job.result)
+ const {user} = await renderPage()
+ await user.click(screen.getByRole('button',{name:'任务记录'}))
+ await user.click(await screen.findByRole('button',{name:'另开草稿',exact:true}))
+ fireEvent.load(await screen.findByAltText('参考图 1'))
+ fireEvent.error(await screen.findByAltText('参考图 2'))
+ await user.click(screen.getByRole('button',{name:'提交生成'}))
+ expect(generateImageMock).not.toHaveBeenCalled()
+ expect(screen.getByText('参考图 2 已失效')).toBeTruthy()
+ await user.click(screen.getByRole('button',{name:'移除参考图 2'}))
+ await user.click(screen.getByRole('button',{name:'提交生成'}))
+ expect(generateImageMock).toHaveBeenCalledWith(expect.objectContaining({referenceFilenames:['ref-one.png']}))
 })
 
 it('补存旧历史结果使用该任务快照和实际生成参数，不使用当前编辑内容',async()=>{

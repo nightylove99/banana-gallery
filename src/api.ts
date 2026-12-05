@@ -229,17 +229,20 @@ export async function uploadImage(data: {
   image: File
   prompt: string
   tags?: string[]
+  uploadRequestId?: string
 }) {
   const form = new FormData()
   form.append('image', data.image)
   form.append('prompt', data.prompt)
   form.append('tags', JSON.stringify(data.tags ?? []))
+  if (data.uploadRequestId) form.append('uploadRequestId', data.uploadRequestId)
   return requestApiJson<GalleryImage>(`${BASE}/images`, '上传图片失败', { method: 'POST', body: form }, 60_000)
 }
 
-export async function uploadReferences(imageId: string, files: File[], signal?: AbortSignal) {
+export async function uploadReferences(imageId: string, files: File[], signal?: AbortSignal, idempotencyKey?: string) {
   const form = new FormData()
   files.forEach((f) => form.append('references', f))
+  if (idempotencyKey) form.append('idempotencyKey', idempotencyKey)
   return requestApiJson<GalleryImage>(`${BASE}/images/${imageId}/references`, '上传参考图失败', {
     method: 'POST',
     body: form, signal,
@@ -313,8 +316,16 @@ export async function checkAppUpdate() {
   return res.json() as Promise<UpdateCheckResult>
 }
 
+export interface MarkdownImportResult {
+  imported: number
+  skipped: number
+  total: number
+  duplicateSkipped: number
+  missingImages: Array<{line: number; prompt: string; imageFilename?: string}>
+}
+
 export async function importMarkdown(markdownPath: string, vaultImagesPath: string) {
-  return requestApiJson<{ imported: number; skipped: number; total: number }>(`${BASE}/import`, '导入 Markdown 失败', {
+  return requestApiJson<MarkdownImportResult>(`${BASE}/import`, '导入 Markdown 失败', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ markdownPath, vaultImagesPath }),

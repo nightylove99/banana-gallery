@@ -53,7 +53,9 @@ it('reads a split legacy snapshot as one gallery and merges duplicates without l
  })
  fs.writeFileSync(dataFile,JSON.stringify(raw))
  const before=fs.readFileSync(dataFile,'utf8')
- expect((await request(app).get('/api/groups')).body).toEqual(groups)
+ const {bestId, ...recipeFolder} = groups[1]
+ void bestId
+ expect((await request(app).get('/api/groups')).body).toEqual([groups[0], {...recipeFolder,imageIds:['0']}, groups[2]])
  expect((await request(app).get('/api/images?group=mixed')).body.map((image:{id:string})=>image.id)).toEqual(['0','1'])
  expect((await request(app).get('/api/gallery/stats?group=mixed')).body.total).toBe(2)
  const images=(await request(app).get('/api/images')).body
@@ -85,7 +87,7 @@ it('reads a split legacy snapshot as one gallery and merges duplicates without l
  expect(fs.readFileSync(path.join(path.dirname(dataFile),'images','a.png'),'utf8')).toBe('fixture bytes')
  await request(app).post('/api/trash/0/restore').send({expectedVersion:trash[0].version}).expect(200)
  expect((await request(app).get('/api/images/0')).body).toMatchObject({workCode:copy.workCode,title:'Copy title'})
- expect((await request(app).get('/api/groups')).body[1].imageIds).toEqual(['0','missing','1'])
+ expect((await request(app).get('/api/groups')).body[1].imageIds).toEqual(['0','1'])
 })
 
 it('allows any active entry in a legacy typed collection without changing unrelated resources',async()=>{
@@ -121,4 +123,42 @@ it('rejects stale and incompatible merges and leaves edited copies untouched', a
  await api.post(mergeRoute).send({keepId:'1',mergeIds:['0'],expectedVersions:{'0':0,'1':0}}).expect(200)
  expect((await api.get('/api/images/1')).body.prompt).toBe('same prompt')
  expect((await api.get('/api/trash')).body[0].prompt).toBe('A different prompt')
+})
+
+it.each([true, false])('recovers a collection slot after removing a member (legacy orphan: %s)', async legacy => {
+ const members = Array.from({length: 500}, (_, index) => String(index))
+ const {app,dataFile} = fixture({groups:[{...legacyGroup('full',members),bestId:'0'}]})
+ const raw = JSON.parse(fs.readFileSync(dataFile,'utf8'))
+ raw.images = Array.from({length: 501}, (_, index) => ({...raw.images[0],id:String(index)}))
+ if (legacy) raw.images.shift()
+ fs.writeFileSync(dataFile,JSON.stringify(raw))
+ const api = request(app)
+ if (!legacy) {
+  await api.delete('/api/images/0').expect(200)
+  expect((await api.get('/api/groups')).body[0].imageIds).toHaveLength(500)
+  await api.delete('/api/trash/0').send({confirm:true}).expect(200)
+  expect(JSON.parse(fs.readFileSync(dataFile,'utf8')).resources.groups[0].imageIds).toHaveLength(499)
+ }
+ const {body:[group]} = await api.get('/api/groups').expect(200)
+ expect(group.imageIds).toEqual(members.slice(1))
+ expect(group.coverId).toBeUndefined()
+ expect(group.bestId).toBeUndefined()
+ // Even a legacy client submitting its stale, unfiltered membership can save.
+ const added = await api.patch('/api/groups/full').send({expectedVersion:group.version,imageIds:[...members,'500']}).expect(200)
+ expect(added.body.imageIds).toEqual([...members.slice(1),'500'])
+})
+
+it('ignores absent legacy member and cover IDs on collection writes without admitting new trashed members', async () => {
+ const {app} = fixture({groups:[legacyGroup('legacy',['missing','0'])]})
+ const api = request(app)
+ const {body:group} = await api.patch('/api/groups/legacy')
+  .send({expectedVersion:2,name:'renamed',coverId:'missing',bestId:'missing'}).expect(200)
+ expect(group.imageIds).toEqual(['0'])
+ expect(group.coverId).toBeUndefined()
+ expect(group.bestId).toBeUndefined()
+ const missing = Array.from({length:500},(_, index) => `orphan-${index}`)
+ const created = await api.post('/api/groups').send({name:'old selection',imageIds:[...missing,'0']}).expect(201)
+ expect(created.body.imageIds).toEqual(['0'])
+ await api.delete('/api/images/1').expect(200)
+ await api.post('/api/groups').send({name:'new',imageIds:['1']}).expect(404)
 })

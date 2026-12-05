@@ -151,7 +151,8 @@ it('skips Markdown attachments outside the chosen real directory, non-files and 
     entry('allowed', 'internal.png'),
   ].join('\n'))
   const result = await request(app).post('/api/import').send({ markdownPath, vaultImagesPath }).expect(200)
-  expect(result.body).toEqual({ imported: 1, skipped: 5, total: 6 })
+  expect(result.body).toMatchObject({ imported: 1, skipped: 5, total: 6, duplicateSkipped: 0 })
+  expect(result.body.missingImages).toHaveLength(5)
   expect((await request(app).get('/api/images')).body.map((image: { prompt: string }) => image.prompt)).toEqual(['allowed'])
   expect(await fs.readdir(imagesDir)).toHaveLength(1)
 })
@@ -170,15 +171,15 @@ it('deduplicates Markdown by canonical note, full prompt and image bytes across 
     entry(prefix + 'first', 'b.png'), entry(prefix + 'first', 'a-copy.png'),
   ].join('\n'))
   const send = (note: string) => request(app).post('/api/import').send({ markdownPath: note, vaultImagesPath: root }).expect(200)
-  expect((await send(markdownPath)).body).toEqual({ imported: 3, skipped: 1, total: 4 })
+  expect((await send(markdownPath)).body).toEqual({ imported: 3, skipped: 1, total: 4, duplicateSkipped: 1, missingImages: [] })
   const alias = path.join(root, 'note-alias.md')
   await fs.symlink(markdownPath, alias)
-  expect((await send(alias)).body).toEqual({ imported: 0, skipped: 4, total: 4 })
+  expect((await send(alias)).body).toEqual({ imported: 0, skipped: 4, total: 4, duplicateSkipped: 4, missingImages: [] })
   const otherDir = path.join(root, 'other')
   await fs.mkdir(otherDir)
   const sameBasename = path.join(otherDir, 'recipes.md')
   await fs.writeFile(sameBasename, entry(prefix + 'first', 'a.png'))
-  expect((await send(sameBasename)).body).toEqual({ imported: 1, skipped: 0, total: 1 })
+  expect((await send(sameBasename)).body).toEqual({ imported: 1, skipped: 0, total: 1, duplicateSkipped: 0, missingImages: [] })
   expect(await fs.readdir(imagesDir)).toHaveLength(4)
 })
 
@@ -273,4 +274,26 @@ it('validates a replacement reference before locking and still checks the edit v
   } finally {
     open.mockRestore()
   }
+})
+
+it('returns the same ordinary upload across concurrent retries and a restart', async () => {
+  const {app,appOptions,imagesDir} = await fixture()
+  const png = await makeImage('blue').png().toBuffer()
+  const send = (server: typeof app) => request(server).post('/api/images').field('uploadRequestId','upload-1').attach('image',png,'main.png').expect(200)
+  const [first,retry] = await Promise.all([send(app),send(app)])
+  expect(retry.body.id).toBe(first.body.id)
+  expect((await send(createApp(appOptions))).body.id).toBe(first.body.id)
+  expect(await fs.readdir(imagesDir)).toEqual([first.body.filename])
+})
+
+it('never spans an unpaired fence and reports which prompts need images', async () => {
+  const {app,root} = await fixture()
+  await makeImage('blue').png().toFile(path.join(root,'ok.png'))
+  const note = path.join(root,'prompts.md')
+  await fs.writeFile(note, '```text\nUnpaired prompt\n```\n\n' + entry('Good prompt','ok.png') + entry('Broken link','missing.png') + entry('Good prompt','ok.png'))
+  const response = await request(app).post('/api/import').send({markdownPath:note,vaultImagesPath:root}).expect(200)
+  expect((await request(app).get('/api/images')).body.map((image:{prompt:string}) => image.prompt)).toEqual(['Good prompt'])
+  expect(response.body).toMatchObject({ imported:1, skipped:3, total:4, duplicateSkipped:1, missingImages:[
+    {line:1,prompt:'Unpaired prompt'}, {line:9,prompt:'Broken link',imageFilename:'missing.png'},
+  ] })
 })
