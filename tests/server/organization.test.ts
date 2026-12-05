@@ -125,6 +125,32 @@ it('rejects stale and incompatible merges and leaves edited copies untouched', a
  expect((await api.get('/api/trash')).body[0].prompt).toBe('A different prompt')
 })
 
+it('merges multiple duplicate groups atomically in a single batch request', async () => {
+ const {app,dataFile} = fixture({groups:[legacyGroup('folder',['0','3'])]})
+ const raw = JSON.parse(fs.readFileSync(dataFile,'utf8'))
+ raw.images = [
+  {...raw.images[0],id:'0',filename:'a.png',prompt:'same a'},
+  {...raw.images[1],id:'1',filename:'a.png',prompt:'same a'},
+  {...raw.images[0],id:'2',filename:'b.png',prompt:'same b'},
+  {...raw.images[1],id:'3',filename:'b.png',prompt:'same b'},
+ ]
+ fs.writeFileSync(dataFile,JSON.stringify(raw))
+ const saveSpy = vi.spyOn(JsonGalleryRepository.prototype,'saveImagesAndGroups')
+ try {
+  const res = await request(app).post('/api/gallery/duplicate-pairs/merge').send({
+   merges: [
+    {keepId:'1',mergeIds:['0'],onlyIdentical:true,expectedVersions:{'0':0,'1':0}},
+    {keepId:'2',mergeIds:['3'],onlyIdentical:true,expectedVersions:{'2':0,'3':0}},
+   ],
+  }).expect(200)
+  expect(res.body).toEqual({mergedIds:['0','3'],mergedCount:2,groupCount:2})
+  expect(saveSpy).toHaveBeenCalledTimes(1)
+ } finally { saveSpy.mockRestore() }
+ expect((await request(app).get('/api/trash')).body.map((item:{id:string})=>item.id).sort()).toEqual(['0','3'])
+ expect((await request(app).get('/api/images?group=folder')).body.map((image:{id:string})=>image.id).sort()).toEqual(['1','2'])
+ expect((await request(app).get('/api/groups')).body[0].imageIds.sort()).toEqual(['0','1','2','3'])
+})
+
 it.each([true, false])('recovers a collection slot after removing a member (legacy orphan: %s)', async legacy => {
  const members = Array.from({length: 500}, (_, index) => String(index))
  const {app,dataFile} = fixture({groups:[{...legacyGroup('full',members),bestId:'0'}]})

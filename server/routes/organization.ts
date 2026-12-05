@@ -83,33 +83,62 @@ export function createOrganizationRouter(repository:GalleryRepository,coordinato
  })
  router.post('/gallery/duplicate-pairs/merge', async (req,res) => withArchiveWrite(async () => {
   if (!repository.saveImagesAndGroups) return res.status(503).json({error:'当前存储不支持原子合并'})
-  const {keepId,mergeIds,expectedVersions,onlyIdentical} = req.body || {}
-  if (typeof keepId !== 'string' || !keepId || !Array.isArray(mergeIds) || !mergeIds.length ||
-      mergeIds.some(id => typeof id !== 'string' || !id || id === keepId) || new Set(mergeIds).size !== mergeIds.length ||
-      (onlyIdentical !== undefined && typeof onlyIdentical !== 'boolean')) {
-   return res.status(400).json({error:'请选择一个保留条目与不同的副本'})
+  const body = req.body || {}
+  const batch = Array.isArray(body.merges)
+  const items = batch ? body.merges : [body]
+  if (!items.length) return res.status(400).json({error:'请选择一个保留条目与不同的副本'})
+  for (const item of items) {
+   const {keepId,mergeIds,onlyIdentical} = item || {}
+   if (typeof keepId !== 'string' || !keepId || !Array.isArray(mergeIds) || !mergeIds.length ||
+       mergeIds.some(id => typeof id !== 'string' || !id || id === keepId) || new Set(mergeIds).size !== mergeIds.length ||
+       (onlyIdentical !== undefined && typeof onlyIdentical !== 'boolean')) {
+    return res.status(400).json({error:'请选择一个保留条目与不同的副本'})
+   }
   }
   const galleryScope = scope(req)
   const images = await repository.listImages(galleryScope)
   const byId = new Map(images.filter(isAvailableWork).map(image => [image.id,image]))
-  const keep = byId.get(keepId)
-  const copies = (mergeIds as string[]).flatMap(id => byId.get(id) || [])
-  if (!keep || copies.length !== mergeIds.length || copies.some(copy => copy.filename !== keep.filename)) {
-   return res.status(409).json({error:'条目已变化或不共享同一原图，请刷新后重试'})
-  }
-  if (expectedVersions !== undefined && [keep,...copies].some(image => expectedVersions?.[image.id] !== (image.version ?? 0))) {
-   return res.status(409).json({error:'副本已编辑，请重新预览后再合并'})
-  }
   const now = new Date().toISOString()
-  const merged = mergeDuplicateEntries(keep,copies,now,onlyIdentical)
-  if (!merged) return res.status(409).json({error:'提示词或参考图已不同，请重新预览后再合并'})
   const resources = await repository.readResources?.(galleryScope)
-  const copyIds = new Set<string>(mergeIds)
-  const groups = carryCollectionMembership(resources?.groups || [],keep.id,copyIds,now)
-  const nextImages = images.map(image => image.id === keep.id ? merged : copyIds.has(image.id)
-   ? {...image,deletedAt:now,updatedAt:now,version:(image.version ?? 0)+1} : image)
+  let groups = resources?.groups || []
+  const touched = new Set<string>()
+  const mergedById = new Map<string, GalleryImage>()
+  const allCopyIds = new Set<string>()
+  const allMergedIds: string[] = []
+  let lastMerged: GalleryImage | undefined
+  for (const item of items) {
+   const {keepId,mergeIds,expectedVersions,onlyIdentical} = item as {
+    keepId: string; mergeIds: string[]; expectedVersions?: Record<string, number>; onlyIdentical?: boolean
+   }
+   if (touched.has(keepId) || mergeIds.some(id => touched.has(id))) {
+    return res.status(400).json({error:'批量合并包含重复条目'})
+   }
+   const keep = byId.get(keepId)
+   const copies = mergeIds.flatMap(id => byId.get(id) || [])
+   if (!keep || copies.length !== mergeIds.length || copies.some(copy => copy.filename !== keep.filename)) {
+    return res.status(409).json({error:'条目已变化或不共享同一原图，请刷新后重试'})
+   }
+   if (expectedVersions !== undefined && [keep,...copies].some(image => expectedVersions?.[image.id] !== (image.version ?? 0))) {
+    return res.status(409).json({error:'副本已编辑，请重新预览后再合并'})
+   }
+   const merged = mergeDuplicateEntries(keep,copies,now,onlyIdentical)
+   if (!merged) return res.status(409).json({error:'提示词或参考图已不同，请重新预览后再合并'})
+   touched.add(keep.id)
+   const copyIds = new Set<string>(mergeIds)
+   for (const id of mergeIds) { touched.add(id); allCopyIds.add(id); allMergedIds.push(id) }
+   mergedById.set(keep.id, merged)
+   lastMerged = merged
+   groups = carryCollectionMembership(groups,keep.id,copyIds,now)
+  }
+  const nextImages = images.map(image => {
+   const updated = mergedById.get(image.id)
+   if (updated) return updated
+   if (allCopyIds.has(image.id)) return {...image,deletedAt:now,updatedAt:now,version:(image.version ?? 0)+1}
+   return image
+  })
   await repository.saveImagesAndGroups(nextImages,groups,galleryScope)
-  res.json({image:withWorkCode(merged),mergedIds:mergeIds})
+  if (batch) return res.json({mergedIds:allMergedIds,mergedCount:allMergedIds.length,groupCount:items.length})
+  res.json({image:withWorkCode(lastMerged!),mergedIds:allMergedIds})
  }))
  router.post('/groups',async(req,res)=>coordinator.run(async()=>{
   if(!repository.readResources||!repository.saveResources)return res.status(503).json({error:'当前存储不支持收藏夹'})

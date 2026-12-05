@@ -38,14 +38,20 @@ export function DuplicateGallerySection({ onMerged }: { onMerged: () => void }) 
     setMessage('')
     let merged = 0
     try {
-      for (const group of selected) {
+      const payloads = selected.map(group => {
         const keepId = identicalOnly ? group.keepId : choices[group.filename] || group.keepId
         const mergeIds = group.entries.filter(entry => entry.id !== keepId).map(entry => entry.id)
-        await preferenceRequest('/gallery/duplicate-pairs/merge', 'POST', {
+        return {
           keepId, mergeIds, onlyIdentical: identicalOnly,
           expectedVersions: Object.fromEntries(group.entries.map(entry => [entry.id, entry.version])),
-        })
-        merged += mergeIds.length
+        }
+      })
+      if (payloads.length === 1) {
+        await preferenceRequest('/gallery/duplicate-pairs/merge', 'POST', payloads[0])
+        merged = payloads[0].mergeIds.length
+      } else {
+        const result = await preferenceRequest<{ mergedCount?: number }>('/gallery/duplicate-pairs/merge', 'POST', { merges: payloads })
+        merged = result.mergedCount ?? payloads.reduce((sum, item) => sum + item.mergeIds.length, 0)
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : '合并失败')
@@ -73,7 +79,7 @@ export function DuplicateGallerySection({ onMerged }: { onMerged: () => void }) 
       {message && <p role="status" className="text-emerald-300">{message}</p>}
       {identical.length > 0 && (
         <button type="button" className={button} disabled={busy} onClick={() => void merge(identical, true)}>
-          一键合并内容完全一致的副本（{identical.length} 组）
+          {busy ? '正在合并重复副本…' : `一键合并内容完全一致的副本（${identical.length} 组）`}
         </button>
       )}
       {groups?.map(group => (
