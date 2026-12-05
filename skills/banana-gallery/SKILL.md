@@ -35,9 +35,13 @@ Use the `id` returned by `generate` as `TASK_ID`. Demo stores a local placeholde
 2. Read the saved prompt and frozen generation input with `inspect "#WORKCODE" --no-download`, or omit `--no-download` to review the image and references. Quote the code to preserve the `#` in shell commands.
 3. Submit an intentional new iteration with `iterate --from "#WORKCODE" --key PROJECT-SCENE-v2 --prompt-file revised.txt`. This reuses the frozen model and ordered references unless overridden. If no unambiguous frozen input exists, use `generate` with explicit inputs instead. Save a reusable result with `save-recipe --from "#WORKCODE" --title "Reusable recipe"`.
 
+`inspect` and `wait` downloads do not overwrite existing files; use the actual `imagePath` or `references[].path` returned by the CLI, since filenames may gain a numeric suffix.
+
 ## External reference collections
 
 Select only the image files needed from the external project. Paths are on the **CLI machine**; the CLI uploads bytes, not server-side paths. For a single image use `generate --key PROJECT-LOOK-v1 --prompt-file prompt.txt --provider PROVIDER --model MODEL --reference "references/coat.png"`. Ensure the model supports the number of references.
+
+Use decodable raster files with the correct format for their extension; the server verifies the uploaded bytes and returns the filenames to use for subsequent requests.
 
 For combinations, adapt [batch-matrix.json](examples/batch-matrix.json). Its two prompts × two reference groups submit **four tasks**, not two. Confirm the count, model, and expected cost before running a batch. Use a state path that survives the session:
 

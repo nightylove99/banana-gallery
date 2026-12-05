@@ -381,6 +381,39 @@ class GalleryClientTest(unittest.TestCase):
             self.assertEqual(previous.read_bytes(), b"previous")
             self.assertEqual({path.resolve() for path in out.iterdir()}, {Path(result), previous.resolve()})
 
+    def test_separate_cli_processes_report_distinct_downloads_without_overwriting(self):
+        out = self.root.resolve() / "out"
+        out.mkdir()
+        (out / "work.png").write_bytes(b"local edits")
+        (out / "work-1.png").write_bytes(b"other local edits")
+        downloads = threading.Barrier(2, timeout=5)
+
+        def api(method, path, body):
+            if path.endswith("/context"):
+                return reply({"id": "work", "imageUrl": "/api/assets/images/work.png"})
+            if path == "/api/assets/images/work.png":
+                downloads.wait()
+            return self.api(method, path, body)
+
+        with mock_server(api) as url:
+            command = [sys.executable, str(ROOT / "scripts/banana-gallery.py"),
+                       "--api-base", url, "--token", "", "--no-start"]
+            with subprocess.Popen(command + ["inspect", "#WORK", "--output-dir", str(out)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as inspect:
+                waited = subprocess.run(command + ["wait", "task-1", "--output-dir", str(out)],
+                                        capture_output=True, text=True, timeout=10)
+                inspected, error = inspect.communicate(timeout=10)
+                self.assertEqual(inspect.returncode, 0, error + inspected)
+            self.assertEqual(waited.returncode, 0, waited.stderr + waited.stdout)
+
+        paths = {Path(json.loads(result)["imagePath"]) for result in (inspected, waited.stdout)}
+        self.assertEqual(paths, {out / "work-2.png", out / "work-3.png"})
+        for path in paths:
+            self.assertEqual(path.read_bytes(), b"image bytes")
+        self.assertEqual((out / "work.png").read_bytes(), b"local edits")
+        self.assertEqual((out / "work-1.png").read_bytes(), b"other local edits")
+        self.assertEqual(set(out.iterdir()), paths | {out / "work.png", out / "work-1.png"})
+
     def test_failure_precedence(self):
         self.assertEqual(classify_failure({"status": "uncertain", "workSaveError": "disk",
                                           "failure": {"category": "blocked"}})["category"], "uncertain")

@@ -89,6 +89,21 @@ it('keeps zero-config local web and v1 access', async () => {
   await api.delete('/api/images/work').expect(200)
 })
 
+it('validates the actual raster and sanitizes filenames on authenticated agent uploads', async () => {
+  const { api } = fixture('cloudflare_access')
+  const auth = { Authorization: `Bearer ${token}` }
+  const upload = () => api.post('/api/v1/references/upload').set(auth)
+  for (const [bytes, contentType] of [
+    [Buffer.from('not an image'), 'image/png'],
+    [Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'), 'image/png'],
+    [png, 'image/jpeg'],
+  ] as const) {
+    await upload().attach('references', bytes, { filename: 'ref.png', contentType }).expect(400)
+  }
+  const result = await upload().attach('references', png, { filename: 'reference.html', contentType: 'image/png' }).expect(200)
+  expect(result.body.filenames).toEqual([expect.stringMatching(/^ref_[a-z0-9-]+\.png$/)])
+})
+
 it('serves public v1 works, recipes, references and shared task receipts', async () => {
   const { api } = fixture('cloudflare_access')
   const auth = { Authorization: `Bearer ${token}` }

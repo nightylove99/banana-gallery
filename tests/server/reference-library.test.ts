@@ -19,6 +19,15 @@ it('adds owned main images and references, suggests/reuses identical bytes, and 
  expect(fs.existsSync(path.join(root,'references',a.body.asset.versions[0].filename))).toBe(true)
  expect((await request(app).post('/api/reference-library/assets').send({kind:'images',filename:'foreign.png',name:'no'})).status).toBe(404)
 })
+
+it('does not add a legacy raster with a missing end marker to the reference library', async () => {
+ const {app,root}=await fixture()
+ const source=path.join(root,'images','original.png')
+ fs.writeFileSync(source,fs.readFileSync(source).subarray(0,-1))
+ await request(app).post('/api/reference-library/assets').send({kind:'images',filename:'original.png',name:'broken'}).expect(400)
+ expect(fs.readdirSync(path.join(root,'references'))).toEqual(['existing.png'])
+})
+
 it('freezes ordered combination versions through asset replacement, trash and backup',async()=>{
  const {app,root}=await fixture();const asset=(await request(app).post('/api/reference-library/assets').send({kind:'references',filename:'existing.png',name:'图'})).body.asset
  const items=[{assetId:asset.id,versionId:asset.currentVersionId,note:'先用作姿势'},{assetId:asset.id,versionId:asset.currentVersionId,note:'再用作风格'}]

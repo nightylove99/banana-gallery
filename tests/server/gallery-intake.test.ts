@@ -32,6 +32,80 @@ async function fixture() {
 const makeImage = (background: string) => sharp({ create: { width: 64, height: 64, channels: 3, background } })
 const entry = (prompt: string, attachment: string) => '\x60\x60\x60text\n' + prompt + '\n\x60\x60\x60\n![[' + attachment + ']]\n'
 
+it.each([
+  ['jpeg', 'image/jpeg', 'jpg'],
+  ['png', 'image/png', 'png'],
+  ['webp', 'image/webp', 'webp'],
+  ['gif', 'image/gif', 'gif'],
+  ['avif', 'image/avif', 'avif'],
+] as const)('stores genuine %s using a server-generated filename and serves it with safe headers', async (format, contentType, extension) => {
+  const { app, imagesDir } = await fixture()
+  const bytes = await makeImage('blue')[format]().toBuffer()
+  const { body: work } = await request(app).post('/api/images')
+    .attach('image', bytes, { filename: 'input.图片', contentType }).expect(200)
+  expect(work.filename).toMatch(new RegExp(`^[a-z0-9-]+\\.${extension}$`))
+  expect(await fs.readFile(path.join(imagesDir, work.filename))).toEqual(bytes)
+  await request(app).get('/api/assets/images/' + work.filename)
+    .expect('Content-Type', contentType)
+    .expect('X-Content-Type-Options', 'nosniff')
+    .expect(200)
+})
+
+it.each(['upload', 'append', 'edit', 'extension'])('rejects a mixed batch of valid and truncated references during %s', async route => {
+  const { app, imagesDir, referencesDir, dataFile } = await fixture()
+  const png = await makeImage('red').png().toBuffer()
+  const jpeg = await makeImage('blue').jpeg().toBuffer()
+  const truncated = jpeg.subarray(0, -12)
+  expect((await sharp(truncated).metadata()).width).toBe(64)
+  const { body: work } = await request(app).post('/api/images').attach('image', png, 'main.png').expect(200)
+  const originalData = await fs.readFile(dataFile, 'utf8')
+  const referenceRoute = '/api/images/' + work.id + '/references'
+  const upload = route === 'upload' ? request(app).post('/api/references/upload')
+    : route === 'append' ? request(app).post(referenceRoute)
+    : route === 'edit' ? request(app).put(referenceRoute).field('baseReferences', '[]').field('order', '[{"upload":0},{"upload":1}]')
+    : request(app).post('/api/external/gemini-web/import').field('metadata', '{"prompt":"test"}').attach('image', png, 'main.png')
+  await upload.attach('references', png, 'real.png').attach('references', truncated, 'broken.jpg').expect(400)
+  expect(await fs.readdir(imagesDir)).toEqual([work.filename])
+  expect(await fs.readdir(referencesDir)).toEqual([])
+  expect(await fs.readFile(dataFile, 'utf8')).toBe(originalData)
+})
+
+it.each(['png', 'gif'] as const)('rejects a %s with intact pixels but a truncated end marker', async format => {
+  const { app, referencesDir } = await fixture()
+  const bytes = await makeImage('green')[format]().toBuffer()
+  const truncated = bytes.subarray(0, -1)
+  expect((await sharp(truncated).metadata()).width).toBe(64)
+  await request(app).post('/api/references/upload').attach('references', truncated, 'ref.' + format).expect(400)
+  expect(await fs.readdir(referencesDir)).toEqual([])
+})
+
+it('rejects an owned legacy document instead of returning it as an executable asset', async () => {
+  const { app, imagesDir, referencesDir, dataFile } = await fixture()
+  const body = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+  await fs.writeFile(path.join(imagesDir, 'legacy.svg'), body)
+  await fs.writeFile(path.join(referencesDir, 'legacy.html'), '<p>not an image</p>')
+  await fs.writeFile(dataFile, JSON.stringify({ images: [{
+    id: 'legacy', filename: 'legacy.svg', referenceImages: ['legacy.html'], tags: [],
+    prompt: '', favorited: false, createdAt: '2026-12-01', width: 1, height: 1,
+  }] }))
+  await request(app).get('/api/assets/images/legacy.svg').expect('X-Content-Type-Options', 'nosniff').expect(404)
+  await request(app).get('/api/assets/references/legacy.html').expect('X-Content-Type-Options', 'nosniff').expect(404)
+})
+
+it('serves a genuine raster stored under a legacy suffix without trusting that suffix', async () => {
+  const { app, imagesDir, dataFile } = await fixture()
+  const png = await makeImage('red').png().toBuffer()
+  await fs.writeFile(path.join(imagesDir, 'legacy.html'), png)
+  await fs.writeFile(dataFile, JSON.stringify({ images: [{
+    id: 'legacy', filename: 'legacy.html', referenceImages: [], tags: [],
+    prompt: '', favorited: false, createdAt: '2026-12-01', width: 64, height: 64,
+  }] }))
+  await request(app).get('/api/assets/images/legacy.html')
+    .expect('Content-Type', 'image/png')
+    .expect('X-Content-Type-Options', 'nosniff')
+    .expect(200)
+})
+
 it('releases an uploaded WebP original so it can be purged without restarting', async () => {
   const { app, imagesDir } = await fixture()
   const webp = await makeImage('red').webp().toBuffer()

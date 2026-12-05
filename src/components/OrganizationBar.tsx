@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { ArrowDownToLine, BookOpen, Columns2, FolderPlus, Heart, HeartOff, Images, Sparkles, Tag, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { fetchImage } from '@/api'
@@ -13,10 +13,9 @@ import { AnchoredPopover } from './ui/anchored-popover'
 interface Props {
   onAddToCollection?: (ids: string[], returnFocus: () => void) => void
   onToggleFavorite?: (id: string) => Promise<void> | void
-  onDelete?: (id: string) => Promise<void> | void
+  onDelete?: (id: string) => Promise<boolean>
   hideSelectionBar?: boolean
   images: GalleryImage[]
-  allImages: GalleryImage[]
   loadingMore: boolean
   selected: Map<string, number>
   onSelected: Dispatch<SetStateAction<Map<string, number>>>
@@ -43,7 +42,7 @@ const optionButton = `flex w-full items-center gap-2 rounded-md px-2.5 py-2 text
 const targetsFor = (images: GalleryImage[]) => new Map(images.map(image => [image.id, image.version || 0]))
 const errorMessage = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback
 
-export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete, hideSelectionBar = false, images, allImages, loadingMore, selected, onSelected,
+export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete, hideSelectionBar = false, images, loadingMore, selected, onSelected,
   selecting, onSelecting, onChanged, groups, groupId, reloadGroups }: Props) {
   const [tags, setTags] = useState('')
   const [busy, setBusy] = useState(false)
@@ -57,20 +56,30 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
   const moreButton = useRef<HTMLButtonElement>(null)
   const collectionButton = useRef<HTMLButtonElement>(null)
   const group = groups.find(item => item.id === groupId)
-  const showDock = selecting || selected.size > 0
-  const canBatch = !busy && selected.size > 0 && selected.size <= MAX_BATCH
-  const canCompare = !busy && selected.size >= 2 && selected.size <= 4
-  const selectedById = new Map((showDock ? allImages.filter(image => selected.has(image.id)) : []).map(image => [image.id, image]))
-  const selectedImages = [...selected.keys()].flatMap(id => selectedById.get(id) ?? [])
+  const selectedById = useMemo(() => new Map(
+    selected.size ? images.filter(image => selected.has(image.id)).map(image => [image.id, image]) : [],
+  ), [images, selected])
+  const visibleSelection = useMemo(
+    () => new Map([...selected].filter(([id]) => selectedById.has(id))),
+    [selected, selectedById],
+  )
+  const selectedIds = [...visibleSelection.keys()]
+  const selectedCount = visibleSelection.size
+  const showDock = selecting || selectedCount > 0
+  const canBatch = !busy && selectedCount > 0 && selectedCount <= MAX_BATCH
+  const canCompare = !busy && selectedCount >= 2 && selectedCount <= 4
+  const selectedImages = selectedIds.flatMap(id => selectedById.get(id) ?? [])
   const source = selectedImages.length === 1 ? selectedImages[0] : null
-  const candidates = source?.prompt.trim() ? allImages.filter(image => (
+  const candidates = source?.prompt.trim() ? images.filter(image => (
     image.assetType === source.assetType && image.prompt.trim() === source.prompt.trim()
   )) : []
   const tagList = [...new Set(tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean))]
   const validTags = tagList.length > 0 && tagList.length <= 50 && tagList.every(tag => tag.length <= 80)
+  const latestSelection = useRef(visibleSelection)
 
   useEffect(() => { if (selecting && !hideSelectionBar) exitButton.current?.focus({ preventScroll: true }) }, [selecting, hideSelectionBar])
-  useEffect(() => () => { scope.current++ }, [])
+  useLayoutEffect(() => () => { scope.current++ }, [])
+  useLayoutEffect(() => { latestSelection.current = visibleSelection }, [visibleSelection])
 
   const run = async (work: (isCurrent: () => boolean) => Promise<void>, fallback: string) => {
     if (working.current) return
@@ -88,12 +97,13 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
   }
 
   const execute = (action: BatchAction, retry?: BatchResult[]) => run(async isCurrent => {
-    const targets = [...selected].map(([id, version]) => ({ id, version }))
+    let targets = [...visibleSelection].map(([id, version]) => ({ id, version }))
     const refreshFailures: BatchResult[] = []
     const changed = new Map<string, GalleryImage>()
     if (retry) {
       targets.length = 0
       for (const { id } of retry) {
+        if (!latestSelection.current.has(id)) continue
         try {
           const image = await fetchImage(id, 'no-store')
           changed.set(id, image)
@@ -102,7 +112,11 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
           refreshFailures.push({ id, ok: false, error: errorMessage(error, '无法读取条目') })
         }
       }
+      if (!isCurrent()) return
+      // A failed item can leave the selection while its latest version is being fetched.
+      targets = targets.filter(({ id }) => latestSelection.current.has(id))
     }
+    if (!targets.length && !refreshFailures.length) { setNotice(null); return }
     let results: BatchResult[] = []
     try {
       if (targets.length) ({ results } = await batchUpdate(targets, action))
@@ -121,7 +135,7 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
     onSelected(previous => {
       const next = new Map(previous)
       for (const { id, version } of targets) {
-        if (previous.get(id) !== selected.get(id)) continue
+        if (previous.get(id) !== visibleSelection.get(id)) continue
         if (successful.has(id)) next.delete(id)
         else if (previous.has(id)) next.set(id, version)
       }
@@ -133,8 +147,9 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
   }, '批量操作失败')
 
   const removeFromCollection = (current: ResultGroup) => run(async isCurrent => {
-    await updateGroup(current, { imageIds: current.imageIds.filter(id => !selected.has(id)) })
-    if (isCurrent()) onSelected(previous => new Map([...previous].filter(([id]) => !selected.has(id))))
+    if (!selectedCount) return
+    await updateGroup(current, { imageIds: current.imageIds.filter(id => !visibleSelection.has(id)) })
+    if (isCurrent()) onSelected(previous => new Map([...previous].filter(([id]) => !visibleSelection.has(id))))
     await reloadGroups({ afterWrite: true })
     toast.success('已移出当前收藏夹')
   }, '更新收藏夹失败')
@@ -151,10 +166,10 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
   return <section aria-label="整理图库" className="shrink-0">
     {showDock && <>
       {!hideSelectionBar && <div className="flex flex-wrap items-center gap-1 border-b border-[#1E2336] bg-[#0d0d14] px-3 py-1.5 sm:px-5">
-        <span role="status" className="mr-1 text-xs font-medium tabular-nums text-indigo-200">已选 {selected.size} 项{busy && ' · 处理中'}</span>
+        <span role="status" className="mr-1 text-xs font-medium tabular-nums text-indigo-200">已选 {selectedCount} 项{busy && ' · 处理中'}</span>
         <button type="button" className={lightButton} disabled={busy || loadingMore || !images.length || images.length > MAX_BATCH}
           title={images.length > MAX_BATCH ? '请缩小筛选范围后全选' : undefined} onClick={() => onSelected(targetsFor(images))}>全选当前</button>
-        <button type="button" className={lightButton} disabled={busy || !selected.size} onClick={() => onSelected(new Map())}>取消全选</button>
+        <button type="button" className={lightButton} disabled={busy || !selectedCount} onClick={() => onSelected(new Map())}>取消全选</button>
         {candidates.length > 1 && <button type="button" className={lightButton} disabled={busy || loadingMore || candidates.length > MAX_BATCH}
           title={candidates.length > MAX_BATCH ? '同提示词候选超过可一次选择的数量' : undefined}
           onClick={() => onSelected(targetsFor(candidates))}>选中同提示词 ({candidates.length})</button>}
@@ -193,14 +208,14 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
               className={dockButton} trigger={<><FolderPlus size={15} aria-hidden="true" />收藏夹</>}>
               {close => <>
                 {onAddToCollection && <button className={optionButton} onClick={() => {
-                  close(); onAddToCollection([...selected.keys()], () => collectionButton.current?.focus({ preventScroll: true }))
+                  close(); if (selectedCount) onAddToCollection(selectedIds, () => collectionButton.current?.focus({ preventScroll: true }))
                 }}>加入收藏夹</button>}
                 <button className={optionButton} onClick={() => { close(); void removeFromCollection(group) }}>移出当前收藏夹</button>
               </>}
             </AnchoredPopover>
           ) : (
             <button ref={collectionButton} type="button" className={dockButton} disabled={!canBatch || !onAddToCollection}
-              onClick={() => onAddToCollection?.([...selected.keys()], () => collectionButton.current?.focus({ preventScroll: true }))}>
+              onClick={() => onAddToCollection?.(selectedIds, () => collectionButton.current?.focus({ preventScroll: true }))}>
               <FolderPlus size={15} aria-hidden="true" />收藏夹
             </button>
           )}
@@ -211,13 +226,14 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
           <ActionMenu label="批量更多操作" above={dock} className={dockButton} disabled={!canBatch} triggerRef={moreButton}>
             <button onClick={() => void execute({ type: 'assetType', value: 'recipe' })}><BookOpen size={15} aria-hidden="true" />改为配方</button>
             <button onClick={() => void execute({ type: 'assetType', value: 'work' })}><Images size={15} aria-hidden="true" />改为作品</button>
-            <button aria-disabled={selected.size > MAX_EXPORT} title={selected.size > MAX_EXPORT ? '请选择不超过 100 项生成建议' : undefined}
-              onClick={() => selected.size > MAX_EXPORT ? toast.error('请选择不超过 100 项生成建议') : setModal('naming')}><Sparkles size={15} aria-hidden="true" />智能命名建议</button>
-            <button aria-disabled={selected.size > MAX_EXPORT} title={selected.size > MAX_EXPORT ? '请选择不超过 100 项导出' : undefined}
+            <button aria-disabled={selectedCount > MAX_EXPORT} title={selectedCount > MAX_EXPORT ? '请选择不超过 100 项生成建议' : undefined}
+              onClick={() => selectedCount > MAX_EXPORT ? toast.error('请选择不超过 100 项生成建议') : setModal('naming')}><Sparkles size={15} aria-hidden="true" />智能命名建议</button>
+            <button aria-disabled={selectedCount > MAX_EXPORT} title={selectedCount > MAX_EXPORT ? '请选择不超过 100 项导出' : undefined}
               onClick={() => {
-                if (selected.size > MAX_EXPORT) { toast.error('请选择不超过 100 项导出'); return }
+                if (!selectedCount) return
+                if (selectedCount > MAX_EXPORT) { toast.error('请选择不超过 100 项导出'); return }
                 void run(async () => {
-                  await exportImages([...selected.keys()])
+                  await exportImages(selectedIds)
                   toast.success('导出包已交给浏览器下载')
                 }, '导出失败')
               }}><ArrowDownToLine size={15} aria-hidden="true" />导出所选 ZIP</button>
@@ -225,7 +241,7 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
         </div>
       </div>
     </>}
-    {selected.size > MAX_BATCH && <p role="status" className="px-3 py-1 text-xs text-amber-200 sm:px-5">选择已超过 500 项，请缩小操作范围。</p>}
+    {selectedCount > MAX_BATCH && <p role="status" className="px-3 py-1 text-xs text-amber-200 sm:px-5">选择已超过 500 项，请缩小操作范围。</p>}
     {notice && <div className="flex flex-wrap items-center gap-2 border-b border-amber-400/15 bg-amber-400/5 px-3 py-1.5 text-xs text-amber-100 sm:px-5">
       <p role="alert" className="min-w-0 flex-1 break-words">成功 {notice.succeeded} 项，失败 {notice.failed.length} 项。{notice.failed[0].error}</p>
       <button type="button" disabled={busy} onClick={() => void execute(notice.action, notice.failed)} className={cn(lightButton, 'text-amber-200')}>重试失败项</button>
@@ -237,13 +253,14 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
       returnFocus={() => compareButton.current?.focus()}
       onToggleFavorite={onToggleFavorite}
       onDelete={onDelete ? async id => {
-        await onDelete(id)
+        if (!await onDelete(id)) return false
         onSelected(previous => {
           if (!previous.has(id)) return previous
           const next = new Map(previous)
           next.delete(id)
           return next
         })
+        return true
       } : undefined}
     />}
     {modal === 'naming' && <NamingSuggestionsModal images={selectedImages} onClose={() => setModal(null)} returnFocus={() => moreButton.current?.focus()}

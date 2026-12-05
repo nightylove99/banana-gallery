@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 
 import type { GenerateContentParameters, GenerateContentResponse } from '@google/genai'
 import request from 'supertest'
+import sharp from 'sharp'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { submitGeneration, waitForGeneration } from './helpers/generation-queue'
@@ -493,9 +494,12 @@ describe('createApp 冒烟测试', () => {
       imageGenerationModelProviders: { [`openai-compatible:${model}`]: { generateImage } },
     })
     try {
+      const referenceBytes = await Promise.all(Array.from({ length: 16 }, (_, index) =>
+        sharp({ create: { width: 1, height: 1, channels: 3, background: { r: index, g: 0, b: 0 } } }).png().toBuffer(),
+      ))
       let upload = request(app).post('/api/references/upload')
-      for (let index = 0; index < 16; index++) {
-        upload = upload.attach('references', Buffer.from(`reference-${index}`), { filename: `ref-${index}.png`, contentType: 'image/png' })
+      for (const [index, bytes] of referenceBytes.entries()) {
+        upload = upload.attach('references', bytes, { filename: `ref-${index}.png`, contentType: 'image/png' })
       }
       const uploaded = await upload
       expect(uploaded.status).toBe(200)
@@ -512,7 +516,7 @@ describe('createApp 冒烟测试', () => {
         expect(jobs.body.tasks.find((job: { id: string }) => job.id === submitted.body.id)?.status).toBe('completed')
       })
       expect(generateImage).toHaveBeenCalledWith(expect.objectContaining({
-        referenceImages: Array.from({ length: 16 }, (_, index) => ({ mimeType: 'image/png', data: Buffer.from(`reference-${index}`) })),
+        referenceImages: referenceBytes.map(data => ({ mimeType: 'image/png', data })),
       }))
       const saved = await request(app).post('/api/generate/save').send({ taskId: submitted.body.id, assetType: 'recipe' })
       expect(saved.status).toBe(200)

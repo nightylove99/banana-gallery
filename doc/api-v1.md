@@ -31,12 +31,14 @@ Archive delivery runs after the generated work is saved and does not change the 
 | `GET /works`, `GET /recipes` | `{items, total, nextCursor}`. Filter with `q`, `from` / `to` (calendar dates, `YYYY-MM-DD`), `limit` (1–100, default 20), and `cursor`. Newest first by default. Use `fields=full` to include complete prompts. The endpoint fixes the asset type. |
 | `GET /works/:code/context` | Work ID, `workCode`, prompt, protected `imageUrl`, ordered references, and frozen `generationTask` (or `null` if unavailable/ambiguous). URL-encode the leading `#`, e.g. `%23ABC123`. |
 | `POST /recipes` | JSON `{workId, title?, tags?, sourceType?}` copies an existing work. Multipart `image` and `prompt`, plus optional `title`, JSON-array string `tags`, and `sourceType`, save an uploaded image directly as a recipe. Returns a recipe including `id`, prompt and tags. |
-| `POST /references/upload` | Multipart files under the repeated field `references` (up to 16 JPG/PNG/WebP files). Returns `{filenames}` in upload order. The total multipart request is limited to 101 MiB. To recover a lost response, repeat the same upload with its original `Idempotency-Key` header (1–128 printable ASCII characters, no spaces); a successful receipt survives service restart for up to two hours. Use the returned names in a task before the upload lease expires. |
+| `POST /references/upload` | Multipart files under the repeated field `references` (up to 16 JPG/PNG/WebP/GIF/AVIF files). Returns `{filenames}` in upload order. The total multipart request is limited to 101 MiB. To recover a lost response, repeat the same upload with its original `Idempotency-Key` header (1–128 printable ASCII characters, no spaces); a successful receipt survives service restart for up to two hours. Use the returned names in a task before the upload lease expires. |
 | `POST /tasks` | JSON `{key, provider, model, prompt, referenceFilenames?, referenceNotes?, aspectRatio?, imageSize?, quality?, sourceAssetId?, sourceTaskId?}`. Returns `202` with the task and its frozen `input`. Same key and input return the existing task; changed input under the same key returns `409`. |
 | `GET /tasks` | Compact page `{items, total, nextCursor}`. Filters: repeated `status`, `provider`, `from` (inclusive) / `to` (exclusive) as RFC3339 timestamps, `limit` (1–100, default 20), and `cursor`. Keep filters unchanged when following a cursor. |
 | `GET /tasks/:id`, `GET /tasks/by-key/:key` | Detailed public task receipt. The key lookup still identifies a retained trashed task with `deleted: true`. |
 
 Task receipts include `id`, `key`, `status`, `provider`, `model`, timestamps, and `workCode` once a work is available. Receipts may include `maxRetries` (the number of extra attempts, excluding the first), and detail may include `nextRetryAt`, `providerCooldownUntil`, `result: {imageUrl, width, height}` and `workSavePending`. Failure exposes a category and retry/uncertainty flags, not upstream messages, request IDs, runner metadata, or debug paths. A task may be `failed` with `failure.uncertain: true` when the upstream result could not be confirmed; this does not establish that the provider never processed it. Check the task and its `workCode` before reporting a work as saved. Origin-relative image URLs use the same authentication; do not forward the token to other origins.
+
+Image uploads must contain a decodable JPG, PNG, WebP, GIF, or AVIF image. A damaged file or mismatched multipart media type returns `400`. The server chooses the storage extension; use the names returned by the API, not the client filename. Protected asset responses use an image media type and `X-Content-Type-Options: nosniff`. A generation provider may support fewer reference formats than the upload endpoint.
 
 Google Gemini and OpenAI-compatible models reflect changes made in the owner’s local web settings without restarting. Updating credentials, the Vertex region, or the OpenAI-compatible base URL also clears that channel’s shared cooldown. Query `GET /models` again after a channel or model change; credentials are never part of the Agent API.
 
@@ -55,6 +57,8 @@ curl -fsS -H "Authorization: Bearer $BANANA_GALLERY_TOKEN" "$api/tasks/by-key/fi
 ```
 
 For zero-config loopback use, omit the Bearer header. Demo uses no paid provider and accepts no references. For a reference-capable model, upload with `-F 'references=@./reference.png'` and pass the returned names as `referenceFilenames`.
+
+The CLI's `inspect` and `wait` downloads never replace an existing local file. If a filename is already taken, the CLI adds `-1`, `-2`, and so on before the extension. Read the actual saved path from `imagePath` or `references[].path` rather than reconstructing it from the asset URL.
 
 ## Errors and retries
 

@@ -6,6 +6,24 @@ import { IMAGE_FINAL_MAX_BYTES, PNG_INPUT_MAX_BYTES } from '../../src/lib/image-
 import { readSharpInput } from '../storage/sharp-input.js'
 
 export const PNG_CONVERSION_THRESHOLD = 5_000_000
+const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex')
+const pngEnd = Buffer.from('0000000049454e44ae426082', 'hex')
+const rasterFormats = ['jpeg', 'png', 'webp', 'gif', 'avif'] as const
+type RasterFormat = typeof rasterFormats[number]
+
+export function rasterExtension(format: RasterFormat) {
+  return format === 'jpeg' ? '.jpg' : `.${format}`
+}
+
+export function isSupportedImageMimeType(mimeType: string) {
+  return rasterFormats.some(format => `image/${format}` === mimeType)
+}
+
+export function rasterMimeType(filename: string) {
+  const extension = path.extname(filename).toLowerCase()
+  const format = rasterFormats.find(format => rasterExtension(format) === extension || `.${format}` === extension)
+  return format ? `image/${format}` : undefined
+}
 
 interface IncomingImage {
   path: string
@@ -23,7 +41,7 @@ export async function validateIncomingImageSize(source: string | FileHandle): Pr
     const { size } = await file.stat()
     const signature = Buffer.alloc(8)
     await file.read(signature, 0, signature.length, 0)
-    const png = signature.equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+    const png = signature.equals(pngSignature)
     if (size > (png ? PNG_INPUT_MAX_BYTES : IMAGE_FINAL_MAX_BYTES)) {
       throw new ImageIntakeError(png ? 'PNG 原图不能超过 100 MiB' : '非 PNG 图片不能超过 25 MiB')
     }
@@ -36,21 +54,31 @@ export async function validateIncomingImageSize(source: string | FileHandle): Pr
 /** Metadata alone can succeed even when the compressed pixels are truncated. */
 export async function inspectIncomingImage(source: string | Buffer) {
   try {
-    const image = sharp(await readSharpInput(source), { failOn: 'warning', animated: true })
-    const { format, width, height, pageHeight } = await image.metadata()
-    if (!width || !height || (format !== 'jpeg' && format !== 'png' && format !== 'webp')) {
+    const input = await readSharpInput(source)
+    const image = sharp(input, { failOn: 'warning', animated: true })
+    const metadata = await image.metadata()
+    const { width, height, pageHeight } = metadata
+    const detected = metadata.format === 'heif' && metadata.compression === 'av1' ? 'avif' : metadata.format
+    const format = rasterFormats.find(format => format === detected)
+    if (!width || !height || !format) {
       throw new Error('Unsupported image format')
     }
-    await image.stats()
-    return { width, height: pageHeight ?? height, format }
+    // Decoders can successfully read all pixels even if the container end was lost.
+    if (format === 'png' || format === 'gif') {
+      const bytes = typeof input === 'string' ? await fs.readFile(input) : input
+      const complete = format === 'png' ? bytes.subarray(-pngEnd.length).equals(pngEnd) : bytes.at(-1) === 0x3b
+      if (!complete) throw new Error('Missing image end marker')
+    }
+    const { isOpaque } = await image.stats()
+    return { width, height: pageHeight ?? height, format, isOpaque }
   } catch {
-    throw new ImageIntakeError('上传文件不是有效、可解码的 JPG、PNG 或 WebP 图片')
+    throw new ImageIntakeError('上传文件不是有效、可解码的 JPG、PNG、WebP、GIF 或 AVIF 图片')
   }
 }
 
 // Parse chunk boundaries: searching arbitrary bytes could mistake image data for acTL.
 function isStaticPng(bytes: Buffer): boolean {
-  if (!bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return false
+  if (!bytes.subarray(0, 8).equals(pngSignature)) return false
   let offset = 8
   while (offset + 12 <= bytes.length) {
     const length = bytes.readUInt32BE(offset)
@@ -64,7 +92,7 @@ function isStaticPng(bytes: Buffer): boolean {
 }
 
 /** Normalize only a new, uncommitted intake file; existing library files must not call this. */
-export async function normalizeIncomingPng(file: IncomingImage): Promise<string> {
+export async function normalizeIncomingPng(file: IncomingImage, isOpaque?: boolean): Promise<string> {
   if (file.size <= PNG_CONVERSION_THRESHOLD) return 'small'
   let temporaryPath: string | undefined
   let jpegPath: string | undefined
@@ -72,7 +100,7 @@ export async function normalizeIncomingPng(file: IncomingImage): Promise<string>
     const original = await fs.readFile(file.path)
     if (!isStaticPng(original)) return 'animation-or-invalid'
     const image = sharp(original, { failOn: 'warning' })
-    if (!(await image.stats()).isOpaque) return 'transparent'
+    if (!(isOpaque ?? (await image.stats()).isOpaque)) return 'transparent'
     const jpeg = await image.keepMetadata().jpeg({ quality: 92 }).toBuffer()
     if (jpeg.length >= original.length) return 'not-smaller'
 
@@ -100,12 +128,22 @@ export async function normalizeIncomingPng(file: IncomingImage): Promise<string>
   }
 }
 
-export async function normalizeIncomingPngFiles(files: IncomingImage[]): Promise<void> {
+export async function normalizeIncomingPngFiles(files: IncomingImage[]) {
+  const metadata: Awaited<ReturnType<typeof inspectIncomingImage>>[] = []
   try {
     for (const file of files) file.size = await validateIncomingImageSize(file.path)
     // Decode sequentially to bound memory when a batch contains multiple camera-size PNGs.
     for (const file of files) {
-      const result = await normalizeIncomingPng(file)
+      const inspected = await inspectIncomingImage(file.path).catch(error => {
+        // Only a PNG signature can pass the initial size check at this size.
+        if (file.size > IMAGE_FINAL_MAX_BYTES) {
+          throw new ImageIntakeError('动态或无效 PNG 无法自动转换，原图超过 25 MiB')
+        }
+        throw error
+      })
+      const mimeType = `image/${inspected.format}`
+      if (file.mimetype !== mimeType) throw new ImageIntakeError('图片的实际格式与声明的类型不符')
+      const result = inspected.format === 'png' ? await normalizeIncomingPng(file, inspected.isOpaque) : undefined
       if (file.size > IMAGE_FINAL_MAX_BYTES) {
         const reason = result === 'transparent' ? '图片含透明像素，保留 PNG 后超过 25 MiB'
           : result === 'animation-or-invalid' ? '动态或无效 PNG 无法自动转换，原图超过 25 MiB'
@@ -114,7 +152,19 @@ export async function normalizeIncomingPngFiles(files: IncomingImage[]): Promise
           : 'PNG 转换后仍超过 25 MiB'
         throw new ImageIntakeError(reason)
       }
+      if (result === 'converted') {
+        metadata.push({ ...inspected, format: 'jpeg' })
+      } else {
+        const filename = path.parse(file.filename).name + rasterExtension(inspected.format)
+        if (filename !== file.filename) {
+          const target = path.join(path.dirname(file.path), filename)
+          await fs.rename(file.path, target)
+          Object.assign(file, { path: target, filename })
+        }
+        metadata.push(inspected)
+      }
     }
+    return metadata
   } catch (error) {
     // These are uncommitted copies only. Clean the whole batch, including earlier JPEGs.
     await Promise.all(files.map(file => fs.rm(file.path, { force: true })))

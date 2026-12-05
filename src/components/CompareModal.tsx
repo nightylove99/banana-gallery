@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ArrowLeft, ChevronLeft, ChevronRight, Heart, Info, Trash2, X } from 'lucide-react'
+import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from './ui/dialog'
 import { imageAssetUrl, referenceAssetUrl } from '@/api'
 import { assetTitle } from '@/lib/gallery-query'
@@ -11,7 +12,7 @@ interface CompareModalProps {
   onClose: () => void
   returnFocus?: () => void
   onToggleFavorite?: (id: string) => Promise<void> | void
-  onDelete?: (id: string) => Promise<void> | void
+  onDelete?: (id: string) => Promise<boolean | void> | boolean | void
 }
 
 const dockAction = 'flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-200 hover:bg-white/10 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-indigo-300'
@@ -81,8 +82,10 @@ export function CompareModal({ images, onClose, returnFocus, onToggleFavorite, o
     try {
       const idx = images.findIndex(image => image.id === id)
       const next = images[idx + 1] ?? images[idx - 1] ?? null
-      await onDelete(id)
-      if (expandedId === id) setExpandedId(next?.id ?? null)
+      if (await onDelete(id) === false) return
+      setExpandedId(current => current === id ? next?.id ?? null : current)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '移入回收站失败，请重试')
     } finally {
       setPendingId(null)
     }

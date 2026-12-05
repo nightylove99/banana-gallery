@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, within } from '@testing-library/react'
+import { act, cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { Toaster } from 'sonner'
 import { CompareModal } from '../../src/components/CompareModal'
 import type { GalleryImage } from '../../src/types'
 
@@ -60,4 +61,32 @@ describe('CompareModal', () => {
     await user.click(within(cardActions).getByRole('button', { name: '移入回收站' }))
     expect(onDelete).toHaveBeenCalledWith('a')
   })
+})
+
+it('keeps the image the user navigated to while a different image was deleted', async () => {
+  const user = userEvent.setup()
+  const images = [sample('a', '第一张', 'A'), sample('b', '第二张', 'B'), sample('c', '第三张', 'C')]
+  const deletion = Promise.withResolvers<void>()
+  const onClose = vi.fn()
+  const onDelete = () => deletion.promise
+  const view = render(<CompareModal images={images} onClose={onClose} onDelete={onDelete} />)
+  await user.click(screen.getByRole('button', { name: '放大查看 第一张' }))
+  await user.click(screen.getByRole('button', { name: '移入回收站' }))
+  await user.keyboard('{ArrowRight}{ArrowRight}')
+  expect(screen.getByRole('dialog', { name: '第三张 · 3 / 3' })).toBeTruthy()
+
+  view.rerender(<CompareModal images={images.slice(1)} onClose={onClose} onDelete={onDelete} />)
+  await act(async () => deletion.resolve())
+  expect(screen.getByRole('dialog', { name: '第三张 · 2 / 2' })).toBeTruthy()
+})
+
+it('reports a rejected delete without removing or navigating away from the item', async () => {
+  const user = userEvent.setup()
+  const onDelete = async () => { throw new Error('无法删除这张图') }
+  const images = [sample('a', '第一张', 'A'), sample('b', '第二张', 'B')]
+  render(<><CompareModal images={images} onClose={vi.fn()} onDelete={onDelete} /><Toaster /></>)
+  await user.click(screen.getByRole('button', { name: '放大查看 第一张' }))
+  await user.click(screen.getByRole('button', { name: '移入回收站' }))
+  expect(await screen.findByText('无法删除这张图')).toBeTruthy()
+  expect(screen.getByRole('dialog', { name: '第一张 · 1 / 2' })).toBeTruthy()
 })

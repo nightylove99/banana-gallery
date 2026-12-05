@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { RequireAuth } from '../../src/auth/RequireAuth'
@@ -202,4 +202,38 @@ it('saves toolbar appearance on the server and restores it without browser stora
     expect(screen.getByLabelText<HTMLSelectElement>('网格密度').value).toBe('roomy')
     expect(screen.getByLabelText<HTMLSelectElement>('图片构图').value).toBe('contain')
   })
+})
+
+it('prunes selections as search and sidebar filters hide images without exiting multiselect', async () => {
+  images[0].favorited = true
+  mount()
+  const user = userEvent.setup()
+  await screen.findByRole('button', { name: '打开 海边' })
+  await user.click(screen.getByRole('button', { name: '多选整理' }))
+  await user.click(screen.getByRole('button', { name: '全选当前' }))
+  await user.click(screen.getByRole('button', { name: /^搜索与显示/ }))
+  const search = screen.getByRole('searchbox', { name: '搜索图库' })
+  await user.type(search, '海边')
+  expect(screen.getByText('已选 1 项')).toBeTruthy()
+  await user.clear(search)
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: '选择 山间' }).checked).toBe(false)
+
+  await user.click(within(screen.getByRole('navigation')).getByRole('button', { name: /^喜欢/ }))
+  expect(screen.getByText('已选 1 项')).toBeTruthy()
+  await user.type(search, '不存在')
+  expect(screen.getByText('已选 0 项')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '退出多选' })).toBeTruthy()
+})
+
+it('selects only visible assets with the same prompt', async () => {
+  images.push({ ...images[1], id: '2', title: '海边续作' })
+  images = images.map(image => ({ ...image, prompt: '共享提示词' }))
+  mount()
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: /^搜索与显示/ }))
+  await user.type(screen.getByRole('searchbox', { name: '搜索图库' }), '海边')
+  await user.click(screen.getByRole('button', { name: '多选整理' }))
+  await user.click(screen.getByRole('checkbox', { name: '选择 海边' }))
+  await user.click(screen.getByRole('button', { name: '选中同提示词 (2)' }))
+  expect(screen.getByText('已选 2 项')).toBeTruthy()
 })

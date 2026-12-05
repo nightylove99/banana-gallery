@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import {createHash,randomUUID} from 'node:crypto'
 import {Router, type Request} from 'express'
-import sharp from 'sharp'
+import { inspectIncomingImage, rasterExtension } from '../gallery/png-intake.js'
 import type {GalleryResources,GenerationTaskScope,ReferenceAsset,ReferenceCombinationItem} from '../../src/types'
 import type {GalleryRepository} from '../gallery/gallery-repository'
 import type {AssetStorage} from '../storage/asset-storage'
@@ -22,14 +22,22 @@ export function createReferenceLibraryRouter({repository,storage,coordinator,can
   if((kind!=='images'&&kind!=='references')||typeof filename!=='string'||filename!==path.basename(filename)||!filename||filename.startsWith('.')||/[\\/\0]/.test(filename))throw new TaskError('素材文件无效')
   if(!await canAccess(scope,kind,filename))throw new TaskError('文件不存在或无权访问',404)
   const source=kind==='images'?storage.getImagePath(filename):storage.getReferencePath(filename)
-  let bytes:Buffer,format:string
-  try{const stat=await fs.lstat(source);if(!stat.isFile()||stat.isSymbolicLink()||stat.size>100*1024*1024)throw new Error('size');bytes=await fs.readFile(source);const metadata=await sharp(bytes).metadata();format=metadata.format||'';if(!['png','jpeg','webp'].includes(format))throw new Error('format');await sharp(bytes).resize(1,1).toBuffer()}catch{throw new TaskError('素材必须为可读取的 PNG、JPEG 或 WebP，且不超过 100 MB')}
+  let bytes: Buffer
+  let extension: string
+  try {
+   const stat = await fs.lstat(source)
+   if (!stat.isFile() || stat.size > 100 * 1024 * 1024) throw new Error('size')
+   bytes = await fs.readFile(source)
+   extension = rasterExtension((await inspectIncomingImage(bytes)).format)
+  } catch {
+   throw new TaskError('素材必须为可读取的 PNG、JPEG、WebP、GIF 或 AVIF，且不超过 100 MB')
+  }
   const sha256=createHash('sha256').update(bytes).digest('hex')
   const duplicates=(resources.referenceAssets||[]).filter(asset=>asset.versions.some(version=>version.sha256===sha256))
   const match=duplicates.flatMap(asset=>asset.versions).find(version=>version.sha256===sha256)
   let reusable=false
   if(match)try{const file=storage.getReferencePath(match.filename),stat=await fs.lstat(file);reusable=stat.isFile()&&!stat.isSymbolicLink()&&stat.size===bytes.length&&createHash('sha256').update(await fs.readFile(file)).digest('hex')===sha256}catch{/* Retain the broken old version for diagnosis; use intact input for the new version. */}
-  const target=reusable?match!.filename:kind==='references'?filename:`ref_${randomUUID()}.${format==='jpeg'?'jpg':format}`
+  const target=reusable?match!.filename:kind==='references'?filename:`ref_${randomUUID()}${extension}`
   let created=false
   if(!reusable&&kind==='images'){
    await fs.writeFile(storage.getReferencePath(target),bytes,{flag:'wx'});created=true

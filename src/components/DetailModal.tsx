@@ -1,6 +1,6 @@
 import { CopyWorkCodeButton } from './CopyWorkCodeButton'
 import { createReferenceAsset } from '@/lib/reference-library'
-import { useEffect, useState, useRef, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useState, useRef, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   Dialog,
@@ -95,6 +95,9 @@ export function DetailModal({
   const referenceEditor = useRef<ReferenceImageEditorHandle>(null)
   const [pendingAction, setPendingAction] = useState<((latest: GalleryImage) => void) | null>(null)
   const [savingBeforeLeave, setSavingBeforeLeave] = useState(false)
+  const [creatingReference, setCreatingReference] = useState(false)
+  const creatingReferenceRef = useRef(false)
+  const resumeActionRef = useRef<((action: (latest: GalleryImage) => void) => void) | null>(null)
   const tagInputRef = useRef<HTMLInputElement>(null)
   const promptTextareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -140,24 +143,30 @@ export function DetailModal({
   }, [image, zoomImage, pendingAction, confirmDelete])
 
   const pendingTag = image && addingTag && !image.tags.includes(newTag.trim()) ? newTag.trim() : ''
-  const textDirty = !!image && (!!pendingTag || draftTitle.trim() !== persistedTitle || draftNotes.trim() !== persistedNotes || (editingPrompt && draftPrompt.trim() !== image.prompt))
+  const metadataDirty = !!image && (draftTitle.trim() !== persistedTitle || draftNotes.trim() !== persistedNotes)
+  const moreDirty = metadataDirty || !!pendingTag
+  const promptDirty = !!image && editingPrompt && draftPrompt.trim() !== image.prompt
   useEffect(() => {
-    if (!image || readOnly || !(textDirty || savingPrompt || savingMetadata || savingBeforeLeave)) return
+    if (!image || readOnly || !(moreDirty || promptDirty || savingPrompt || savingMetadata || savingBeforeLeave)) return
     const guard = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
     window.addEventListener('beforeunload', guard)
     return () => window.removeEventListener('beforeunload', guard)
-  }, [image, readOnly, textDirty, savingPrompt, savingMetadata, savingBeforeLeave])
+  }, [image, readOnly, moreDirty, promptDirty, savingPrompt, savingMetadata, savingBeforeLeave])
+
+  const requestAction = (action: (latest: GalleryImage) => void) => {
+    if (!image || deleting || savingBeforeLeave) return
+    if (readOnly) { action(image); return }
+    if (referenceEditor.current?.isSaving() || savingPrompt || savingMetadata) return
+    if (referenceEditor.current?.isDirty() || promptDirty || moreDirty) setPendingAction(() => action)
+    else action(image)
+  }
+  useLayoutEffect(() => {
+    resumeActionRef.current = pendingAction ? null : requestAction
+    return () => { resumeActionRef.current = null }
+  })
 
   if (!image) return null
 
-  const metadataDirty = draftTitle.trim() !== assetTitle(image) || draftNotes.trim() !== assetNotes(image)
-  const requestAction = (action: (latest: GalleryImage) => void) => {
-    if (deleting) return
-    if (readOnly) { action(image); return }
-    if (referenceEditor.current?.isSaving() || savingPrompt || savingMetadata) return
-    if (referenceEditor.current?.isDirty() || (editingPrompt && draftPrompt.trim() !== image.prompt) || metadataDirty || pendingTag) setPendingAction(() => action)
-    else action(image)
-  }
   const closeDetail = () => {
     setDeleteTargetId(null)
     onClose()
@@ -166,6 +175,27 @@ export function DetailModal({
   const requestDeleteConfirmation = () => requestAction(latest => {
     if (latest.id === currentImageId.current) setDeleteTargetId(latest.id)
   })
+  const continueEditing = async (latest: GalleryImage) => {
+    if (creatingReferenceRef.current) return
+    const targetId = latest.id
+    creatingReferenceRef.current = true
+    setCreatingReference(true)
+    try {
+      const { asset } = await createReferenceAsset('images', latest.filename, latest.title || latest.prompt.slice(0, 50) || '作品主图')
+      const filename = asset.versions.find(version => version.id === asset.currentVersionId)!.filename
+      if (currentImageId.current !== targetId) return
+      // Use the current guard, not the draft state captured when the request started.
+      resumeActionRef.current?.(current => {
+        if (current.id !== targetId || currentImageId.current !== targetId) return
+        closeDetail()
+        navigate('/generate', { state: { ...buildGeneratePageState(current), referenceImages: [filename], referenceNotes: ['基于这张结果继续修改'] } })
+      })
+    } catch (error) { toast.error(error instanceof Error ? error.message : '加入参考图失败') }
+    finally {
+      creatingReferenceRef.current = false
+      setCreatingReference(false)
+    }
+  }
   navigateRef.current = direction => { const action = direction === 'previous' ? onPrevious : onNext; if (action) requestAction(action) }
 
   const imgSrc = imageAssetUrl(image.filename)
@@ -339,9 +369,20 @@ export function DetailModal({
             if (zoomImage) event.preventDefault()
           }}
           onEscapeKeyDown={(event) => {
-            if (!zoomImage) return
+            if (zoomImage) {
+              event.preventDefault()
+              setZoomImage(null)
+              return
+            }
+            const inTagInput = event.target === tagInputRef.current
+            if (!inTagInput && !editingPrompt) return
+            // Radix handles Escape on document capture, before the input's React handler.
             event.preventDefault()
-            setZoomImage(null)
+            event.stopPropagation()
+            if (inTagInput && !event.isComposing) {
+              setAddingTag(false)
+              setNewTag('')
+            }
           }}
         >
           <DialogTitle className="sr-only">{assetTitle(image) || image.prompt.slice(0, 50)}</DialogTitle>
@@ -408,13 +449,8 @@ export function DetailModal({
                       try { await createRecipeFromImage(latest.id); toast.success('已提炼为配方') }
                       catch { toast.error('提炼失败，请重试') }
                     })} className={secondaryAction}><Sparkles size={14} />提炼配方</button>}
-                    <button aria-label="用这张图继续修改" title="用这张图继续修改" onClick={() => requestAction(async latest => {
-                      try {
-                        const { asset } = await createReferenceAsset('images', latest.filename, latest.title || latest.prompt.slice(0, 50) || '作品主图')
-                        const filename = asset.versions.find(version => version.id === asset.currentVersionId)!.filename
-                        closeDetail(); navigate('/generate', { state: { ...buildGeneratePageState(latest), referenceImages: [filename], referenceNotes: ['基于这张结果继续修改'] } })
-                      } catch (error) { toast.error(error instanceof Error ? error.message : '加入参考图失败') }
-                    })} className={secondaryAction}><Pencil size={14} />继续修改</button>
+                    <button aria-label="用这张图继续修改" title="用这张图继续修改" disabled={creatingReference}
+                      onClick={() => requestAction(continueEditing)} className={secondaryAction}><Pencil size={14} />继续修改</button>
                     <button aria-label="下载图片" onClick={handleDownload}
                       className={secondaryAction}><Download size={14} />下载</button>
                   </div>
@@ -587,7 +623,7 @@ export function DetailModal({
                   {moreOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                   <span className="font-medium text-zinc-200">更多信息</span>
                   <span>标题 · 备注 · 标签 · 置顶</span>
-                  {textDirty ? <span className="ml-auto text-amber-300">有未保存修改</span> : moreCount > 0 && <span className="ml-auto">已填写 {moreCount} 项</span>}
+                  {moreDirty ? <span className="ml-auto text-amber-300">有未保存修改</span> : moreCount > 0 && <span className="ml-auto">已填写 {moreCount} 项</span>}
                 </button>
                 <div id={moreId} hidden={!moreOpen}>
                   {onUpdateMetadata && <section className="space-y-2 border-b border-zinc-800 p-4">
@@ -626,10 +662,6 @@ export function DetailModal({
                             onChange={(e) => setNewTag(e.target.value)}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') void handleAddTag()
-                              if (e.key === 'Escape') {
-                                setAddingTag(false)
-                                setNewTag('')
-                              }
                             }}
                             autoFocus
                             placeholder="标签名"

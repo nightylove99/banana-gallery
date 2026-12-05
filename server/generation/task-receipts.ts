@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import type { GenerationTask } from '../../src/types'
 import type { AssetStorage } from '../storage/asset-storage'
 import type { GenerationReceipt } from './task-queue'
+import { rasterMimeType } from '../gallery/png-intake.js'
 
 export function generationTaskReceipts(dataFile: string, storage: AssetStorage) {
   const directory = path.join(path.dirname(dataFile), '.generation-receipts')
@@ -27,7 +28,8 @@ export function generationTaskReceipts(dataFile: string, storage: AssetStorage) 
         const receipt = JSON.parse(await fs.promises.readFile(receiptPath(job.id), 'utf8')) as GenerationReceipt | null
         if (!receipt) return
         const { result, outputBytes, completedAt } = receipt
-        if (!result || !['.png', '.jpg', '.webp'].some(ext => result.filename === `gen_${job.id}${ext}`) ||
+        if (!result || typeof result.filename !== 'string' || !rasterMimeType(result.filename) ||
+          result.filename !== `gen_${job.id}${path.extname(result.filename)}` ||
           result.provider !== job.input.provider || result.model !== job.input.model ||
           !Number.isSafeInteger(result.width) || result.width <= 0 ||
           !Number.isSafeInteger(result.height) || result.height <= 0 ||

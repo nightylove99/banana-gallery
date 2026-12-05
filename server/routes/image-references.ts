@@ -1,13 +1,11 @@
 import { withWorkCode } from '../gallery/work-code'
-import { ImageIntakeError, normalizeIncomingPngFiles } from '../gallery/png-intake.js'
+import { ImageIntakeError, isSupportedImageMimeType, normalizeIncomingPngFiles } from '../gallery/png-intake.js'
 import { IMAGE_INPUT_LIMIT_MESSAGE, PNG_INPUT_MAX_BYTES } from '../../src/lib/image-intake-policy.js'
 import { resourceFiles } from '../gallery/resource-files'
 import { randomUUID } from 'node:crypto'
 import { Router, type ErrorRequestHandler, type RequestHandler } from 'express'
 import multer from 'multer'
 import { handleDiskUpload, uploadDiskStorage } from '../storage/disk-upload.js'
-import sharp from 'sharp'
-import { readSharpInput } from '../storage/sharp-input.js'
 import { GalleryWriteCoordinator } from '../gallery/write-coordinator.js'
 import type { GalleryRepository } from '../gallery/gallery-repository.js'
 import type { AssetStorage } from '../storage/asset-storage.js'
@@ -26,11 +24,11 @@ export function createImageReferencesRouter({ galleryRepository, assetStorage, w
   const upload = multer({
     storage: uploadDiskStorage(
       assetStorage.getReferencesDir(),
-      file => `ref_${randomUUID()}.${({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' })[file.mimetype]}`,
+      () => `ref_${randomUUID()}.tmp`,
     ),
     limits: { fileSize: PNG_INPUT_MAX_BYTES + 1, files: 14, fields: 4, fieldSize: 64 * 1024 },
     fileFilter: (_req, file, done) => {
-      if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.mimetype)) {
+      if (!isSupportedImageMimeType(file.mimetype)) {
         done(new ReferenceEditError(400, '仅支持 JPG、PNG、WebP 图片'))
       } else done(null, true)
     },
@@ -55,15 +53,6 @@ export function createImageReferencesRouter({ galleryRepository, assetStorage, w
     const files = (req.files ?? []) as Express.Multer.File[]
     const normalizationFailure = await normalizeIncomingPngFiles(files)
       .then(() => undefined, (error: unknown) => ({ error }))
-    const validateUploads = async () => {
-      for (const file of files) {
-        const image = sharp(await readSharpInput(file.path))
-        const metadata = await image.metadata()
-        if (!metadata.width || !metadata.height || !['jpeg', 'png', 'webp'].includes(metadata.format ?? '')) throw new Error('format')
-        await image.resize(1, 1).toBuffer()
-      }
-    }
-    const decodeFailed = !normalizationFailure && await validateUploads().then(() => false, () => true)
     // Report conflicts from the current entry before reporting intake errors.
     return writeCoordinator.run(async () => {
       try {
@@ -108,7 +97,6 @@ export function createImageReferencesRouter({ galleryRepository, assetStorage, w
           referenceNotes = filenames.map(filename => { const index = remaining.findIndex(item => item.filename === filename); return index < 0 ? '' : remaining.splice(index,1)[0].note })
         }
         if (usedUploads.size !== files.length) throw new ReferenceEditError(400, '存在未使用的上传文件')
-        if (decodeFailed) throw new ReferenceEditError(400, '上传文件不是有效的 JPG、PNG 或 WebP 图片')
         const protectedReferences = resourceFiles(await galleryRepository.readResources?.(scope)).references
         const removed = [...new Set(image.referenceImages)].filter(name => !filenames.includes(name) && !protectedReferences.has(name) && !images.some(other => other.id !== image.id && other.referenceImages.includes(name)))
         // 逐张完成上传，任何失败都先等待当前上传结束，再回收本次文件。

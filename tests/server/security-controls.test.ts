@@ -237,12 +237,14 @@ it('rejects Gemini uploads on the remote listener even with an Access session', 
 
 it('does not leave files when finalizing a reference upload fails', async () => {
   const app = createLocalSecurityApp()
+  const jpeg = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } }).jpeg().toBuffer()
   const finalize = vi.spyOn(DiskAssetStorage.prototype, 'finalizeReferences')
     .mockRejectedValueOnce(new Error('reference storage failure'))
   try {
     await request(app).post('/api/references/upload')
-      .attach('references', Buffer.from('test bytes'), 'file.jpg')
+      .attach('references', jpeg, 'file.jpg')
       .expect(500)
+    expect(finalize).toHaveBeenCalledTimes(1)
     expectNoUploadedFiles()
   } finally {
     finalize.mockRestore()
@@ -267,14 +269,16 @@ it('does not leave prepared files if the write coordinator rejects publication',
 
 it('does not leave files when saving a Gemini import fails before finalization', async () => {
   const app = createLocalSecurityApp()
+  const jpeg = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } }).jpeg().toBuffer()
   const list = vi.spyOn(JsonGalleryRepository.prototype, 'listImages')
     .mockRejectedValueOnce(new Error('gallery read failure'))
   try {
     await request(app).post('/api/external/gemini-web/import')
       .field('metadata', JSON.stringify({ prompt: 'fixture' }))
-      .attach('image', Buffer.from('test bytes'), 'file.jpg')
-      .attach('references', Buffer.from('test bytes'), 'ref.jpg')
+      .attach('image', jpeg, 'file.jpg')
+      .attach('references', jpeg, 'ref.jpg')
       .expect(500)
+    expect(list).toHaveBeenCalled()
     expectNoUploadedFiles()
   } finally {
     list.mockRestore()

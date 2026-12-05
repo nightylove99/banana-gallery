@@ -112,6 +112,10 @@ export default function GalleryPage() {
     }
     return gallery.images
   }, [gallery.images, gallery.query.groupId, activeGroup, overview, groups, groupsError, gallery.assetType])
+  const visibleIds = useMemo(() => new Set(visibleImages.map(image => image.id)), [visibleImages])
+  if ([...selected.keys()].some(id => !visibleIds.has(id))) {
+    setSelected(new Map([...selected].filter(([id]) => visibleIds.has(id))))
+  }
   const pendingActionsRef = useRef(new Set<string>())
   const [pendingActions, setPendingActions] = useState<ReadonlySet<string>>(new Set())
   const [selectedImage, setSelectedImage] = useState<GalleryImage | null>(null)
@@ -122,10 +126,10 @@ export default function GalleryPage() {
   const viewValue = galleryQueryToParams(viewQuery).toString()
   const { capture: capturePosition, requestRestore } = useGalleryPosition({ storageKey, query: viewValue, content: visibleImages, ready: !gallery.loading && !gallery.loadingMore && !gallery.error && !groupsLoading && !groupsError, grid: gridRef, container: scrollContainer })
   const resetSelection = () => { setSelected(new Map()); setSelecting(false) }
-  const openOverview = () => { setQuery({ view: 'overview' }); setFilter('all'); resetSelection() }
-  const openCollection = (groupId: string) => { setQuery({ groupId, view: 'all' }); setFilter('all'); resetSelection() }
-  const openFilter = (filter: ViewFilter) => { setQuery({ view: 'all' }); setFilter(filter); resetSelection() }
-  const switchAssetType = (assetType: GalleryAssetType) => { setAssetType(assetType); setFilter('all'); if (assetType !== gallery.assetType) setQuery({ view: 'overview' }); resetSelection() }
+  const openOverview = () => { setQuery({ view: 'overview' }); setFilter('all') }
+  const openCollection = (groupId: string) => { setQuery({ groupId, view: 'all' }); setFilter('all') }
+  const openFilter = (filter: ViewFilter) => { setQuery({ view: 'all' }); setFilter(filter) }
+  const switchAssetType = (assetType: GalleryAssetType) => { setAssetType(assetType); setFilter('all'); if (assetType !== gallery.assetType) setQuery({ view: 'overview' }) }
   const saveCollection = (group: ResultGroup) => {
     setGroups(previous => previous.some(item => item.id === group.id) ? previous.map(item => item.id === group.id ? group : item) : [...previous, group])
     if (selecting) restoreSelectionFocus.current = true
@@ -213,11 +217,11 @@ export default function GalleryPage() {
   }
   const runCardAction = async (key: string, action: () => Promise<void>, failure: string) => {
     const pending = pendingActionsRef.current
-    if (pending.has(key)) return
+    if (pending.has(key)) return false
     pending.add(key)
     setPendingActions(new Set(pending))
-    try { await action() }
-    catch (error) { toast.error(error instanceof Error ? `${failure}：${error.message}` : failure) }
+    try { await action(); return true }
+    catch (error) { toast.error(error instanceof Error ? `${failure}：${error.message}` : failure); return false }
     finally { pending.delete(key); setPendingActions(new Set(pending)) }
   }
   const extractRecipe = (id: string) => runCardAction(`extract:${id}`, async () => {
@@ -244,9 +248,9 @@ export default function GalleryPage() {
   const selectedIndex = visibleImages.findIndex(image => image.id === selectedImage?.id)
   const emptyState = getEmptyState(gallery.assetType, gallery.filter)
   const selectionMode = selecting || selected.size > 0
-  const singleSelected = selected.size === 1 ? gallery.allImages.find(image => selected.has(image.id)) : null
+  const singleSelected = selected.size === 1 ? visibleImages.find(image => selected.has(image.id)) : null
   const samePromptCandidates = singleSelected?.prompt.trim()
-    ? gallery.allImages.filter(image => image.assetType === singleSelected.assetType && image.prompt.trim() === singleSelected.prompt.trim())
+    ? visibleImages.filter(image => image.assetType === singleSelected.assetType && image.prompt.trim() === singleSelected.prompt.trim())
     : []
   const selectionBusy = gallery.loading || gallery.loadingMore || groupsLoading
   const exitSelection = () => {
@@ -333,7 +337,7 @@ export default function GalleryPage() {
       <OrganizationBar key={JSON.stringify([gallery.assetType, gallery.query.groupId, gallery.query.view, gallery.filter])} hideSelectionBar onAddToCollection={addToCollection}
         onToggleFavorite={async id => { try { await gallery.toggleFavorite(id) } catch (error) { toast.error(error instanceof Error ? error.message : '喜欢操作失败') } }}
         onDelete={deleteCard}
-        images={visibleImages} allImages={gallery.allImages} loadingMore={gallery.loading || gallery.loadingMore || groupsLoading}
+        images={visibleImages} loadingMore={gallery.loading || gallery.loadingMore || groupsLoading}
         selected={selected} onSelected={setSelected} selecting={selecting} onSelecting={value => {
           if (!value) restoreSelectionFocus.current = true
           setSelecting(value)

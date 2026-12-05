@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { useState } from 'react'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 import { OrganizationBar } from '../../src/components/OrganizationBar'
@@ -13,10 +13,10 @@ const images: GalleryImage[] = Array.from({ length: 3 }, (_, i) => ({
   favorited: false, createdAt: '2026-09-11', assetType: 'recipe', width: 1, height: 1,
 }))
 
-function Harness({ onChanged = () => {} }: { onChanged?: (images: GalleryImage[]) => void }) {
+function Harness({ onChanged = () => {}, visible = images }: { onChanged?: (images: GalleryImage[]) => void; visible?: GalleryImage[] }) {
   const [selected, onSelected] = useState(new Map<string, number>())
   const [selecting, onSelecting] = useState(true)
-  return <OrganizationBar images={images} allImages={images} loadingMore={false} selected={selected}
+  return <OrganizationBar images={visible} loadingMore={false} selected={selected}
     onSelected={onSelected} selecting={selecting} onSelecting={onSelecting} onChanged={onChanged}
     groups={[]} groupId="" reloadGroups={async () => {}} />
 }
@@ -69,4 +69,35 @@ it('only enables comparison for a valid selection and exits from the compact sel
   expect(compare.disabled).toBe(true)
   await user.click(screen.getByRole('button', { name: '退出多选' }))
   expect(screen.queryByRole('group', { name: '所选条目操作' })).toBeNull()
+})
+
+it('submits trash only for visible IDs even if a stale selection reaches the dock', async () => {
+  const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => Response.json({ results: [] }))
+  vi.stubGlobal('fetch', fetch)
+  const view = render(<Harness />)
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('button', { name: '全选当前' }))
+  view.rerender(<Harness visible={[images[1]]} />)
+  await user.click(screen.getByRole('button', { name: '移入回收站' }))
+  expect(fetch).toHaveBeenCalledOnce()
+  expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toEqual({
+    targets: [{ id: '1', version: 0 }], action: { type: 'trash' },
+  })
+})
+
+it('does not retry trash for an item hidden while its latest version is loading', async () => {
+  const refresh = Promise.withResolvers<Response>()
+  const fetch = vi.fn(async (url: string) => url === '/api/images/1' ? refresh.promise : Response.json({
+    results: images.map(image => ({ id: image.id, ok: image.id !== '1', error: '版本冲突' })),
+  }))
+  vi.stubGlobal('fetch', fetch)
+  const view = render(<Harness />)
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('button', { name: '全选当前' }))
+  await user.click(screen.getByRole('button', { name: '移入回收站' }))
+  await user.click(await screen.findByRole('button', { name: '重试失败项' }))
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/api/organization/batch', '/api/images/1'])
+  view.rerender(<Harness visible={[images[0], images[2]]} />)
+  await act(async () => refresh.resolve(Response.json({ ...images[1], version: 2 })))
+  expect(fetch).toHaveBeenCalledTimes(2)
 })

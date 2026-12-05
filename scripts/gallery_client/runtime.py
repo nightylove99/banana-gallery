@@ -405,7 +405,7 @@ class Runtime:
                 if any(other == destination and key != cache_key for key, other in self.downloads.items()):
                     digest = hashlib.sha256(path.encode()).hexdigest()[:12]
                     destination = directory / f"{digest}-{name}"
-                self._download(path, destination, deadline)
+                destination = self._download(path, destination, deadline)
             except OSError as error:
                 raise GalleryError("save_failed", f"Cannot write downloaded asset: {error}") from error
             self.downloads[cache_key] = destination
@@ -431,7 +431,20 @@ class Runtime:
                         raise GalleryError("network", "Gallery asset download was truncated")
                     output.flush()
                     os.fsync(output.fileno())
-            staged.replace(destination)
+            candidate = destination
+            suffix = 0
+            while True:
+                remaining(deadline)
+                try:
+                    # Publish only complete files, without a check-then-replace race.
+                    if IS_WINDOWS:
+                        staged.rename(candidate)  # Windows rename never replaces an existing file.
+                    else:
+                        os.link(staged, candidate)
+                    return candidate
+                except FileExistsError:
+                    suffix += 1
+                    candidate = destination.with_name(f"{destination.stem}-{suffix}{destination.suffix}")
         finally:
             # Windows cannot unlink an open file. The context manager has closed it,
             # even when a truncated response or another error interrupted the write.

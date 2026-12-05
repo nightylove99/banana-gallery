@@ -11,12 +11,14 @@ import type { GalleryImage, ResultGroup } from '../../src/types'
 let images: GalleryImage[], groups: ResultGroup[]
 let recipeResponse: Promise<Response> | undefined
 let movedToTrash: boolean
+let failTrash: boolean
 const group = (id: string, name: string, imageIds: string[]): ResultGroup => ({ id, name, imageIds, assetType: 'recipe', coverId: imageIds[0], version: 0, createdAt: '2026-09-12', updatedAt: '2026-09-12' })
 beforeEach(() => {
   const storage = new Map<string, string>()
   vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) })
   recipeResponse = undefined
   movedToTrash = true
+  failTrash = false
   images = ['地球互动', '居家日常', '地球配方'].map((title, i) => ({ id: String(i), filename: `${i}.png`, prompt: title, title, referenceImages: [], tags: [], favorited: i === 0, createdAt: '2026-09-12', assetType: i === 2 ? 'work' : 'recipe', width: 1, height: 1 }))
   groups = [group('earth', '地球系列', ['0', '2'])]
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
@@ -33,6 +35,7 @@ beforeEach(() => {
     }
     if (url === '/api/images/2/recipe' && recipeResponse) return recipeResponse
     if (url === '/api/images/1' && init?.method === 'DELETE') {
+      if (failTrash) return Response.json({ error: '移入失败' }, { status: 500 })
       images = images.filter(image => image.id !== '1')
       return Response.json({ ok: true, version: 7, moved: movedToTrash })
     }
@@ -257,4 +260,30 @@ it('extracts a recipe only once while pending and opens the new stored recipe fr
   fireEvent.click(await screen.findByRole('button', { name: '查看配方' }))
   expect(await screen.findByRole('dialog', { name: '新配方' })).toBeTruthy()
   expect(screen.getByRole('button', { name: '打开 新配方', hidden: true })).toBeTruthy()
+})
+
+it('retains a compare item and the current view when deletion fails', async () => {
+  failTrash = true
+  mount('/?view=all')
+  const user = userEvent.setup()
+  await screen.findByRole('button', { name: '打开 居家日常' })
+  await user.click(screen.getByRole('button', { name: '多选整理' }))
+  await user.click(screen.getByRole('button', { name: '全选当前' }))
+  await user.click(screen.getByRole('button', { name: '对比' }))
+  await user.click(screen.getByRole('button', { name: '放大查看 居家日常' }))
+  await user.click(screen.getByRole('button', { name: '移入回收站' }))
+  expect(await screen.findByText(/移入回收站失败，请重试/)).toBeTruthy()
+  expect(screen.getByRole('dialog', { name: /居家日常 · .* \/ 2/ })).toBeTruthy()
+})
+
+it('keeps only selected collection members when entering a collection', async () => {
+  mount('/?view=all')
+  const user = userEvent.setup()
+  await screen.findByRole('button', { name: '打开 居家日常' })
+  await user.click(screen.getByRole('button', { name: '多选整理' }))
+  await user.click(screen.getByRole('button', { name: '全选当前' }))
+  await user.click(screen.getByRole('button', { name: /地球系列/ }))
+  expect(screen.getByText('已选 1 项')).toBeTruthy()
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: '选择 地球互动' }).checked).toBe(true)
+  expect(screen.queryByRole('checkbox', { name: '选择 居家日常' })).toBeNull()
 })

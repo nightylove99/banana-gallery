@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import request from 'supertest'
+import sharp from 'sharp'
 import {afterEach,expect,it,vi} from 'vitest'
 import {createApp} from '../../server/app'
 import {GenerationTaskQueue} from '../../server/generation/task-queue'
@@ -1067,17 +1068,18 @@ it('invalidates the history ETag and bulk preview when a target starts finalizin
  }
 })
 
-it('recognizes a disk receipt on restart without regenerating the image', async () => {
+it.each(['png', 'gif', 'avif'] as const)('recognizes a %s disk receipt on restart without regenerating the image', async format => {
  const generateImage = vi.fn()
  const fx = fixture({ generateImage })
  const id = 'interrupted-with-receipt'
  const completedAt = new Date().toISOString()
- const filename = `gen_${id}.png`
+ const filename = `gen_${id}.${format}`
+ const bytes = format === 'png' ? recoveredPng : await sharp(recoveredPng)[format]().toBuffer()
  const dir = path.join(fx.root, '.generation-receipts')
  fs.mkdirSync(dir)
- fs.writeFileSync(path.join(fx.root, 'images', filename), recoveredPng)
+ fs.writeFileSync(path.join(fx.root, 'images', filename), bytes)
  fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({
-  result: { ...input, filename, width: 1, height: 1 }, outputBytes: recoveredPng.length, completedAt,
+  result: { ...input, filename, width: 1, height: 1 }, outputBytes: bytes.length, completedAt,
  }))
  const repo = new JsonGalleryRepository(path.join(fx.root, 'gallery-data.json'))
  await repo.saveResources({ generationTasks: [{
@@ -1091,6 +1093,22 @@ it('recognizes a disk receipt on restart without regenerating the image', async 
  })
  expect(generateImage).not.toHaveBeenCalled()
  expect(fs.existsSync(path.join(dir, `${id}.json`))).toBe(false)
+})
+
+it('passes verified reference MIME types to the provider and derives the generated suffix from bytes', async () => {
+ const jpeg = await sharp(recoveredPng).jpeg().toBuffer()
+ const gif = await sharp(recoveredPng).gif().toBuffer()
+ const generateImage = vi.fn(async () => ({ buffer: jpeg, mimeType: 'image/png' }))
+ const fx = fixture({ generateImage })
+ const api = request(fx.app)
+ const reference = await api.post('/api/references/upload').attach('references', gif, 'input.gif').expect(200)
+ const job = await api.post('/api/generation-tasks')
+  .send({ ...input, key: 'true-format', referenceFilenames: reference.body.filenames }).expect(202)
+ await vi.waitFor(async () => {
+  const { body } = await api.get('/api/generation-tasks/' + job.body.id).expect(200)
+  expect(body).toMatchObject({ status: 'completed', result: { imageUrl: `/api/assets/images/gen_${job.body.id}.jpg` } })
+ })
+ expect(generateImage).toHaveBeenCalledWith(expect.objectContaining({ referenceImages: [{ data: gif, mimeType: 'image/gif' }] }))
 })
 
 it('does not publish an image whose PNG header is readable but whose pixels are truncated', async () => {

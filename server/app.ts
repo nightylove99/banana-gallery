@@ -2,7 +2,10 @@ import { WorkArchive } from './gallery/work-archive'
 import { isAvailableWork, withWorkCode, workCode } from './gallery/work-code'
 import { encodeWorkJpeg, formatWorkJpegFilename } from './gallery/work-download'
 import { normalizeCollections, preserveCollectionOwnership } from './gallery/collections'
-import { ImageIntakeError, inspectIncomingImage, normalizeIncomingPngFiles } from './gallery/png-intake.js'
+import {
+  ImageIntakeError, inspectIncomingImage, isSupportedImageMimeType, normalizeIncomingPngFiles,
+  rasterExtension, rasterMimeType, validateIncomingImageSize,
+} from './gallery/png-intake.js'
 import { IMAGE_INPUT_LIMIT_MESSAGE, PNG_INPUT_MAX_BYTES } from '../src/lib/image-intake-policy.js'
 import { describeImageGenerationFailure } from './ai/generation-failure.ts'
 import { importCandidates, sha256 } from './gallery/import-duplicates'
@@ -770,7 +773,7 @@ export function createApp({
   }
   app.locals.finishStartedThumbnails = () => thumbnailCache.finishStarted?.()
 
-  async function sendThumbnail(req: express.Request, res: express.Response, filePath: string, key: string, size: ThumbnailSize = 'standard', version?: string) {
+  async function sendThumbnail(req: express.Request, res: express.Response, filePath: string, originalMediaType: string, key: string, size: ThumbnailSize = 'standard', version?: string) {
     const controller = new AbortController()
     const abort = () => {
       if (!res.writableEnded) controller.abort()
@@ -786,10 +789,14 @@ export function createApp({
       const cached = await thumbnailCache.get(filePath, size, version, controller.signal, key)
       if (controller.signal.aborted) return
       // Private HTTP caches must also distinguish different credentials in the same browser.
-      const headers = version === undefined ? undefined : { 'Cache-Control': 'private, max-age=86400' }
-      if (headers) res.vary('Cookie, Cf-Access-Jwt-Assertion, Authorization')
+      const mediaType = cached === filePath ? originalMediaType : rasterMimeType(cached)
+      if (!mediaType) throw new Error('Unsupported thumbnail format')
+      const headers = { 'Content-Type': mediaType }
+      if (version !== undefined) res.vary('Cookie, Cf-Access-Jwt-Assertion, Authorization')
       await new Promise<void>((resolve, reject) => {
-        res.sendFile(cached, { headers }, error => error ? reject(error) : resolve())
+        res.sendFile(cached, {
+          headers: version === undefined ? headers : { ...headers, 'Cache-Control': 'private, max-age=86400' },
+        }, error => error ? reject(error) : resolve())
       })
     } catch (error) {
       if (!controller.signal.aborted) throw error
@@ -805,6 +812,7 @@ export function createApp({
     kind: 'images' | 'references',
   ) {
     res.setHeader('Cache-Control', 'private, no-store')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
     const scope = requireSessionScope(req, res)
     if (!scope) return
 
@@ -828,6 +836,19 @@ export function createApp({
       return
     }
 
+    let mediaType = rasterMimeType(filename)
+    if (!mediaType) {
+      // Legacy uploads sometimes used arbitrary client suffixes; serve them
+      // only when the actual contents have been verified as a raster image.
+      try {
+        await validateIncomingImageSize(filePath)
+        const { format } = await inspectIncomingImage(filePath)
+        mediaType = `image/${format}`
+      } catch {
+        return res.status(404).json({ error: 'Not found' })
+      }
+    }
+
     if (req.query.thumbnail === 'true') {
       const key = `${kind}/${filename}`
       if (req.query.size !== undefined) {
@@ -837,7 +858,7 @@ export function createApp({
           const version = req.query.v === undefined ? undefined : await thumbnailVersion(filePath)
           if (res.destroyed) return
           if (version !== undefined && req.query.v !== version) return res.status(409).json({ error: '图片版本已变化，请刷新图库' })
-          return await sendThumbnail(req, res, filePath, key, size, version)
+          return await sendThumbnail(req, res, filePath, mediaType, key, size, version)
         }
         catch (error) {
           if (res.headersSent || res.destroyed) throw error
@@ -848,12 +869,12 @@ export function createApp({
           return res.status(busy ? 503 : 422).json({ error: busy ? '缩略图正在准备，请重试' : '图片无法生成缩略图' })
         }
       }
-      try { return await sendThumbnail(req, res, filePath, key) } catch (error) {
+      try { return await sendThumbnail(req, res, filePath, mediaType, key) } catch (error) {
         if (res.headersSent || res.destroyed) throw error
         // Original remains available when generation or cache delivery fails.
       }
     }
-    res.sendFile(filePath)
+    res.sendFile(filePath, { headers: { 'Content-Type': mediaType } })
   }
 
   function cleanupUploadedFiles(files: Array<string | undefined>) {
@@ -1229,7 +1250,7 @@ export function createApp({
     limits: { fileSize: PNG_INPUT_MAX_BYTES + 1 },
     fileFilter: (_req: express.Request, file: Express.Multer.File, callback: multer.FileFilterCallback) => {
       if (!isSupportedImageMimeType(file.mimetype)) {
-        callback(new Error('仅支持 JPG、PNG、WebP 图片'))
+        callback(new ImageIntakeError('仅支持 JPG、PNG、WebP 图片'))
         return
       }
 
@@ -1237,25 +1258,25 @@ export function createApp({
     },
   }
 
-  const imageFilename = (file: Express.Multer.File) => `${randomUUID()}${path.extname(file.originalname)}`
-  const referenceFilename = (file: Express.Multer.File) => `ref_${imageFilename(file)}`
+  const stageImageFilename = () => `${randomUUID()}.tmp`
+  const stageReferenceFilename = () => `ref_${stageImageFilename()}`
   const uploadImage = multer({
-    storage: uploadDiskStorage(assetStorage.getImagesDir(), imageFilename),
+    storage: uploadDiskStorage(assetStorage.getImagesDir(), stageImageFilename),
     ...uploadOptions,
   })
   const uploadReferences = multer({
-    storage: uploadDiskStorage(assetStorage.getReferencesDir(), referenceFilename),
+    storage: uploadDiskStorage(assetStorage.getReferencesDir(), stageReferenceFilename),
     ...uploadOptions,
     limits: { ...uploadOptions.limits, fields: 2, fieldSize: 256, fieldNameSize: 32, parts: 19 },
   })
   const stageReferenceAppend = multer({
-    storage: uploadDiskStorage(assetStorage.getReferencesDir(), () => `.append-${randomUUID()}.tmp`),
+    storage: uploadDiskStorage(assetStorage.getReferencesDir(), stageReferenceFilename),
     ...uploadOptions,
   })
   const uploadGeminiImport = multer({
     storage: uploadDiskStorage(
       file => file.fieldname === 'references' ? assetStorage.getReferencesDir() : assetStorage.getImagesDir(),
-      file => file.fieldname === 'references' ? referenceFilename(file) : imageFilename(file),
+      file => file.fieldname === 'references' ? stageReferenceFilename() : stageImageFilename(),
     ),
     ...uploadOptions,
   })
@@ -1304,8 +1325,7 @@ export function createApp({
     const metadata = recipe ? recipeMetadata(body.title, tags, body.sourceType) : undefined
     if (metadata?.error) return res.status(400).json({ error: metadata.error })
 
-    await normalizeIncomingPngFiles([req.file])
-    const { width, height } = await inspectIncomingImage(req.file.path)
+    const [{ width, height }] = await normalizeIncomingPngFiles([req.file])
 
     const entry: GalleryImage = {
       id: randomUUID(),
@@ -1365,13 +1385,13 @@ export function createApp({
       const originalContentHash = sha256(await fs.promises.readFile(imageFile.path))
       const originalReferenceHashes = await Promise.all(referenceFiles.map(async file => sha256(await fs.promises.readFile(file.path))))
       const importFingerprint = createHash('sha256').update(JSON.stringify({contentHash:originalContentHash,referenceHashes:originalReferenceHashes,prompt:metadata.prompt,assetType:metadata.assetType,tags:metadata.tags,sourceUrl:metadata.sourceUrl,capturedAt:metadata.capturedAt})).digest('hex')
-      const originalPath = imageFile.path
-      const originalReferencePaths = referenceFiles.map(file => file.path)
       const prepare = async () => {
-        await normalizeIncomingPngFiles([imageFile, ...referenceFiles])
-        const { width, height } = await inspectIncomingImage(imageFile.path)
-        const contentHash = imageFile.path === originalPath ? originalContentHash : sha256(await fs.promises.readFile(imageFile.path))
-        const referenceHashes = await Promise.all(referenceFiles.map(async (file, index) => file.path === originalReferencePaths[index]
+        const imageType = imageFile.mimetype
+        const referenceTypes = referenceFiles.map(file => file.mimetype)
+        const [{ width, height }] = await normalizeIncomingPngFiles([imageFile, ...referenceFiles])
+        // Renaming a staged file leaves the hash unchanged; only PNG conversion changes its bytes.
+        const contentHash = imageFile.mimetype === imageType ? originalContentHash : sha256(await fs.promises.readFile(imageFile.path))
+        const referenceHashes = await Promise.all(referenceFiles.map(async (file, index) => file.mimetype === referenceTypes[index]
           ? originalReferenceHashes[index] : sha256(await fs.promises.readFile(file.path))))
         return { width, height, contentHash, referenceHashes }
       }
@@ -1446,16 +1466,7 @@ export function createApp({
       return res.status(400).json({ error: '幂等请求标识无效或不一致' })
     }
 
-    const prepare = async () => {
-      for (const file of uploadedFiles) {
-        const filename = referenceFilename(file)
-        const target = assetStorage.getReferencePath(filename)
-        await fs.promises.rename(file.path, target)
-        Object.assign(file, { path: target, filename })
-      }
-      await normalizeIncomingPngFiles(uploadedFiles)
-    }
-    const prepared = await prepare().then(() => undefined, (error: unknown) => ({ error }))
+    const prepared = await normalizeIncomingPngFiles(uploadedFiles).then(() => undefined, (error: unknown) => ({ error }))
     return writeCoordinator.run(async () => {
       type ReferenceAppendEntry = GalleryImage & { referenceAppendReceipts?: string[] }
       const images: ReferenceAppendEntry[] = await galleryRepository.listImages(scope)
@@ -1534,7 +1545,7 @@ export function createApp({
         const importFingerprint = sha256(Buffer.from(JSON.stringify(['obsidian', note, prompt, originalHash])))
         if (candidates.has(importFingerprint)) continue
 
-        const filename = `${randomUUID()}.${format === 'jpeg' ? 'jpg' : format}`
+        const filename = randomUUID() + rasterExtension(format)
         const file = { filename, path: assetStorage.getImagePath(filename), mimetype: `image/${format}`, size: buffer.length }
         const prepare = async (): Promise<StagedEntry> => {
           staged.push(file)
@@ -1676,8 +1687,8 @@ export function createApp({
       for (const filename of recoveringOriginalResult ? [] : input.referenceFilenames) {
         try {
           const data = await fs.promises.readFile(assetStorage.getReferencePath(filename))
-          const extension = path.extname(filename).toLowerCase()
-          references.push({ data, mimeType: extension === '.png' ? 'image/png' : extension === '.webp' ? 'image/webp' : 'image/jpeg' })
+          const mimeType = rasterMimeType(filename) ?? `image/${(await inspectIncomingImage(data)).format}`
+          references.push({ data, mimeType })
         } catch { throw new TaskError('任务参考图文件不可读，未提交新的生成请求', 404) }
       }
       try {
@@ -1687,14 +1698,14 @@ export function createApp({
           onRequestStartedWithUpstream: control.onRequestStarted,
         })
         control.signal.throwIfAborted()
-        const filename = `gen_${job.id}${extensionForGeneratedImage(generated.mimeType)}`
-        const filePath = assetStorage.getImagePath(filename)
-        const temporary = path.join(path.dirname(filePath), `.${filename}.${randomUUID()}.tmp`)
+        const temporary = assetStorage.getImagePath(`.gen_${job.id}.${randomUUID()}.tmp`)
         let receiptWritten = false
         let published = false
         try {
           await fs.promises.writeFile(temporary, generated.buffer, { flag: 'wx', signal: control.signal, flush: true })
-          const { width, height } = await inspectIncomingImage(temporary)
+          const { width, height, format } = await inspectIncomingImage(temporary)
+          const filename = `gen_${job.id}${rasterExtension(format)}`
+          const filePath = assetStorage.getImagePath(filename)
           const result = { filename, width, height, ...(generated.execution ? { execution: generated.execution } : {}), prompt: input.prompt, provider: input.provider, model, aspectRatio: input.aspectRatio, imageSize: input.imageSize, quality: input.quality }
           const completedAt = new Date().toISOString()
           control.signal.throwIfAborted()
@@ -2266,11 +2277,6 @@ export function createApp({
       }
     }
 
-    if (error instanceof Error && error.message === '仅支持 JPG、PNG、WebP 图片') {
-      res.status(400).json({ error: error.message })
-      return
-    }
-
     if (!res.headersSent && (isAgentApiV1(req) || req.authKind === 'agent')) {
       const status = (error as { status?: number } | null)?.status
       if (status === 400 || status === 413) {
@@ -2378,15 +2384,6 @@ function providerNameForStrategy(
   if (strategy.mode === 'kling') return 'kling'
   if (strategy.mode === 'openai-compatible' || strategy.mode === 'demo') return strategy.mode
   return 'google'
-}
-
-function extensionForGeneratedImage(mimeType: string) {
-  if (mimeType === 'image/webp') return '.webp'
-  return mimeType.includes('jpeg') || mimeType.includes('jpg') ? '.jpg' : '.png'
-}
-
-function isSupportedImageMimeType(mimeType: string) {
-  return ['image/jpeg', 'image/png', 'image/webp'].includes(mimeType)
 }
 
 function parseGeminiImportMetadata(rawMetadata: unknown): {
