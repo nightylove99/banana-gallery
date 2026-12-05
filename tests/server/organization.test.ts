@@ -39,98 +39,86 @@ it('creates empty collections and assigns their first member as cover without ch
 })
 
 const legacyGroup = (id:string,imageIds:string[]) => ({id,name:id,imageIds,coverId:imageIds[0],bestId:imageIds.at(-1),version:2,createdAt:'2026-01-01',updatedAt:'2026-01-02'})
-it('reads legacy mixed, empty, trashed and missing members without writing and splits deterministically',async()=>{
- const raw=[{...legacyGroup('mixed',['0','1','missing']),bestId:'1'},legacyGroup('empty',[]),legacyGroup('work',['1']),legacyGroup('mixed:work',[])]
- const {app,dataFile}=fixture({groups:raw},['1'])
- await request(app).delete('/api/images/1')
- let before=fs.readFileSync(dataFile,'utf8')
- const groups=(await request(app).get('/api/groups')).body
- expect(groups).toHaveLength(5)
- expect(groups.find((g:{id:string})=>g.id==='mixed')).toMatchObject({assetType:'recipe',imageIds:['0','missing'],coverId:'0',version:3})
- const work=groups.find((g:{name:string;assetType:string})=>g.name==='mixed'&&g.assetType==='work')
- expect(work).toMatchObject({imageIds:['1'],coverId:'1',bestId:'1'});expect(work.id).not.toBe('mixed:work')
- await request(app).post('/api/trash/1/restore')
- expect((await request(app).get(`/api/images?group=${encodeURIComponent(work.id)}&assetType=work`)).body.map((i:{id:string})=>i.id)).toEqual(['1'])
- expect((await request(app).get(`/api/gallery/stats?group=${encodeURIComponent(work.id)}&assetType=work`)).body.total).toBe(1)
- await request(app).delete('/api/images/1')
- before=fs.readFileSync(dataFile,'utf8')
- expect(groups.find((g:{id:string})=>g.id==='empty').assetType).toBe('recipe')
- expect(groups.find((g:{id:string})=>g.id==='work').assetType).toBe('work')
+it('reads a split legacy snapshot as one gallery and merges duplicates without losing recoverability', async () => {
+ const groups = [
+  {...legacyGroup('work-folder',['1']),assetType:'work'},
+  {...legacyGroup('recipe-folder',['0','missing']),assetType:'recipe'},
+  legacyGroup('mixed',['0','1']),
+ ]
+ const {app,dataFile}=fixture({groups},['1'])
+ const raw=JSON.parse(fs.readFileSync(dataFile,'utf8'))
+ Object.assign(raw.images[0],{
+  sourceAssetId:'1',title:'Copy title',notes:'Copy notes',tags:['copy'],
+  favorited:true,pinned:true,updatedAt:'2026-11-01',
+ })
+ fs.writeFileSync(dataFile,JSON.stringify(raw))
+ const before=fs.readFileSync(dataFile,'utf8')
  expect((await request(app).get('/api/groups')).body).toEqual(groups)
+ expect((await request(app).get('/api/images?group=mixed')).body.map((image:{id:string})=>image.id)).toEqual(['0','1'])
+ expect((await request(app).get('/api/gallery/stats?group=mixed')).body.total).toBe(2)
+ const images=(await request(app).get('/api/images')).body
+ expect(images).toHaveLength(21)
+ const original=images.find((image:{id:string})=>image.id==='1')
+ const copy=images.find((image:{id:string})=>image.id==='0')
+ expect(original.workCode).toBe('#DE3B4WZZ6K')
+ expect(copy.workCode).toMatch(/^#[0-9A-Z]{10}$/)
+ for (const route of ['/api/images?limit=10','/api/v1/works?limit=10','/api/v1/recipes?limit=10']) {
+  const response=await request(app).get(route+'&q='+encodeURIComponent(copy.workCode.toLowerCase()))
+  expect(response.body.items).toMatchObject([{id:'0',workCode:copy.workCode}])
+  expect(response.body.total).toBe(1)
+ }
+ expect((await request(app).get('/api/gallery/stats?q='+encodeURIComponent(copy.workCode))).body.total).toBe(1)
+ expect((await request(app).get('/api/gallery/works/by-code/'+encodeURIComponent(copy.workCode))).body.id).toBe('0')
+ const duplicates=await request(app).get('/api/gallery/duplicate-pairs').expect(200)
+ expect(duplicates.body.groups[0]).toMatchObject({filename:'a.png',identical:true,keepId:'1',
+  entries:expect.arrayContaining([expect.objectContaining({id:'0',tags:['copy'],updatedAt:'2026-11-01',
+   groups:[{id:'recipe-folder',name:'recipe-folder'},{id:'mixed',name:'mixed'}]})]),
+ })
  expect(fs.readFileSync(dataFile,'utf8')).toBe(before)
- expect((await request(app).patch('/api/groups/mixed').send({expectedVersion:2,name:'stale'})).status).toBe(409)
- expect((await request(app).patch('/api/groups/mixed').send({expectedVersion:3,name:'renamed'})).status).toBe(200)
- expect(JSON.parse(fs.readFileSync(dataFile,'utf8')).resources.groups).toHaveLength(5)
- expect((await request(app).get('/api/groups')).body.find((g:{id:string})=>g.id===work.id)).toEqual(work)
-})
-it('creates independently typed empty folders and rejects mixed or invalid new members',async()=>{
- const {app}=fixture()
- await request(app).post('/api/organization/batch').send({targets:[{id:'1',version:0}],action:{type:'assetType',value:'work'}})
- const work=await request(app).post('/api/groups').send({name:'same',imageIds:[],assetType:'work'})
- const recipe=await request(app).post('/api/groups').send({name:'same',imageIds:[],assetType:'recipe'})
- expect(work.body.assetType).toBe('work');expect(recipe.body.assetType).toBe('recipe')
- expect((await request(app).post('/api/groups').send({name:'bad',imageIds:[],assetType:'invalid'})).status).toBe(400)
- expect((await request(app).post('/api/groups').send({name:'bad',imageIds:['0','1']})).status).toBe(400)
- expect((await request(app).post('/api/groups').send({name:'bad',imageIds:['0'],assetType:'work'})).status).toBe(400)
- expect((await request(app).post('/api/groups').send({name:'inferred',imageIds:['1']})).body.assetType).toBe('work')
- expect((await request(app).patch(`/api/groups/${work.body.id}`).send({expectedVersion:0,assetType:'recipe'})).status).toBe(400)
- expect((await request(app).patch(`/api/groups/${work.body.id}`).send({expectedVersion:0,imageIds:['0']})).status).toBe(400)
- expect((await request(app).patch(`/api/groups/${work.body.id}`).send({expectedVersion:0,imageIds:['1']})).status).toBe(200)
- expect((await request(app).delete(`/api/groups/${recipe.body.id}`).send({expectedVersion:0})).status).toBe(200)
- expect((await request(app).get('/api/groups')).body.some((g:{id:string})=>g.id===work.body.id)).toBe(true)
-})
-it('keeps fixed ownership and old references after reclassification, including missing members',async()=>{
- const {app}=fixture({groups:[{...legacyGroup('typed',['0','missing']),coverId:'missing',assetType:'recipe'}]})
- await request(app).post('/api/organization/batch').send({targets:[{id:'0',version:0}],action:{type:'assetType',value:'work'}})
- expect((await request(app).get('/api/groups')).body[0]).toMatchObject({assetType:'recipe',imageIds:['0','missing']})
- expect((await request(app).patch('/api/groups/typed').send({expectedVersion:2,imageIds:['0','missing','2']})).status).toBe(200)
- expect((await request(app).patch('/api/groups/typed').send({expectedVersion:3,coverId:'0'})).status).toBe(400)
+
+ await request(app).post('/api/gallery/duplicate-pairs/merge').send({keepId:'1',mergeIds:['0']}).expect(200)
+ expect((await request(app).get('/api/images/1')).body).toMatchObject({title:'Copy title',notes:'Copy notes',
+  tags:['gemini-web','copy'],favorited:true,pinned:true,workCode:original.workCode})
+ expect((await request(app).get('/api/images?group=recipe-folder')).body.map((image:{id:string})=>image.id)).toEqual(['1'])
+ const trash=(await request(app).get('/api/trash')).body
+ expect(trash).toMatchObject([{id:'0',workCode:copy.workCode,tags:['copy']}])
+ expect(fs.readFileSync(path.join(path.dirname(dataFile),'images','a.png'),'utf8')).toBe('fixture bytes')
+ await request(app).post('/api/trash/0/restore').send({expectedVersion:trash[0].version}).expect(200)
+ expect((await request(app).get('/api/images/0')).body).toMatchObject({workCode:copy.workCode,title:'Copy title'})
+ expect((await request(app).get('/api/groups')).body[1].imageIds).toEqual(['0','missing','1'])
 })
 
-it('does not persist partial normalization on a failed group write and preserves other resources',async()=>{
- const {app,dataFile}=fixture({groups:[legacyGroup('old',['0'])],preferences:{marker:'keep'}})
+it('allows any active entry in a legacy typed collection without changing unrelated resources',async()=>{
+ const {app,dataFile}=fixture({groups:[{...legacyGroup('old',['0']),assetType:'recipe'}],preferences:{marker:'keep'}},['1'])
  const before=fs.readFileSync(dataFile,'utf8')
  const save=vi.spyOn(JsonGalleryRepository.prototype,'saveResources').mockRejectedValueOnce(new Error('disk unavailable'))
  try {
-  expect((await request(app).patch('/api/groups/old').send({expectedVersion:3,name:'new'})).status).toBe(500)
+  await request(app).patch('/api/groups/old').send({expectedVersion:2,name:'new',imageIds:['0','1']}).expect(500)
   expect(fs.readFileSync(dataFile,'utf8')).toBe(before)
  } finally {save.mockRestore()}
- expect((await request(app).patch('/api/groups/old').send({expectedVersion:3,name:'new'})).status).toBe(200)
+ await request(app).patch('/api/groups/old').send({expectedVersion:2,name:'new',imageIds:['0','1'],coverId:'1'}).expect(200)
+ await request(app).post('/api/groups').send({name:'mixed',imageIds:['0','1']}).expect(201)
  const stored=JSON.parse(fs.readFileSync(dataFile,'utf8')).resources
  expect(stored.preferences).toEqual({marker:'keep'})
- expect(stored.groups[0]).toMatchObject({assetType:'recipe',name:'new',version:4})
- const restarted=new JsonGalleryRepository(dataFile)
- expect((await restarted.readResources()).groups).toEqual((await request(app).get('/api/groups')).body)
+ expect(stored.groups[0]).toMatchObject({name:'new',version:3,imageIds:['0','1'],coverId:'1'})
 })
 
-it.each(['batch','patch'])('freezes legacy ownership before %s reclassification and prevents editing the opposite folder',async(mode)=>{
- const {app}=fixture({groups:[legacyGroup('mixed',['0','1'])]},['1'])
- const before=(await request(app).get('/api/groups')).body
- expect(before).toHaveLength(2)
- if(mode==='batch')await request(app).post('/api/organization/batch').send({targets:[{id:'0',version:0}],action:{type:'assetType',value:'work'}})
- else {
-  const patched=await request(app).patch('/api/images/0').send({expectedVersion:0,assetType:'work'})
-  expect(patched.body.assetType).toBe('recipe') // Metadata endpoint does not accept reclassification.
- }
- expect((await request(app).get('/api/groups')).body).toEqual(before)
- expect((await request(app).get('/api/images?group=mixed&assetType=work')).body).toEqual([])
- const renamed=await request(app).patch('/api/groups/mixed').send({expectedVersion:before[0].version,name:'recipe renamed'})
- expect(renamed.body.assetType).toBe('recipe')
- expect((await request(app).get('/api/groups')).body.find((g:{assetType:string})=>g.assetType==='work').name).toBe('mixed')
-})
-
-it('freezes a legacy work folder before its last member is permanently removed',async()=>{
- const {app}=fixture({groups:[legacyGroup('work',['1'])]},['1'])
- await request(app).delete('/api/images/1')
- const before=(await request(app).get('/api/groups')).body
- expect((await request(app).delete('/api/trash/1').send({confirm:true})).status).toBe(200)
- expect((await request(app).get('/api/groups')).body).toEqual(before)
-})
-it('does not reclassify an image when preserving ownership fails',async()=>{
- const {app}=fixture({groups:[legacyGroup('recipe',['0'])]})
- const save=vi.spyOn(JsonGalleryRepository.prototype,'saveResources').mockRejectedValueOnce(new Error('disk unavailable'))
- try{
-  expect((await request(app).post('/api/organization/batch').send({targets:[{id:'0',version:0}],action:{type:'assetType',value:'work'}})).body.results[0].ok).toBe(false)
-  expect((await request(app).get('/api/images/0')).body.assetType).toBe('recipe')
- }finally{save.mockRestore()}
+it('rejects stale and incompatible merges and leaves edited copies untouched', async () => {
+ const {app,dataFile}=fixture({groups:[legacyGroup('originals',['1'])]},['1'])
+ const raw=JSON.parse(fs.readFileSync(dataFile,'utf8'))
+ raw.images[0].prompt='A different prompt'
+ raw.images[2].filename='other.png'
+ fs.writeFileSync(dataFile,JSON.stringify(raw))
+ const before=fs.readFileSync(dataFile,'utf8')
+ const api=request(app)
+ const scan=await api.get('/api/gallery/duplicate-pairs').expect(200)
+ expect(scan.body.groups[0].identical).toBe(false)
+ const mergeRoute='/api/gallery/duplicate-pairs/merge'
+ await api.post(mergeRoute).send({keepId:'1',mergeIds:['0'],onlyIdentical:true}).expect(409)
+ await api.post(mergeRoute).send({keepId:'1',mergeIds:['0'],expectedVersions:{'0':0,'1':1}}).expect(409)
+ await api.post(mergeRoute).send({keepId:'1',mergeIds:['0','2']}).expect(409)
+ expect(fs.readFileSync(dataFile,'utf8')).toBe(before)
+ await api.post(mergeRoute).send({keepId:'1',mergeIds:['0'],expectedVersions:{'0':0,'1':0}}).expect(200)
+ expect((await api.get('/api/images/1')).body.prompt).toBe('same prompt')
+ expect((await api.get('/api/trash')).body[0].prompt).toBe('A different prompt')
 })

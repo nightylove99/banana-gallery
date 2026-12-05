@@ -197,7 +197,7 @@ test('DetailModal 默认显示预览图，按需查看原图，切换作品后�
   assert.equal(mainImage()?.getAttribute('src'), '/api/assets/images/next.jpg' + preview)
 })
 
-test('DetailModal 下载的是原图文件而非详情预览', async (t) => {
+test('DetailModal 从图库下载地址下载', async (t) => {
   const { dom, user, view } = await renderDetailModal({ ...demoImage, thumbnailVersion: 'v1' })
   t.after(() => { view.unmount(); dom.window.close() })
   let download: [string | null, string] | undefined
@@ -205,7 +205,7 @@ test('DetailModal 下载的是原图文件而非详情预览', async (t) => {
     download = [this.getAttribute('href'), this.download]
   }
   await user.click(within(dom.window.document.body).getByRole('button', { name: '下载图片' }))
-  assert.deepEqual(download, ['/api/assets/images/demo.jpg', 'demo.jpg'])
+  assert.deepEqual(download, ['/api/images/img-1/download', ''])
 })
 
 test('DetailModal 大图元素不会铺满整个遮罩点击区域', async (t) => {
@@ -383,46 +383,17 @@ test('DetailModal 不允许保存空提示词', async (t) => {
   assert.equal(updateCount, 0)
 })
 
-test('DetailModal 对作品显示转入生成和提炼成配方动作', async (t) => {
-  const page = await renderDetailModal({
-    ...demoImage,
-    assetType: 'work',
+for (const assetType of ['work', 'recipe'] as const) {
+  test(`DetailModal 不区分旧类型，图片详情可转入生成（${assetType}）`, async (t) => {
+    const page = await renderDetailModal({ ...demoImage, assetType })
+    t.after(() => { page.view.unmount(); page.dom.window.close() })
+
+    const body = within(page.dom.window.document.body)
+    assert.ok(body.getByRole('button', { name: '转入生成' }))
+    assert.ok(body.getByText('图片详情'))
+    assert.equal(body.queryByRole('button', { name: '提炼成配方' }), null)
   })
-
-  t.after(async () => {
-    await act(async () => {
-      page.view.unmount()
-    })
-    page.dom.window.close()
-  })
-
-  const transferButton = Array.from(page.dom.window.document.querySelectorAll('button')).find(button => button.textContent?.includes('转入生成'))
-  assert.ok(transferButton?.textContent?.includes('转入生成'))
-  assert.ok(within(page.dom.window.document.body).getByRole('button', { name: '提炼成配方' }))
-  assert.equal(within(page.dom.window.document.body).queryByRole('button', { name: '作品更多操作' }), null)
-})
-
-test('DetailModal 对配方显示用此配方生成动作', async (t) => {
-  const page = await renderDetailModal({
-    ...demoImage,
-    assetType: 'recipe',
-    generation: {
-      aspectRatio: '16:9',
-      imageSize: '4K',
-      outputFormat: 'png',
-    },
-  })
-
-  t.after(async () => {
-    await act(async () => {
-      page.view.unmount()
-    })
-    page.dom.window.close()
-  })
-
-  assert.ok(page.dom.window.document.body.textContent?.includes('用此配方生成'))
-  assert.equal(within(page.dom.window.document.body).queryByRole('button', { name: '提炼成配方' }), null)
-})
+}
 
 test('DetailModal 只在详情中展示准确的生成来源与质量', async (t) => {
   const page = await renderDetailModal({

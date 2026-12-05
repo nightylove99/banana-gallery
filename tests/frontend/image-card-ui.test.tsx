@@ -62,21 +62,21 @@ describe('ImageCard UI', () => {
   })
 })
 
-it('keeps the picture clean and groups six actions beside, not inside, the open button', () => {
+it('keeps the picture clean and groups image actions beside, not inside, the open button', () => {
   const { container } = render(<ImageCard image={{ ...baseImage, workCode: '#AA42', favorited: true }}
     onOpen={() => {}} onToggleFavorite={() => {}} onAddToCollection={() => {}}
-    {...{ onExtractRecipe: () => {}, onDelete: () => {} }} />, { wrapper: MemoryRouter })
+    {...{ onCopyImage: () => {}, onDelete: () => {} }} />, { wrapper: MemoryRouter })
   expect(screen.queryByText(baseImage.prompt)).toBeNull()
   expect(container.querySelector('#asset-image-1')?.querySelector('button, a')).toBeNull()
   const dock = within(screen.getByRole('group', { name: '卡片操作', hidden: true }))
   expect(dock.getAllByRole('button', { hidden: true }).map(button => button.getAttribute('aria-label')))
-    .toEqual(['取消喜欢', '加入收藏夹', '提炼成配方', '复制图片编号 #AA42', '移入回收站'])
-  expect(dock.getByTitle('复制图片编号 #AA42').textContent).toBe('#')
+    .toEqual(['取消喜欢', '加入收藏夹', '复制为新条目', '移入回收站'])
+  expect(screen.getByTitle('复制图片编号 #AA42').textContent).toBe('#AA42')
   expect(dock.getByTitle('转入生成').querySelector('svg')?.getAttribute('class')).toContain('lucide-wand')
-  expect(dock.getByTitle('提炼成配方').querySelector('svg')?.getAttribute('class')).toContain('lucide-sparkles')
+  expect(dock.getByTitle('复制为新条目').querySelector('svg')?.getAttribute('class')).toContain('lucide-copy-plus')
 })
 
-it.each([['work', '转入生成'], ['recipe', '用此配方生成']] as const)(
+it.each([['work', '转入生成'], ['recipe', '转入生成']] as const)(
   'shows the detail action label for a %s and only intercepts a regular click', (assetType, label) => {
     const open = vi.fn()
     function LocationProbe() {

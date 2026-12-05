@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { DuplicateGallerySection } from '@/components/DuplicateGallerySection'
+import { useGalleryStore } from '@/hooks/GalleryProvider'
 import { preferenceRequest } from '@/lib/preferences'
 import type { ArchiveStatus } from '@/types'
 
@@ -96,6 +98,7 @@ function ArchiveSection() {
 }
 
 export function StoragePanel() {
+  const gallery = useGalleryStore()
   const [summary, setSummary] = useState<StorageSummary | null>(null)
   const [backup, setBackup] = useState<BackupStatus | null>(null)
   const [policy, setPolicy] = useState<BackupPolicy | undefined>()
@@ -187,7 +190,7 @@ export function StoragePanel() {
       <h2 className="font-semibold text-white">存储与备份</h2>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p>存储空间 <span className="text-zinc-400">
-          {summary ? `${summary.workEntries} 件作品 · 总占用 ${bytes(summary.physicalBytes)} · 缩略图缓存 ${bytes(summary.cache.bytes)}`
+          {summary ? `总占用 ${bytes(summary.physicalBytes)} · 缩略图缓存 ${bytes(summary.cache.bytes)}`
             : storageError ? '暂不可用' : '统计中…'}
         </span></p>
         <button type="button" className={action} disabled={!summary || clearing} onClick={() => void clearCache()}>
@@ -211,6 +214,11 @@ export function StoragePanel() {
           文件异常：缺失原图 {summary.missingImages}、参考图 {summary.missingReferences}，另有 {summary.skipped} 项因不可读或链接未统计。
         </p>
       )}
+      <DuplicateGallerySection onMerged={() => {
+        void loadStorage()
+        void gallery.reload().catch(() => {})
+        void gallery.reloadGroups({ afterWrite: true }).catch(() => {})
+      }} />
       <ArchiveSection />
       <details ref={details} className="border-t border-zinc-800 pt-3">
         <summary className="cursor-pointer text-zinc-300">管理备份与空间明细</summary>

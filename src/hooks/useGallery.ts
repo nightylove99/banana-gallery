@@ -1,47 +1,25 @@
 import { useState, useCallback, useMemo, useSyncExternalStore } from 'react'
-import type { GalleryAssetType, GalleryImage, ViewFilter } from '../types'
+import type { GalleryImage, ViewFilter } from '../types'
 import { useGalleryStore } from './GalleryProvider'
 import { filterGalleryImages, type GalleryQuery } from '../lib/gallery-query'
 import { deleteImage, patchImage } from '../api'
-import {
-  getAssetCount,
-  getTagsForAssetType,
-} from '../lib/gallery-view'
+import { getGalleryTags } from '../lib/gallery-view'
 
 export function useGallery(initialQuery: GalleryQuery = {}) {
   const [query, setQuery] = useState<GalleryQuery>(initialQuery)
   const store = useGalleryStore()
   const { trashCount, groups, groupsLoading, groupsError, allImages, loading, loadingMore, total, stats, error, pendingImages, pendingCount } = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
-  const [assetType, setAssetTypeState] = useState<GalleryAssetType>(initialQuery.assetType || 'recipe')
   const [filter, setFilter] = useState<ViewFilter>(initialQuery.favorites ? 'favorites' : 'all')
   const images = useMemo(
-    () => filterGalleryImages(allImages, { ...query, assetType, favorites: filter === 'favorites', tags: [...new Set([...(query.tags || []), ...(filter.startsWith('tag:') ? [filter.slice(4)] : [])])] }, { includeWorkCode: true }),
-    [allImages, assetType, filter, query],
+    () => filterGalleryImages(allImages, { ...query, favorites: filter === 'favorites', tags: [...new Set([...(query.tags || []), ...(filter.startsWith('tag:') ? [filter.slice(4)] : [])])] }, { includeWorkCode: true }),
+    [allImages, filter, query],
   )
 
-  const tags = useMemo(
-    () => getTagsForAssetType(allImages, assetType),
-    [allImages, assetType],
-  )
-
-  const workCount = useMemo(
-    () => loadingMore && stats ? stats.works : getAssetCount(allImages, 'work'),
-    [allImages, loadingMore, stats],
-  )
-
-  const recipeCount = useMemo(
-    () => loadingMore && stats ? stats.recipes : getAssetCount(allImages, 'recipe'),
-    [allImages, loadingMore, stats],
-  )
-
+  const tags = useMemo(() => getGalleryTags(allImages), [allImages])
   const favoriteCount = useMemo(
-    () => loadingMore && stats ? (assetType === 'work' ? stats.favoriteWorks : stats.favoriteRecipes) : allImages.filter(image => image.assetType === assetType && image.favorited).length,
-    [allImages, assetType, loadingMore, stats],
+    () => loadingMore && stats ? stats.favorites : allImages.filter(image => image.favorited).length,
+    [allImages, loadingMore, stats],
   )
-
-  const setAssetType = useCallback((nextAssetType: GalleryAssetType) => {
-    setAssetTypeState(nextAssetType)
-  }, [])
 
   const toggleFavorite = useCallback(async (id: string) => {
     const image = allImages.find(item => item.id === id)
@@ -78,13 +56,9 @@ export function useGallery(initialQuery: GalleryQuery = {}) {
     images,
     allImages,
     tags,
-    assetType,
-    setAssetType,
     filter,
     setFilter,
     loading,
-    workCount,
-    recipeCount,
     favoriteCount,
     reload: loadImages,
     toggleFavorite,

@@ -1,6 +1,6 @@
 ---
 name: banana-gallery
-description: Use Banana Gallery to inspect images by work code, generate or iterate prompts, reuse external outfit, expression, or pose references, submit resumable reference matrices, or save recipes from another project.
+description: Use Banana Gallery to inspect images by work code, generate or iterate prompts, reuse external outfit, expression, or pose references, submit resumable reference matrices, or save reusable entries from another project into the unified gallery.
 ---
 
 # Banana Gallery
@@ -32,8 +32,8 @@ Use the `id` returned by `generate` as `TASK_ID`. Demo stores a local placeholde
 ## Prompt iteration
 
 1. Write the prompt as a UTF-8 file in the prompt project. Submit with `generate --key PROJECT-SCENE-v1 --prompt-file prompt.txt --provider PROVIDER --model MODEL`. Wait for the task and record its `workCode`.
-2. Read the saved prompt and frozen generation input with `inspect "#WORKCODE" --no-download`, or omit `--no-download` to review the image and references. Quote the code to preserve the `#` in shell commands.
-3. Submit an intentional new iteration with `iterate --from "#WORKCODE" --key PROJECT-SCENE-v2 --prompt-file revised.txt`. This reuses the frozen model and ordered references unless overridden. If no unambiguous frozen input exists, use `generate` with explicit inputs instead. Save a reusable result with `save-recipe --from "#WORKCODE" --title "Reusable recipe"`.
+2. Use `works --query "#WORKCODE"` to locate any saved entry, including older recipes. `inspect "#WORKCODE" --no-download` returns the current prompt, notes and references, separately from the original generation snapshot. Omit `--no-download` to download the image and current references. Quote the code to preserve the `#` in shell commands.
+3. Submit an intentional new iteration with `iterate --from "#WORKCODE" --key PROJECT-SCENE-v2 --prompt-file revised.txt`. This reuses the frozen model and ordered references unless overridden. If no unambiguous frozen input exists, use `generate` with explicit inputs instead. Generation results enter the gallery automatically. Use the legacy `save-recipe --from "#WORKCODE" --title "Reusable entry"` only when you intentionally want a new copy, or `save-recipe --image IMAGE --prompt-file prompt.txt` to upload directly.
 
 `inspect` and `wait` downloads do not overwrite existing files; use the actual `imagePath` or `references[].path` returned by the CLI, since filenames may gain a numeric suffix.
 

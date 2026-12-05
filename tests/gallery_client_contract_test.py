@@ -142,7 +142,7 @@ class GalleryClientContractTest(unittest.TestCase):
         history = cli("history", "--provider", "google", "--status", "completed")["items"]
         self.assertEqual(len(history), 7)
         self.assertNotIn("input", history[0])
-        self.assertEqual(cli("recipes")["total"], 0)
+        self.assertEqual(cli("recipes")["items"], works)
         source = cli("save-recipe", "--from", work["workCode"], "--title", "From work",
                      "--tag", "contract", "--source-type", "openai")
         uploaded = cli("save-recipe", "--image", ref, "--prompt-file", "-", "--title", "From file",
@@ -152,10 +152,10 @@ class GalleryClientContractTest(unittest.TestCase):
         self.assertEqual(full["id"], uploaded["id"])
         self.assertEqual(full["prompt"], "standalone recipe")
         self.assertEqual(cli("inspire", "--query", "From file")[0]["prompt"], "standalone recipe")
-        self.assertEqual(cli("works")["total"], 8)
+        self.assertEqual(cli("works")["total"], 10)
         snapshot = json.loads((root / "gallery-data.json").read_text())
         self.assertFalse(any(item.get("deletedAt") for item in snapshot["images"]))
-        self.assertNotIn(uploaded["sourceAssetId"], {item["id"] for item in snapshot["images"]})
+        self.assertIsNone(uploaded.get("sourceAssetId"))
         legacy = cli("submit", "--from", work["workCode"], "--key", "legacy",
                      "--prompt-file", "-", stdin="legacy replacement")
         self.assertEqual(set(legacy), {"id"})
@@ -187,6 +187,6 @@ class GalleryClientContractTest(unittest.TestCase):
         before = cli("works")["total"]
         uploaded = cli("save-recipe", "--image", root / REFERENCE_NAME, "--prompt", "Agent upload",
                        "--title", "Agent asset", "--tag", "fixture")
-        self.assertEqual(cli("works")["total"], before)
+        self.assertEqual(cli("works")["total"], before + 1)
         self.assertEqual(uploaded["tags"], ["fixture"])
         self.assertEqual(cli("recipes", "--query", "Agent copy")["items"][0]["id"], copied["id"])

@@ -108,7 +108,7 @@ it('serves public v1 works, recipes, references and shared task receipts', async
   const { api } = fixture('cloudflare_access')
   const auth = { Authorization: `Bearer ${token}` }
   await api.get('/api/v1/health').expect(200).expect(({ body }) => expect(body.status).toBe('ok'))
-  await api.get('/api/v1/works?assetType=recipe').set(auth).expect(200)
+  await api.get('/api/v1/works?assetType=work').set(auth).expect(200)
     .expect(({ body }) => expect(body.items).toMatchObject([{ workCode: workCode('work') }]))
   await api.get(`/api/v1/works/${encodeURIComponent(workCode('work'))}/context`).set(auth).expect(200)
     .expect(({ body }) => expect(body.prompt).toBe(work.prompt))
@@ -118,9 +118,9 @@ it('serves public v1 works, recipes, references and shared task receipts', async
   await api.post('/api/v1/recipes').set(auth).field('prompt', 'Uploaded recipe').attach('image', png, 'sample.png').expect(200)
     .expect(({ body }) => expect(body).toMatchObject({ assetType: 'recipe', prompt: 'Uploaded recipe' }))
   await api.get('/api/v1/recipes?fields=full').set(auth).expect(200)
-    .expect(({ body }) => expect(body.items).toHaveLength(2))
+    .expect(({ body }) => expect(body.items).toHaveLength(3))
   await api.get('/api/v1/works').set(auth).expect(200)
-    .expect(({ body }) => expect(body.items).toHaveLength(1))
+    .expect(({ body }) => expect(body.items).toHaveLength(3))
 
   const uploaded = await api.post('/api/v1/references/upload').set(auth).attach('references', png, 'sample.png').expect(200)
   expect(uploaded.body.filenames).toHaveLength(1)

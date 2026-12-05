@@ -68,7 +68,7 @@ export function GallerySearch({ images, query, onChange, onClear, searchInputRef
   return <section aria-label="图库搜索与筛选" className="space-y-2.5 border-b border-[#1E2336] px-3 py-3 sm:px-5">
     <div ref={searchBox} role="search" className="flex min-h-10 items-center gap-2.5 rounded-xl border border-[#25293d] bg-[#11111a] px-3 text-zinc-400 focus-within:border-indigo-400/60 focus-within:ring-2 focus-within:ring-indigo-400/15">
       <Search size={17} className="shrink-0" aria-hidden="true" />
-      <input ref={searchInputRef} type="search" aria-label="搜索图库" aria-description="支持提示词、标题、备注、标签和作品编号" placeholder="搜提示词、标题、备注、标签、#作品编号"
+      <input ref={searchInputRef} type="search" aria-label="搜索图库" aria-description="支持提示词、标题、备注、标签和图片编号" placeholder="搜提示词、标题、备注、标签、#图片编号"
         value={query.q || ''} onChange={event => update({ q: event.target.value })}
         className="min-w-0 flex-1 bg-transparent py-2 text-sm text-zinc-100 outline-none placeholder:text-zinc-500 [&::-webkit-search-cancel-button]:appearance-none" />
       {!!query.q && <button type="button" aria-label="清空搜索" onClick={() => { update({ q: '' }); focusSearch() }}

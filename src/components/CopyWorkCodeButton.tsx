@@ -2,11 +2,10 @@ import { Copy } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 
-export function CopyWorkCodeButton({ code, className, showIcon = true, iconOnly = false }: {
+export function CopyWorkCodeButton({ code, className, showIcon = true }: {
   code: string
   className?: string
   showIcon?: boolean
-  iconOnly?: boolean
 }) {
   return (
     <button
@@ -24,7 +23,7 @@ export function CopyWorkCodeButton({ code, className, showIcon = true, iconOnly 
         }
       }}
     >
-      {iconOnly ? <span aria-hidden>#</span> : <>{code}{showIcon && <Copy size={12} aria-hidden />}</>}
+      {code}{showIcon && <Copy size={12} aria-hidden />}
     </button>
   )
 }

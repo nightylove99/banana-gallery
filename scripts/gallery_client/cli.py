@@ -119,8 +119,8 @@ def build_parser():
     inspect = commands.add_parser("inspect", help="Read a work and its frozen generation context")
     inspect.add_argument("code")
     _download_options(inspect)
-    works = commands.add_parser("works", help="List works newest first, ignoring pins")
-    recipes = commands.add_parser("recipes", help="List saved recipes newest first")
+    works = commands.add_parser("works", help="List gallery entries newest first, ignoring pins")
+    recipes = commands.add_parser("recipes", help="List gallery entries with optional complete prompts")
     for listing in (works, recipes):
         _listing_options(listing)
         listing.add_argument("--query")
@@ -131,7 +131,7 @@ def build_parser():
     history.add_argument("--status", action="extend", nargs="+")
     history.add_argument("--provider")
 
-    save = commands.add_parser("save-recipe", help="Save an existing work or a local image as a recipe")
+    save = commands.add_parser("save-recipe", help="Save a new gallery entry from an existing entry or a local image")
     source = save.add_mutually_exclusive_group(required=True)
     source.add_argument("--from", dest="source_code")
     source.add_argument("--image", type=Path)
@@ -144,7 +144,7 @@ def build_parser():
     submit.add_argument("--from", dest="source_code", required=True)
     submit.add_argument("--prompt-file", required=True)
     submit.add_argument("--key", required=True)
-    inspire = commands.add_parser("inspire", help="Compatibility recipe search with complete prompts")
+    inspire = commands.add_parser("inspire", help="Compatibility gallery search with complete prompts")
     inspire.add_argument("--query", required=True)
     inspire.add_argument("--limit", type=int, default=5)
     return parser

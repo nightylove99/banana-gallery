@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react'
-import { useLocation } from 'react-router-dom'
 import { Settings } from 'lucide-react'
 import { toast } from 'sonner'
 import { Sidebar } from '@/components/Sidebar'
@@ -9,32 +8,23 @@ import { StoragePanel } from '@/components/StoragePanel'
 import { UpdatePanel } from '@/components/UpdatePanel'
 import { MarkdownImportPanel } from '@/components/MarkdownImportPanel'
 import { fetchAccountSummary, fetchRuntimeSettings } from '@/api'
+import { useGalleryStore } from '@/hooks/GalleryProvider'
 import { useSession } from '@/auth/useSession'
-import { useGallery } from '@/hooks/useGallery'
 import { preferenceRequest } from '@/lib/preferences'
-import type { AccountSummary, GalleryAssetType, ProviderConfigStatus, RuntimeSettings } from '@/types'
+import type { AccountSummary, ProviderConfigStatus, RuntimeSettings } from '@/types'
 
 const card = 'space-y-4 rounded-2xl border border-[#1E2336] bg-[#0d0d14] p-5'
 export default function SettingsPage() {
   const python = /\bWindows\b/i.test(navigator.userAgent) ? 'py -3' : 'python3'
   const command = `${python} scripts/banana-gallery.py models --available-only`
-  const gallery = useGallery()
-  const location = useLocation()
+  const gallery = useGalleryStore()
   const { signOut, session } = useSession()
-  const { setAssetType } = gallery
   const [runtime, setRuntime] = useState<RuntimeSettings | null>(null)
   const [account, setAccount] = useState<AccountSummary | null>(null)
   const [providerConfig, setProviderConfig] = useState<ProviderConfigStatus | null>(null)
   const [providerError, setProviderError] = useState('')
   const [modelRevision, setModelRevision] = useState(0)
   const [retry, setRetry] = useState(0)
-
-  useEffect(() => {
-    const state = location.state as { assetType?: GalleryAssetType } | null
-    if (!state?.assetType) return
-    setAssetType(state.assetType)
-    window.history.replaceState({}, '', window.location.pathname)
-  }, [location.state, setAssetType])
 
   useEffect(() => {
     let active = true
@@ -69,9 +59,7 @@ export default function SettingsPage() {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#0a0a10] text-zinc-200 dark">
-      <Sidebar currentPage="settings" assetType={gallery.assetType} filter={gallery.filter} onAssetTypeChange={setAssetType}
-        onFilterChange={gallery.setFilter} tags={gallery.tags} workCount={gallery.workCount} recipeCount={gallery.recipeCount}
-        favoriteCount={gallery.favoriteCount} accountSummary={account} />
+      <Sidebar currentPage="settings" accountSummary={account} />
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <header className="shrink-0 border-b border-[#1E2336] px-6 py-3">
@@ -131,7 +119,7 @@ export default function SettingsPage() {
               )}
               {runtime?.allowServerSideImport && <MarkdownImportPanel onImported={() => {
                 gallery.reload()
-                toast.success('配方导入成功！')
+                toast.success('图片导入成功！')
               }} />}
             </UpdatePanel>
           </div>

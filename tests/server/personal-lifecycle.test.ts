@@ -26,9 +26,9 @@ it('completes the personal lifecycle and restores images, history, materials, gr
   await vi.waitFor(async()=>expect((await request(app).get('/api/generation-tasks')).body.tasks[0].status).toBe('completed'))
   const work=(await request(app).post('/api/generate/save').send({taskId:task.body.id,assetType:'work'})).body
   expect(warmed).toEqual([path.join(imagesDir,recipe.filename),path.join(imagesDir,work.filename)])
-  const group=(await request(app).post('/api/groups').send({name:'同一轮结果',assetType:'work',imageIds:[work.id]})).body
+  const group=(await request(app).post('/api/groups').send({name:'同一轮结果',imageIds:[work.id,recipe.id]})).body
   expect((await request(app).patch(`/api/groups/${group.id}`).send({expectedVersion:0,bestId:work.id})).status).toBe(200)
-  const recipeGroup=await request(app).post('/api/groups').send({name:'同一轮结果',assetType:'recipe',imageIds:[recipe.id]});expect(recipeGroup.status).toBe(201)
+  const recipeGroup=await request(app).post('/api/groups').send({name:'参考图片',imageIds:[recipe.id]});expect(recipeGroup.status).toBe(201)
   const exported=await request(app).post('/api/organization/export').send({imageIds:[recipe.id,work.id]});expect(exported.status).toBe(200);expect(exported.headers['content-type']).toContain('zip')
   await request(app).delete(`/api/images/${work.id}`);expect((await request(app).post(`/api/trash/${work.id}/restore`)).body.sourceAssetId).toBe(recipe.id)
   expect((await request(app).patch('/api/preferences').send({expectedVersion:0,defaultGeneration:{provider:'google',model:'gemini-nano-banana-2.1',aspectRatio:'4:3',imageSize:'2K'},favoriteModels:[]})).status).toBe(200)
@@ -37,7 +37,7 @@ it('completes the personal lifecycle and restores images, history, materials, gr
   const restored=path.join(root,'restored'),service=new GalleryBackups({dataFile,imagesDir,referencesDir,backupDir})
   await service.restoreTo(backup.id,restored)
   const data=JSON.parse(fs.readFileSync(path.join(restored,'gallery-data.json'),'utf8'))
-  expect(data.resources.groups).toHaveLength(2);expect(data.resources.groups[1]).toMatchObject({assetType:'recipe',imageIds:[recipe.id]});expect(data.images).toHaveLength(2);expect(data.resources.referenceCombinations[0].id).toBe(combo.id);expect(data.resources.groups[0].bestId).toBe(work.id);expect(data.resources.preferences.defaultGeneration.aspectRatio).toBe('4:3')
+  expect(data.resources.groups).toHaveLength(2);expect(data.resources.groups[1]).toMatchObject({name:'参考图片',imageIds:[recipe.id]});expect(data.images).toHaveLength(2);expect(data.resources.referenceCombinations[0].id).toBe(combo.id);expect(data.resources.groups[0]).toMatchObject({bestId:work.id,imageIds:[work.id,recipe.id]});expect(data.resources.preferences.defaultGeneration.aspectRatio).toBe('4:3')
   const resources = await new JsonGalleryRepository(path.join(restored, 'gallery-data.json')).readResources()
   expect(resources.generationTasks?.[0]).toMatchObject({ id: task.body.id, status: 'completed' })
   expect(fs.readFileSync(path.join(restored,'public/references',material.versions[0].filename))).toEqual(png)

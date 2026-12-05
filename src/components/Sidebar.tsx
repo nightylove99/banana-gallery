@@ -1,18 +1,16 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Folder, LayoutGrid, Plus, Menu, BookOpen, Heart, Images, LogOut, Settings, Sparkles, Tag, Trash2 } from 'lucide-react'
+import { Folder, LayoutGrid, Plus, Menu, Heart, Images, LogOut, Settings, Sparkles, Tag, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { useSession } from '@/auth/useSession'
 import { useGallery } from '@/hooks/useGallery'
-import { getTagsForAssetType } from '@/lib/gallery-view'
-import { galleryQueryFromParams, galleryQueryToParams } from '@/lib/gallery-query'
+import { galleryBrowserQueryFromParams, galleryQueryToParams } from '@/lib/gallery-query'
 import { fetchAccountSummary } from '@/api'
-import type { AccountSummary, GalleryAssetType, ViewFilter } from '@/types'
+import type { AccountSummary, ViewFilter } from '@/types'
 
 interface SidebarProps {
-  collections?: { id: string; name: string; count: number }[]
   collectionId?: string
   overview?: boolean
   onOverview?: () => void
@@ -20,30 +18,15 @@ interface SidebarProps {
   onNewCollection?: () => void
   onOpenTrash?: () => void
   currentPage: 'gallery' | 'generate' | 'settings' | 'trash'
-  assetType: GalleryAssetType
-  filter: ViewFilter
-  onAssetTypeChange: (assetType: GalleryAssetType) => void
-  onFilterChange: (f: ViewFilter) => void
-  tags: string[]
-  workCount: number
-  recipeCount: number
-  favoriteCount: number
+  filter?: ViewFilter
+  onFilterChange?: (filter: ViewFilter) => void
   accountSummary?: AccountSummary | null
   onSignOut?: () => Promise<void> | void
 }
 
 export function Sidebar({
-  currentPage, collections, collectionId, overview, onOverview, onOpenCollection, onNewCollection, onOpenTrash,
-  assetType,
-  filter,
-  onAssetTypeChange,
-  onFilterChange,
-  tags,
-  workCount,
-  recipeCount,
-  favoriteCount,
-  accountSummary,
-  onSignOut,
+  currentPage, collectionId, overview, onOverview, onOpenCollection, onNewCollection, onOpenTrash,
+  filter = 'all', onFilterChange, accountSummary, onSignOut,
 }: SidebarProps) {
   const gallery = useGallery()
   const [open, setOpen] = useState(false)
@@ -65,47 +48,27 @@ export function Sidebar({
     return () => { active = false }
   }, [accountSummary, sessionKey])
   const viewKey = session ? `banana-gallery-view:${JSON.stringify([session.user.id, session.workspace.id])}:query` : null
-  let savedQuery = galleryQueryFromParams(new URLSearchParams())
-  try { if (viewKey) savedQuery = galleryQueryFromParams(new URLSearchParams(JSON.parse(window.localStorage.getItem(viewKey) || '""'))) } catch { /* Optional browser preference. */ }
+  let savedQuery = galleryBrowserQueryFromParams(new URLSearchParams())
+  try { if (viewKey) savedQuery = galleryBrowserQueryFromParams(new URLSearchParams(JSON.parse(window.localStorage.getItem(viewKey) || '""'))) } catch { /* Optional browser preference. */ }
   const returnQuery = currentPage === 'trash' ? (location.state as { gallerySearch?: string } | null)?.gallerySearch : undefined
-  if (returnQuery) savedQuery = galleryQueryFromParams(new URLSearchParams(returnQuery))
-  const browsingType = currentPage === 'gallery' ? assetType : savedQuery.assetType || assetType
-  const resolvedCollections = useMemo(() => {
-    if (collections) return collections
-    const ids = new Set(gallery.allImages.filter(image => image.assetType === browsingType && !image.deletedAt).map(image => image.id))
-    return gallery.groups.filter(group => (group.assetType || 'recipe') === browsingType).map(group => ({ id: group.id, name: group.name, count: group.imageIds.filter(id => ids.has(id)).length }))
-  }, [collections, gallery.allImages, gallery.groups, browsingType])
-  const resolvedTags = currentPage === 'gallery' ? tags : getTagsForAssetType(gallery.allImages, browsingType)
-  const resolvedFavoriteCount = currentPage === 'gallery' ? favoriteCount : gallery.allImages.filter(image => image.assetType === browsingType && image.favorited && !image.deletedAt).length
+  if (returnQuery) savedQuery = galleryBrowserQueryFromParams(new URLSearchParams(returnQuery))
+  const collections = useMemo(() => {
+    const ids = new Set(gallery.allImages.map(image => image.id))
+    return gallery.groups.map(group => ({ id: group.id, name: group.name, count: group.imageIds.filter(id => ids.has(id)).length }))
+  }, [gallery.allImages, gallery.groups])
   const resolvedAccount = accountSummary === undefined ? (loadedAccount?.key === sessionKey ? loadedAccount.value : null) : accountSummary
 
   const canSignOut = currentPage !== 'settings' && !!session && resolvedAccount?.runtimeMode === 'personal-remote'
 
-  const openAssetType = (nextAssetType: GalleryAssetType) => {
-    const nextFilter: ViewFilter = 'all'
-
-    if (currentPage === 'gallery') {
-      onAssetTypeChange(nextAssetType)
-      if (!onOverview && (nextAssetType !== assetType || nextFilter !== filter)) {
-        onFilterChange(nextFilter)
-      }
-      return
-    }
-
-    if (returnQuery && nextAssetType === browsingType) {
-      navigate({ pathname: '/', search: returnQuery }, { replace: true })
-      return
-    }
-    navigate(`/?${galleryQueryToParams(nextAssetType === browsingType ? { ...savedQuery, assetType: nextAssetType } : { view: 'overview', assetType: nextAssetType })}`)
-  }
-
   const openFilter = (nextFilter: ViewFilter) => {
-    if (currentPage === 'gallery') {
+    if (onFilterChange) {
       onFilterChange(nextFilter)
       return
     }
-
-    navigate(`/?${galleryQueryToParams({ view: 'all', assetType: browsingType, favorites: nextFilter === 'favorites', tags: nextFilter.startsWith('tag:') ? [nextFilter.slice(4)] : [] })}`)
+    const query = nextFilter === 'all'
+      ? savedQuery
+      : { favorites: nextFilter === 'favorites', tags: nextFilter.startsWith('tag:') ? [nextFilter.slice(4)] : [] }
+    navigate({ pathname: '/', search: galleryQueryToParams(query).toString() }, { replace: !!returnQuery && nextFilter === 'all' })
   }
 
   const content = (
@@ -138,43 +101,26 @@ export function Sidebar({
 
       {/* Main nav */}
       <nav className="flex flex-1 flex-col gap-1 overflow-y-auto px-2 pb-4">
-        <div className="mb-1 px-2 text-xs font-medium uppercase tracking-wider text-zinc-500">
-          资源分区
-        </div>
         <NavItem
-          icon={<Images size={16} />}
-          label="作品"
-          count={workCount}
-          active={currentPage === 'gallery' && assetType === 'work'}
-          onClick={() => openAssetType('work')}
+          icon={<LayoutGrid size={16} />}
+          label="概览"
+          active={currentPage === 'gallery' && !!overview}
+          onClick={onOverview ?? (() => navigate('/?view=overview'))}
         />
         <NavItem
-          icon={<BookOpen size={16} />}
-          label="配方"
-          count={recipeCount}
-          active={currentPage === 'gallery' && assetType === 'recipe'}
-          onClick={() => openAssetType('recipe')}
-        />
-
-        <div className="mt-4 mb-1 px-2 text-xs font-medium text-zinc-500 uppercase tracking-wider">
-          当前浏览
-        </div>
-        <NavItem icon={<LayoutGrid size={16} />} label="概览" active={currentPage === 'gallery' && !!overview} onClick={() => onOverview ? onOverview() : navigate(`/?assetType=${browsingType}&view=overview`)} />
-        <NavItem
           icon={<Images size={16} />}
-          label={browsingType === 'work' ? '全部作品' : '全部配方'}
-          count={browsingType === 'work' ? workCount : recipeCount}
+          label="全部图片"
+          count={gallery.loadingMore ? gallery.total : gallery.allImages.length}
           active={currentPage === 'gallery' && !overview && !collectionId && filter === 'all'}
           onClick={() => openFilter('all')}
         />
-        {(<NavItem
-            icon={<Heart size={16} />}
-            label="喜欢"
-            count={resolvedFavoriteCount}
-            active={currentPage === 'gallery' && !collectionId && filter === 'favorites'}
-            onClick={() => openFilter('favorites')}
-          />
-        )}
+        <NavItem
+          icon={<Heart size={16} />}
+          label="喜欢"
+          count={gallery.favoriteCount}
+          active={currentPage === 'gallery' && !collectionId && filter === 'favorites'}
+          onClick={() => openFilter('favorites')}
+        />
         <NavItem
           icon={<Trash2 size={16} />}
           label="回收站"
@@ -189,23 +135,23 @@ export function Sidebar({
           icon={<Settings size={16} />}
           label="设置"
           active={currentPage === 'settings'}
-          onClick={() => navigate('/settings', { state: { assetType } })}
+          onClick={() => navigate('/settings')}
         />
 
         <div className="mt-4 mb-1 flex items-center justify-between px-2 text-xs font-medium text-zinc-500">
           <span>收藏夹</span>
-          <button aria-label="新建收藏夹" title="新建收藏夹" className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white" onClick={() => onNewCollection ? onNewCollection() : navigate(`/?assetType=${browsingType}&view=overview`, { state: { newCollection: true } })}><Plus size={15} /></button>
+          <button aria-label="新建收藏夹" title="新建收藏夹" className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white" onClick={() => onNewCollection ? onNewCollection() : navigate('/', { state: { newCollection: true } })}><Plus size={15} /></button>
         </div>
-        {resolvedCollections.length ? resolvedCollections.map(collection => <NavItem key={collection.id} icon={<Folder size={15} />} label={collection.name} count={collection.count} active={currentPage === 'gallery' && collectionId === collection.id} onClick={() => onOpenCollection ? onOpenCollection(collection.id) : navigate(`/?${galleryQueryToParams({ view: 'all', assetType: browsingType, groupId: collection.id })}`)} />) : gallery.groupsLoading && collections === undefined ? <p className="px-2 text-xs text-zinc-600">正在读取收藏夹…</p> : <p className="px-2 text-xs text-zinc-600">点击 ＋ 新建一个系列</p>}
-        {collections === undefined && gallery.groupsError && <p role="alert" className="px-2 text-xs text-amber-300">{gallery.groupsError}<button onClick={() => void gallery.reloadGroups().catch(() => {})} className="ml-1 underline">重试收藏夹</button></p>}
+        {collections.length ? collections.map(collection => <NavItem key={collection.id} icon={<Folder size={15} />} label={collection.name} count={collection.count} active={currentPage === 'gallery' && collectionId === collection.id} onClick={() => onOpenCollection ? onOpenCollection(collection.id) : navigate(`/?${galleryQueryToParams({ groupId: collection.id })}`)} />) : gallery.groupsLoading ? <p className="px-2 text-xs text-zinc-600">正在读取收藏夹…</p> : <p className="px-2 text-xs text-zinc-600">点击 ＋ 新建一个系列</p>}
+        {currentPage !== 'gallery' && gallery.groupsError && <p role="alert" className="px-2 text-xs text-amber-300">{gallery.groupsError}<button onClick={() => void gallery.reloadGroups().catch(() => {})} className="ml-1 underline">重试收藏夹</button></p>}
         {/* Tags section */}
         <div className="mt-4 mb-1 px-2 text-xs font-medium text-zinc-500 uppercase tracking-wider">
           标签
         </div>
-        {resolvedTags.length === 0 ? (
+        {gallery.tags.length === 0 ? (
           <p className="px-2 text-xs text-zinc-600 italic">暂无标签</p>
         ) : (
-          resolvedTags.map((tag) => (
+          gallery.tags.map((tag) => (
             <NavItem
               key={tag}
               icon={<Tag size={14} />}

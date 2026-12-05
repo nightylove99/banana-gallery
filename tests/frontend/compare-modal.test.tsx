@@ -10,6 +10,7 @@ afterEach(() => { cleanup() })
 
 const sample = (id: string, title: string, prompt: string, favorited = false): GalleryImage => ({
   id,
+  workCode: '#' + id.toUpperCase(),
   filename: `${id}.png`,
   title,
   prompt,
@@ -36,6 +37,8 @@ describe('CompareModal', () => {
     const dialog = screen.getByRole('dialog')
     expect(within(dialog).queryByRole('slider')).toBeNull()
     expect(within(dialog).queryByText('提示词 A')).toBeNull()
+    await user.click(within(dialog).getByRole('button', { name: '复制图片编号 #A' }))
+    expect(await navigator.clipboard.readText()).toBe('#A')
 
     // Toggle info panel and verify prompt diff is shown
     await user.click(within(dialog).getByRole('button', { name: /参数与提示词/ }))
@@ -46,6 +49,7 @@ describe('CompareModal', () => {
     await user.click(within(dialog).getByRole('button', { name: '放大查看 第一张' }))
     expect(within(dialog).getByRole('button', { name: '返回并排对比' })).toBeTruthy()
     expect(within(dialog).getByText(/第一张 · 1 \/ 2/)).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: '复制图片编号 #A' })).toBeTruthy()
 
     await user.keyboard('{ArrowRight}')
     expect(within(dialog).getByText(/第二张 · 2 \/ 2/)).toBeTruthy()

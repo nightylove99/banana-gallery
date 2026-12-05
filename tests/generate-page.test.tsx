@@ -104,6 +104,9 @@ function setupDom(options: SetupDomOptions = {}) {
     const url = String(input)
     const record = { url, init }
     requests.push(record)
+    if (url.endsWith('/download') && init?.method === 'HEAD') {
+      return new Response(null, { headers: { 'Content-Type': 'image/jpeg' } })
+    }
     if (url.startsWith('/api/images')) {
       return Response.json(works)
     }
@@ -828,8 +831,8 @@ test('GeneratePage 复用主界面左侧导航，只切换右侧生成内容', a
 
   const sidebar = page.container.querySelector('aside')
   assert.ok(sidebar)
-  assert.match(sidebar.textContent ?? '', /作品/)
-  assert.match(sidebar.textContent ?? '', /配方/)
+  assert.match(sidebar.textContent ?? '', /全部图片/)
+  assert.doesNotMatch(sidebar.textContent ?? '', /作品|配方/)
   assert.match(sidebar.textContent ?? '', /生成图片/)
   assert.doesNotMatch(sidebar.textContent ?? '', /上传图片/)
   assert.match(sidebar.textContent ?? '', /Banana Gallery/)
@@ -855,6 +858,7 @@ test('GeneratePage 打开生成结果大图后按 Escape 会关闭预览', async
   await page.user.click(page.getByRole('button', {name:'查看来源结果'}))
   const resultImage = page.container.querySelector('img[alt="生成结果"]')
   assert.ok(resultImage)
+  assert.equal(page.queryByRole('button', { name: /存为配方/ }), null)
   await page.user.click(resultImage)
   assert.ok(page.queryByRole('dialog', {name:'大图预览'}))
 

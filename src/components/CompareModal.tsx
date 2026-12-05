@@ -3,6 +3,7 @@ import { ArrowLeft, ChevronLeft, ChevronRight, Heart, Info, Trash2, X } from 'lu
 import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from './ui/dialog'
 import { imageAssetUrl, referenceAssetUrl } from '@/api'
+import { CopyWorkCodeButton } from './CopyWorkCodeButton'
 import { assetTitle } from '@/lib/gallery-query'
 import { cn } from '@/lib/utils'
 import type { GalleryImage } from '@/types'
@@ -120,6 +121,7 @@ export function CompareModal({ images, onClose, returnFocus, onToggleFavorite, o
             <DialogTitle className="text-sm font-medium text-white">
               {expandedImage ? `${assetTitle(expandedImage) || `图 ${expandedIndex + 1}`} · ${expandedIndex + 1} / ${images.length}` : `对比 ${images.length} 张`}
             </DialogTitle>
+            {expandedImage?.workCode && <CopyWorkCodeButton code={expandedImage.workCode} className="px-1 text-xs text-zinc-400 hover:text-white" />}
             <DialogDescription className="hidden text-xs text-zinc-500 sm:inline">
               {expandedImage ? '按左右方向键切换，Esc 返回并排' : '点击任意图片放大看大图'}
             </DialogDescription>
@@ -234,6 +236,8 @@ export function CompareModal({ images, onClose, returnFocus, onToggleFavorite, o
                         className="h-full w-full object-contain select-none"
                       />
                     </button>
+                    {image.workCode && <CopyWorkCodeButton code={image.workCode} showIcon={false}
+                      className="absolute left-2 top-2 bg-black/70 px-2 py-1 text-xs text-zinc-200 hover:bg-black hover:text-white" />}
                     {(onToggleFavorite || onDelete) && (
                       <div
                         role="group"

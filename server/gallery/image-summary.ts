@@ -1,6 +1,6 @@
 import type { GalleryImage } from '../../src/types'
 import { assetSource, assetTitle } from '../../src/lib/gallery-query'
-import { isAvailableWork, workCode } from './work-code'
+import { workCode } from './work-code'
 
 export function galleryImageSummary(image: GalleryImage) {
   const { id, assetType, createdAt, updatedAt, tags, width, height, pinned, favorited } = image
@@ -11,7 +11,7 @@ export function galleryImageSummary(image: GalleryImage) {
     if (excerpt.length === 160) break
   }
   return {
-    id, workCode: isAvailableWork(image) ? workCode(id) : undefined,
+    id, workCode: workCode(id),
     assetType, title: assetTitle(image), createdAt, updatedAt, model: image.generation?.model,
     sourceType: assetSource(image), tags, width, height, pinned, favorited,
     promptExcerpt: excerpt.join(''),

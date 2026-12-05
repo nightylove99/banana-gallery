@@ -35,6 +35,6 @@ export function attachStaticApp(app: Express, staticDir: string) {
 
     res.setHeader('X-Robots-Tag', 'noindex, nofollow')
     res.setHeader('Cache-Control', 'no-store')
-    res.sendFile(indexFile)
+    res.sendFile('index.html', { root: resolvedStaticDir })
   })
 }

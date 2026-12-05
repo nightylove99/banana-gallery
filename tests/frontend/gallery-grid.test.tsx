@@ -13,7 +13,7 @@ function galleryImages(count:number):GalleryImage[]{
 it('bounds mounted cards in a 5000-entry gallery and can jump to an unmounted anchor',()=>{
  const images=galleryImages(5000)
  const ref=createRef<GalleryGridHandle>()
- const view=render(<div data-testid="scroll"><GalleryGrid ref={ref} collections={Array.from({length:7},(_,i)=>({group:{id:`group-${i}`,name:`收藏夹 ${i}`,imageIds:[],version:0,createdAt:'2026-09-12',updatedAt:'2026-09-12'},count:0,assetType:'recipe' as const}))} images={images} loading={false} emptyTitle="empty" emptyDescription="" onOpen={()=>{}} onToggleFavorite={()=>{}}/></div>)
+ const view=render(<div data-testid="scroll"><GalleryGrid ref={ref} collections={Array.from({length:7},(_,i)=>({group:{id:`group-${i}`,name:`收藏夹 ${i}`,imageIds:[],version:0,createdAt:'2026-09-12',updatedAt:'2026-09-12'},count:0}))} images={images} loading={false} emptyTitle="empty" emptyDescription="" onOpen={()=>{}} onToggleFavorite={()=>{}}/></div>)
  expect(view.container.querySelectorAll('[data-asset-id]').length).toBeLessThanOrEqual(120)
  expect(view.container.querySelector('img')?.src).toContain('thumbnail=true')
  act(()=>{ref.current!.scrollToImage('4900')})
@@ -79,7 +79,7 @@ it('keeps overlapping cards memoized when a slow scroll expands the window', () 
  const prompt = vi.fn(() => 'prepared card')
  Object.defineProperty(images[4], 'prompt', { get: prompt })
  const name = vi.fn(() => 'My collection')
- const collections = [{ group: { id: 'group', get name() { return name() }, imageIds: [], version: 0, createdAt: '', updatedAt: '' }, count: 0, assetType: 'recipe' as const }]
+ const collections = [{ group: { id: 'group', get name() { return name() }, imageIds: [], version: 0, createdAt: '', updatedAt: '' }, count: 0 }]
  const view = render(<div data-testid="scroll">
    <GalleryGrid images={images} collections={collections} loading={false} emptyTitle="empty" emptyDescription="" onOpen={() => {}} onToggleFavorite={() => {}} />
  </div>)

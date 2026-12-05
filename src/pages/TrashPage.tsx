@@ -4,7 +4,6 @@ import { TrashCard } from '@/components/TrashCard'
 import { TrashConfirmDialog } from '@/components/TrashConfirmDialog'
 import { TrashPreviewModal } from '@/components/TrashPreviewModal'
 import { TrashSelectionBar } from '@/components/TrashSelectionBar'
-import { useGallery } from '@/hooks/useGallery'
 import { useTrash, type TrashTarget } from '@/hooks/useTrash'
 import { cn } from '@/lib/utils'
 import type { TrashItem } from '@/types'
@@ -18,7 +17,6 @@ interface Confirmation {
 }
 
 export default function TrashPage() {
-  const gallery = useGallery()
   const { items, loading, readError, actionError, status, busy, reload, run } = useTrash()
   const [selecting, setSelecting] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -75,9 +73,7 @@ export default function TrashPage() {
   </>
 
   return <div className="dark flex h-dvh w-screen overflow-hidden bg-[#0a0a10] text-zinc-200">
-    <Sidebar currentPage="trash" assetType={gallery.assetType} filter={gallery.filter}
-      onAssetTypeChange={gallery.setAssetType} onFilterChange={gallery.setFilter} tags={gallery.tags}
-      workCount={gallery.workCount} recipeCount={gallery.recipeCount} favoriteCount={gallery.favoriteCount} />
+    <Sidebar currentPage="trash" />
     <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-[#1e2336] px-3 py-3 sm:px-5">
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">

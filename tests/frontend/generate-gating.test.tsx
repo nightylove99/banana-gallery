@@ -248,7 +248,7 @@ it('a lost submission reply retries the original key and frozen prompt while pre
  expect((page.textarea as HTMLTextAreaElement).value).toBe('next draft')
 })
 
-it('automatic works need only a recipe decision when opening their result',async()=>{
+it('does not offer duplicate save actions for automatically filed results',async()=>{
  const input={prompt:'automatically filed',provider:'google',model:'gemini-nano-banana-2.1',aspectRatio:'2:3',imageSize:'2K',referenceFilenames:['a.png']}
  historyTasks.push({id:'auto-work',key:'auto-work',input,status:'completed',createdAt:'2026-10-12',workSavePending:false,workAssetId:'work-id',result:{...input,filename:'auto.png',width:1024,height:1536}})
  saveGeneratedToGalleryMock.mockResolvedValue({})
@@ -256,8 +256,9 @@ it('automatic works need only a recipe decision when opening their result',async
  await page.user.click(screen.getByRole('button',{name:'任务记录'}))
  const drawer=within(await screen.findByRole('dialog',{name:'任务记录'}))
  expect(drawer.queryByRole('button',{name:'保存作品'})).toBeNull()
- await page.user.click(await drawer.findByRole('button',{name:'存为配方'}))
- expect(saveGeneratedToGalleryMock).toHaveBeenCalledWith(expect.objectContaining({taskId:'auto-work',assetType:'recipe'}))
+ await drawer.findByRole('article')
+ expect(drawer.queryByRole('button',{name:'存为配方'})).toBeNull()
+ expect(saveGeneratedToGalleryMock).not.toHaveBeenCalled()
 })
 
 
@@ -275,16 +276,16 @@ it('does not mark result B saved when result A finishes saving after a history s
     expect(screen.queryByRole('dialog',{name:'任务记录'})).toBeNull()
   }
   await openSource('A')
-  await user.click(within(screen.getByRole('region',{name:'生成结果'})).getByRole('button',{name:'存为配方',exact:true}))
+  await user.click(within(screen.getByRole('region',{name:'生成结果'})).getByRole('button',{name:'保存作品',exact:true}))
   await waitFor(()=>expect(finish).toBeTypeOf('function'))
   await openSource('B')
   await act(async()=>{finish({})})
-  const saveB=within(screen.getByRole('region',{name:'生成结果'})).getByRole('button',{name:'存为配方',exact:true}) as HTMLButtonElement
+  const saveB=within(screen.getByRole('region',{name:'生成结果'})).getByRole('button',{name:'保存作品',exact:true}) as HTMLButtonElement
   expect(saveB.disabled).toBe(false)
   await user.click(saveB)
   expect(saveGeneratedToGalleryMock.mock.calls.map(([input])=>input.filename)).toEqual(['A.png','B.png'])
   await openSource('A')
-  expect(within(screen.getByRole('region',{name:'生成结果'})).getByRole('button',{name:'已存为配方',exact:true})).toHaveProperty('disabled',true)
+  expect(within(screen.getByRole('region',{name:'生成结果'})).getByRole('button',{name:'已保存作品',exact:true})).toHaveProperty('disabled',true)
 })
 
 const historyJob = (id='history-action') => ({id,key:id,scope:{workspaceId:'local-workspace',ownerUserId:'local-user',userId:'local-user'},input:{prompt:'历史输入全文\n第二段',provider:'poe',model:'nano-banana-2',referenceFilenames:['ref-one.png','ref-two.png'],referenceNotes:['面容','姿态'],aspectRatio:'16:9',imageSize:'2K'},status:'completed',createdAt:'2026-11-04T10:00:00Z',updatedAt:'2026-11-04T10:01:00Z',result:{filename:'history.png',prompt:'历史输入全文\n第二段',width:1536,height:1024,provider:'poe',model:'gpt-image-2',aspectRatio:'3:2',quality:'high'}})
@@ -325,12 +326,13 @@ it('lets a draft with intact references detach its missing history and resubmit'
  expect(second.referenceFilenames).toEqual(job.input.referenceFilenames)
 })
 
-it('历史存为配方使用该任务快照和实际生成参数，不使用当前编辑内容',async()=>{
+it('补存旧历史结果使用该任务快照和实际生成参数，不使用当前编辑内容',async()=>{
  const job=historyJob();historyTasks.push(job);saveGeneratedToGalleryMock.mockResolvedValue({})
- const {user,textarea}=await renderPage();await user.type(textarea,'下一份草稿')
+ const {user,textarea}=await renderPage(true);await user.type(textarea,'下一份草稿')
  await user.click(screen.getByRole('button',{name:'任务记录'}))
- await user.click(await screen.findByRole('button',{name:'存为配方',exact:true}))
- expect(saveGeneratedToGalleryMock).toHaveBeenCalledWith(expect.objectContaining({taskId:job.id,filename:'history.png',prompt:job.input.prompt,referenceFilenames:['ref-one.png','ref-two.png'],assetType:'recipe',generation:expect.objectContaining({provider:'poe',model:'gpt-image-2',aspectRatio:'3:2',quality:'high'})}))
+ await user.click(await screen.findByRole('button',{name:'查看来源结果'}))
+ await user.click(await screen.findByRole('button',{name:'保存作品',exact:true}))
+ expect(saveGeneratedToGalleryMock).toHaveBeenCalledWith(expect.objectContaining({taskId:job.id,filename:'history.png',prompt:job.input.prompt,referenceFilenames:['ref-one.png','ref-two.png'],assetType:'work',generation:expect.objectContaining({provider:'poe',model:'gpt-image-2',aspectRatio:'3:2',quality:'high'})}))
  expect((textarea as HTMLTextAreaElement).value).toBe('下一份草稿')
 })
 

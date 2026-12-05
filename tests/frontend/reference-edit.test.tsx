@@ -87,7 +87,7 @@ describe('reference editor in details', () => {
     const { user } = setup()
     await user.click(screen.getByRole('button', { name: '编辑参考图片' }))
     await user.click(screen.getByRole('button', { name: '删除参考图 1' }))
-    await user.click(screen.getByRole('button', { name: '用此配方生成' }))
+    await user.click(screen.getByRole('button', { name: '转入生成' }))
     await user.click(screen.getByRole('button', { name: '保存并继续' }))
     await waitFor(() => expect(screen.getByTestId('generated-references').textContent).toBe('["new.png","a.png"]'))
     expect(save).toHaveBeenCalledOnce()

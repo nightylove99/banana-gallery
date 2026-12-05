@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
 import { cancelRemovedArchives, type ArchiveRecord } from './archive-record'
-import type { GalleryImage, GalleryResources } from '../../src/types'
+import type { GalleryImage, GalleryResources, ResultGroup } from '../../src/types'
 import { normalizeGalleryData } from '../gallery-normalize.ts'
 import { resourceFiles } from './resource-files'
 import { generationTasksFileFor, parseGenerationTaskIndex, readGenerationTaskIndex, splitGenerationResources } from './generation-task-storage.js'
@@ -128,6 +128,10 @@ export class JsonGalleryRepository implements GalleryRepository {
       images,
       ...(archive ? { archiveRecords: [...next, archive] } : changed ? { archiveRecords: next } : {}),
     })
+  }
+
+  async saveImagesAndGroups(images: GalleryImage[], groups: ResultGroup[]): Promise<void> {
+    this.writeData({ images, resources: { ...this.readOnlySnapshot().resources, groups } })
   }
 
   readArchiveSnapshot(): { records: readonly Readonly<ArchiveRecord>[]; images: readonly Readonly<GalleryImage>[] } {

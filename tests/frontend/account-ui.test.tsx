@@ -135,7 +135,7 @@ describe('账户 UI', () => {
     sessionState.authMode = 'cloudflare_access'
     sessionState.session = { user: { id: 'local', email: 'local@fixture.invalid' }, workspace: { id: 'local', name: 'Local' } }
     fetchAccountSummaryMock.mockResolvedValue({ runtimeMode: 'personal-local' })
-    render(<MemoryRouter><Sidebar currentPage="gallery" assetType="recipe" filter="all" onAssetTypeChange={() => {}} onFilterChange={() => {}} tags={[]} workCount={0} recipeCount={0} favoriteCount={0} /></MemoryRouter>)
+    render(<MemoryRouter><Sidebar currentPage="gallery" /></MemoryRouter>)
     expect(screen.queryByRole('button', { name: '退出登录' })).toBeNull()
   })
 
@@ -143,7 +143,7 @@ describe('账户 UI', () => {
     sessionState.authMode = 'cloudflare_access'
     sessionState.session = { user: { id: 'local', email: 'remote@fixture.invalid' }, workspace: { id: 'local', name: 'Local' } }
     fetchAccountSummaryMock.mockResolvedValue({ runtimeMode: 'personal-remote', user: sessionState.session.user, workspace: sessionState.session.workspace, plan: { id: 'personal' } })
-    render(<MemoryRouter><Sidebar currentPage="gallery" assetType="recipe" filter="all" onAssetTypeChange={() => {}} onFilterChange={() => {}} tags={[]} workCount={0} recipeCount={0} favoriteCount={0} /></MemoryRouter>)
+    render(<MemoryRouter><Sidebar currentPage="gallery" /></MemoryRouter>)
     const signOut = await screen.findByRole('button', { name: '退出登录' })
     expect(screen.queryByText('remote@fixture.invalid')).toBeNull()
     expect(screen.queryByText('Access 私有远程访问')).toBeNull()

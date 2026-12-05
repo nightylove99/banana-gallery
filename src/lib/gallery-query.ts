@@ -31,7 +31,7 @@ const compareId = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 export function filterGalleryImages(images: readonly GalleryImage[], query: GalleryQuery, { includeWorkCode = false } = {}): GalleryImage[] {
   const words = (query.q || '').normalize('NFC').toLocaleLowerCase().trim().split(/\s+/).filter(Boolean)
   const sorted = images.filter(image => {
-    if (image.deletedAt || (query.assetType && image.assetType !== query.assetType) || (query.favorites && !image.favorited) || (query.pinned && !image.pinned)) return false
+    if (image.deletedAt || image.purgePending || (query.assetType && image.assetType !== query.assetType) || (query.favorites && !image.favorited) || (query.pinned && !image.pinned)) return false
     if (query.inbox === 'unnamed' && assetTitle(image).trim()) return false
     if (query.inbox === 'untagged' && image.tags.some(tag => !['gemini-web', 'generated', 'imported'].includes(tag))) return false
     if (query.inbox === 'recent' && Date.parse(image.capturedAt || image.createdAt) < Date.now() - 7 * 86400000) return false
@@ -69,6 +69,13 @@ export function galleryQueryFromParams(params: URLSearchParams): GalleryQuery {
     ...(params.get('pinFirst') === '0' ? { pinFirst: false } : {}),
     sort: sort === 'oldest' || sort === 'updated' ? sort : 'newest',
   }
+}
+/** The web gallery is unified; API clients may still use explicit asset types. */
+export function galleryBrowserQueryFromParams(params: URLSearchParams): GalleryQuery {
+  const query = galleryQueryFromParams(params)
+  delete query.assetType
+  if (params.get('view') !== 'overview' || query.groupId) delete query.view
+  return query
 }
 export function galleryQueryToParams(query: GalleryQuery): URLSearchParams {
   const params = new URLSearchParams()

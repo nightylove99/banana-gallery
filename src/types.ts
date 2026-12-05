@@ -30,8 +30,28 @@ export interface GalleryImageGeneration {
   notes?: string
 }
 
-// assetType is absent only in legacy stored resources; /groups projects a fixed type.
+// Formerly typed collections retain this legacy metadata without restricting membership.
 export interface ResultGroup { assetType?: GalleryAssetType; id: string; name: string; imageIds: string[]; coverId?: string; bestId?: string; version: number; createdAt: string; updatedAt: string }
+export interface DuplicateGalleryEntry {
+  id: string
+  workCode: string
+  prompt: string
+  referenceImages: string[]
+  referenceNotes?: string[]
+  title: string
+  notes: string
+  tags: string[]
+  updatedAt: string
+  version: number
+  groups: Array<Pick<ResultGroup, 'id' | 'name'>>
+}
+export interface DuplicateGalleryGroup {
+  filename: string
+  identical: boolean
+  keepId: string
+  entries: DuplicateGalleryEntry[]
+}
+
 export interface GenerationTaskInput {
   execution?: GenerationExecution
   prompt: string

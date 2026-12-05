@@ -33,8 +33,8 @@ function LocationState() {
   const { state } = useLocation()
   return <span hidden data-testid="location-state">{JSON.stringify(state)}</span>
 }
-function mount({ jobs = [job], works = [work], direct, fetched, serverArchiveEnabled = false }: {
-  jobs?: GenerationTask[]; works?: GalleryImage[]; direct?: boolean; fetched?: GalleryImage; serverArchiveEnabled?: boolean
+function mount({ jobs = [job], works = [work], direct, fetched, serverArchiveEnabled = false, downloadAvailable = true }: {
+  jobs?: GenerationTask[]; works?: GalleryImage[]; direct?: boolean; fetched?: GalleryImage; serverArchiveEnabled?: boolean; downloadAvailable?: boolean
 } = {}) {
   let tasks = jobs
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
@@ -51,14 +51,16 @@ function mount({ jobs = [job], works = [work], direct, fetched, serverArchiveEna
     if (url === '/api/reference-library/assets' && init?.method === 'POST') {
       return Response.json({ asset: { currentVersionId: 'v1', versions: [{ id: 'v1', filename: 'result-ref.png' }] } })
     }
-    if (url === '/api/generate/save') return Response.json({ ...work, id: 'recipe', assetType: 'recipe' })
+    if (url === '/api/images/work/download' && init?.method === 'HEAD' && downloadAvailable) {
+      return new Response(null, { headers: { 'Content-Type': 'image/jpeg' } })
+    }
     if (url === '/api/groups' || url === '/api/trash') return Response.json([])
     if (url === '/api/gallery/state') return Response.json({ revision: 'detail', count: works.length, trashCount: 0 })
     return Response.json({}, { status: 404 })
   })
   vi.stubGlobal('fetch', fetcher)
   render(<MemoryRouter initialEntries={[direct
-    ? { pathname: '/', search: '?view=all&assetType=recipe', state: { openImageId: 'work', assetType: 'work' } }
+    ? { pathname: '/', search: '?view=all&assetType=recipe', state: { openImageId: 'work' } }
     : '/generate']}>
     <SessionProvider><RequireAuth><GalleryProvider><Routes>
       <Route path="/generate" element={<GeneratePage />} />
@@ -120,7 +122,7 @@ it('可喜欢已入库作品，并跳转打开同一作品的可编辑图库详�
   expect(await detail.findByRole('button', { name: '取消喜欢' })).toHaveProperty('ariaPressed', 'true')
   await user.click(detail.getByRole('button', { name: '去图库查看' }))
   const gallery = within(await screen.findByRole('dialog', { name: work.prompt }))
-  for (const name of ['编辑提示词', '编辑参考图片', '更多信息', '加入收藏夹', '提炼成配方', '移入回收站']) {
+  for (const name of ['编辑提示词', '编辑参考图片', '更多信息', '加入收藏夹', '复制为新条目', '移入回收站']) {
     expect(gallery.getByRole('button', { name: new RegExp(name) })).toBeTruthy()
   }
   expect(screen.getByTestId('location-state').textContent).toBe('null')
@@ -138,7 +140,7 @@ it('按跳转 ID 读取还未加载的作品，并清理路由 state', async () 
 
 it.each([undefined, { ...work, deletedAt: completedAt }])('不打开无法读取或已回收的跳转作品', async fetched => {
   mount({ works: [], direct: true, fetched })
-  expect(await screen.findByText(/无法打开作品/)).toBeTruthy()
+  expect(await screen.findByText(/无法打开图片/)).toBeTruthy()
   expect(screen.queryByRole('dialog')).toBeNull()
   await waitFor(() => expect(screen.getByTestId('location-state').textContent).toBe('null'))
 })
@@ -160,8 +162,8 @@ it('历史回收站需要确认，取消不发送请求', async () => {
   expect(screen.queryByRole('button', { name: '打开作品 #WORK' })).toBeNull()
 })
 
-it('详情只保留单个下载按钮并默认下载 JPEG，且可按快照存配方', async () => {
-  const { fetcher, user } = mount()
+it('详情只保留单个下载按钮并默认下载 JPEG，不再存为配方', async () => {
+  const { user } = mount()
   const downloads: [string | null, string][] = []
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
     downloads.push([this.getAttribute('href'), this.download])
@@ -169,12 +171,27 @@ it('详情只保留单个下载按钮并默认下载 JPEG，且可按快照存�
   const detail = await openDetail(user)
   await user.click(detail.getByRole('button', { name: '下载', exact: true }))
   expect(detail.queryByRole('button', { name: '下载原图', exact: true })).toBeNull()
-  expect(downloads).toEqual([['/api/images/work/download', '']])
-  await user.click(detail.getByRole('button', { name: '存为配方' }))
-  expect(await detail.findByRole('button', { name: '已存为配方' })).toHaveProperty('disabled', true)
-  const saves = fetcher.mock.calls.filter(([url]) => url === '/api/generate/save')
-  expect(saves).toHaveLength(1)
-  expect(JSON.parse(saves[0][1]!.body as string)).toMatchObject({ taskId: job.id, assetType: 'recipe', prompt: input.prompt, referenceFilenames: input.referenceFilenames })
+  await waitFor(() => expect(downloads).toEqual([['/api/images/work/download', '']]))
+  expect(detail.queryByRole('button', { name: /存为配方/ })).toBeNull()
+})
+
+it('图库条目不可下载时，历史详情和大图下载原始任务结果', async () => {
+  const { user } = mount({ works: [{ ...work, filename: 'edited.png' }], downloadAvailable: false })
+  const downloads: [string | null, string][] = []
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+    downloads.push([this.getAttribute('href'), this.download])
+  })
+  const detail = await openDetail(user)
+  await user.click(detail.getByRole('button', { name: '下载', exact: true }))
+  await waitFor(() => expect(downloads).toEqual([['/api/assets/images/result.png', 'result.png']]))
+  await user.click(detail.getByRole('button', { name: '关闭详情' }))
+  await user.click(screen.getByRole('button', { name: '打开作品 #WORK' }))
+  const preview = within(await screen.findByRole('dialog', { name: '大图预览' }))
+  await user.click(preview.getByRole('button', { name: '下载', exact: true }))
+  await waitFor(() => expect(downloads).toEqual([
+    ['/api/assets/images/result.png', 'result.png'],
+    ['/api/assets/images/result.png', 'result.png'],
+  ]))
 })
 
 it('在详情内切换到来源任务，不打开生成页的结果区', async () => {

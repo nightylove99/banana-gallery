@@ -23,23 +23,36 @@ function downloadFile(src: string, filename: string) {
   anchor.click()
 }
 
-export function downloadGenerationResult(filename: string, src = imageAssetUrl(filename)) {
+function downloadGenerationResult(filename: string, src = imageAssetUrl(filename)) {
   if (!filename || /[/\\]/.test(filename)) throw new Error('图片文件名无效，无法下载')
   downloadFile(src, filename)
 }
 
-export function downloadWorkJpeg(id: string) {
+function downloadWorkJpeg(id: string) {
   // The attachment response supplies the filename, including the server's date and work code.
   downloadFile(workDownloadUrl(id), '')
 }
 
-async function dispatchAutomaticDownload(id: string, canDownload: () => boolean) {
+async function checkWorkJpeg(id: string) {
   await withApiResponse(workDownloadUrl(id), { method: 'HEAD', cache: 'no-store' }, async response => {
     if (!response.ok || response.redirected || !response.headers.get('Content-Type')?.startsWith('image/jpeg')) {
       await readApiJson(response, '作品暂不可下载')
       throw new Error('作品暂不可下载')
     }
   })
+}
+
+export async function downloadGenerationImage(filename: string, workId?: string, src?: string) {
+  // The linked entry can have been trashed since this task or its gallery data was loaded.
+  if (workId && await checkWorkJpeg(workId).then(() => true).catch(() => false)) {
+    downloadWorkJpeg(workId)
+    return
+  }
+  downloadGenerationResult(filename, src)
+}
+
+async function dispatchAutomaticDownload(id: string, canDownload: () => boolean) {
+  await checkWorkJpeg(id)
   if (!canDownload()) return false
   downloadWorkJpeg(id)
   return true

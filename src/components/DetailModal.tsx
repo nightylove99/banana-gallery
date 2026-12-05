@@ -10,9 +10,9 @@ import {
 } from '@/components/ui/dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { ChevronLeft, ChevronRight, FolderPlus, Pin, Heart, Download, Copy, Check, ChevronDown, ChevronUp, X, Plus, Sparkles, Trash2, Pencil, Maximize } from 'lucide-react'
+import { ChevronLeft, ChevronRight, FolderPlus, Pin, Heart, Download, Copy, CopyPlus, Check, ChevronDown, ChevronUp, X, Plus, Sparkles, Trash2, Pencil, Maximize } from 'lucide-react'
 import { toast } from 'sonner'
-import { createRecipeFromImage, imageAssetUrl } from '@/api'
+import { imageAssetUrl, workDownloadUrl } from '@/api'
 import { buildGeneratePageState } from '@/lib/generate-state'
 import { cn } from '@/lib/utils'
 import { ReferenceImageEditor, type ReferenceImageEditorHandle } from './ReferenceImageEditor'
@@ -52,8 +52,8 @@ interface DetailModalProps {
   onNext?: () => void
   positionLabel?: string
   onReferencesUpdated?: (image: GalleryImage) => void
-  onExtractRecipe?: (id: string) => void
-  extracting?: boolean
+  onCopyImage?: (id: string) => void
+  copying?: boolean
   relatedImages?: GalleryImage[]
   onOpenRelated?: (image: GalleryImage) => void
   keepOpenAfterDelete?: boolean
@@ -68,7 +68,7 @@ export function DetailModal({
   onUpdatePrompt,
   onUpdateMetadata, onReload, onPrevious, onNext, positionLabel,
   onReferencesUpdated,
-  onExtractRecipe, extracting,
+  onCopyImage, copying,
   onDelete, keepOpenAfterDelete, relatedImages = [], onOpenRelated,
 }: DetailModalProps) {
   const navigate = useNavigate()
@@ -203,7 +203,6 @@ export function DetailModal({
     ? `${imgSrc}?thumbnail=true&size=preview&v=${encodeURIComponent(image.thumbnailVersion)}`
     : imgSrc
   const isLongPrompt = image.prompt.length > 200
-  const isRecipe = image.assetType === 'recipe'
   const zoomImageClass = getZoomImageClass(zoomImage)
   const openWorkZoom = (src: string, img?: HTMLImageElement | null) => {
     setZoomImage({
@@ -285,10 +284,10 @@ export function DetailModal({
   }
 
   const handleDownload = () => {
-    const a = document.createElement('a')
-    a.href = imgSrc
-    a.download = image.filename
-    a.click()
+    const anchor = document.createElement('a')
+    anchor.href = readOnly ? imgSrc : workDownloadUrl(image.id)
+    anchor.download = readOnly ? image.filename : ''
+    anchor.click()
   }
 
   const handleAddTag = async (base = image) => {
@@ -323,7 +322,6 @@ export function DetailModal({
   const moreCount = Number(!!persistedTitle) + Number(!!persistedNotes) + Number(!!image.pinned) + image.tags.length
   const moreId = `asset-metadata-${image.id}`
   const favoriteLabel = image.favorited ? '取消喜欢' : '喜欢'
-  const generateLabel = isRecipe ? '用此配方生成' : '转入生成'
 
   return (
     <>
@@ -387,14 +385,14 @@ export function DetailModal({
         >
           <DialogTitle className="sr-only">{assetTitle(image) || image.prompt.slice(0, 50)}</DialogTitle>
           <DialogDescription className="sr-only">
-            查看{isRecipe ? '配方' : '作品'}详情、提示词、参考图和相关操作。
+            查看图片详情、提示词、参考图和相关操作。
           </DialogDescription>
 
           <div className="grid h-[86dvh] min-h-0 grid-rows-[auto_minmax(0,1fr)] md:h-[85vh] md:grid-cols-[minmax(0,1fr)_420px]">
             <header className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-[#1E2336] px-3 py-2 md:col-start-2 md:row-start-1">
               <div className="flex min-w-0 flex-wrap items-center gap-x-2">
-                <span className="whitespace-nowrap text-sm font-medium text-zinc-200">{readOnly ? '本次生成快照' : isRecipe ? '配方详情' : '作品详情'}</span>
-                {!isRecipe && image.workCode && <CopyWorkCodeButton code={image.workCode} className="min-h-8 px-1 text-[11px] text-zinc-400 hover:bg-white/5 hover:text-zinc-200" />}
+                <span className="whitespace-nowrap text-sm font-medium text-zinc-200">{readOnly ? '本次生成快照' : '图片详情'}</span>
+                {image.workCode && <CopyWorkCodeButton code={image.workCode} className="min-h-8 px-1 text-[11px] text-zinc-400 hover:bg-white/5 hover:text-zinc-200" />}
               </div>
               <button aria-label="关闭详情" onClick={requestClose} className={cn(iconAction, 'ml-auto h-8 w-8 hover:text-white md:order-last')}><X size={16} /></button>
               <div className="flex shrink-0 flex-wrap gap-1 md:hidden">
@@ -435,20 +433,17 @@ export function DetailModal({
                     <button onClick={() => requestAction(latest => {
                       closeDetail(); navigate('/generate', { state: buildGeneratePageState(latest) })
                     })} className={alternateDetailAction}>
-                      <Sparkles size={14} className="shrink-0" />{generateLabel}
+                      <Sparkles size={14} className="shrink-0" />转入生成
                     </button>
                     {onToggleFavorite && <button aria-label={favoriteLabel} title={favoriteLabel} aria-pressed={image.favorited} onClick={() => onToggleFavorite(image.id)} className={cn(iconAction, 'hover:text-rose-400')}>
                       <Heart size={16} className={image.favorited ? 'fill-rose-400 text-rose-400' : ''} />
                     </button>}
                     {onDelete && <button aria-label="移入回收站" title="移入回收站" onClick={requestDeleteConfirmation} className={cn(iconAction, 'hover:bg-red-950/40 hover:text-red-400')}><Trash2 size={16} /></button>}
                   </div>
-                  <div aria-label="其他操作" className={cn('grid grid-cols-2 gap-1', isRecipe ? '@min-[250px]:grid-cols-3' : '@min-[315px]:grid-cols-4')}>
+                  <div aria-label="其他操作" className="flex flex-wrap gap-1">
                     {onAddToCollection && <button aria-label="加入收藏夹" title="加入收藏夹" onClick={() => onAddToCollection(image)} className={secondaryAction}><FolderPlus size={14} />收藏夹</button>}
-                    {!isRecipe && <button aria-label="提炼成配方" title="提炼成配方" disabled={extracting} onClick={() => requestAction(async latest => {
-                      if (onExtractRecipe) { onExtractRecipe(latest.id); return }
-                      try { await createRecipeFromImage(latest.id); toast.success('已提炼为配方') }
-                      catch { toast.error('提炼失败，请重试') }
-                    })} className={secondaryAction}><Sparkles size={14} />提炼配方</button>}
+                    {onCopyImage && <button type="button" disabled={copying} onClick={() => requestAction(latest => onCopyImage(latest.id))}
+                      className={secondaryAction}><CopyPlus size={14} />复制为新条目</button>}
                     <button aria-label="用这张图继续修改" title="用这张图继续修改" disabled={creatingReference}
                       onClick={() => requestAction(continueEditing)} className={secondaryAction}><Pencil size={14} />继续修改</button>
                     <button aria-label="下载图片" onClick={handleDownload}
@@ -507,7 +502,6 @@ export function DetailModal({
                 </div>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-zinc-400">
                   <span>创建时间：{createdDate}</span>
-                  {!readOnly && <span>类型：{isRecipe ? '配方' : '作品'}</span>}
                   {generationContext}
                   {image.sourceUrl && /^https?:\/\//i.test(image.sourceUrl) && <a href={image.sourceUrl} target="_blank" rel="noopener noreferrer" className="text-indigo-300 hover:text-indigo-200">打开原网页 ↗</a>}
                   {image.capturedAt && <span>采集时间：{new Date(image.capturedAt).toLocaleString()}</span>}
@@ -627,7 +621,7 @@ export function DetailModal({
                 </button>
                 <div id={moreId} hidden={!moreOpen}>
                   {onUpdateMetadata && <section className="space-y-2 border-b border-zinc-800 p-4">
-                    <label className="block text-xs text-zinc-500">标题<input aria-label="标题" value={draftTitle} maxLength={200} onChange={event => setDraftTitle(event.target.value)} placeholder="给这份配方或作品起个名字" className="mt-1 w-full rounded border border-zinc-700 bg-zinc-900 p-2 text-sm text-zinc-200" /></label>
+                    <label className="block text-xs text-zinc-500">标题<input aria-label="标题" value={draftTitle} maxLength={200} onChange={event => setDraftTitle(event.target.value)} placeholder="给这张图片起个名字" className="mt-1 w-full rounded border border-zinc-700 bg-zinc-900 p-2 text-sm text-zinc-200" /></label>
                     <label className="block text-xs text-zinc-500">备注<textarea aria-label="备注" value={draftNotes} maxLength={10000} onChange={event => setDraftNotes(event.target.value)} placeholder="使用心得、待调整的地方…" rows={2} className="mt-1 w-full rounded border border-zinc-700 bg-zinc-900 p-2 text-sm text-zinc-200" /></label>
                     <button disabled={!metadataDirty || savingMetadata} onClick={() => void handleSaveMetadata()} className="rounded bg-indigo-600 px-3 py-2 text-xs text-white disabled:opacity-40">保存标题与备注</button>
                     <button onClick={async () => { try { await onUpdateMetadata(image.id, { pinned: !image.pinned }, image.version || 0) } catch (error) { setOperationError(error instanceof Error ? error.message : '置顶失败') } }} className="flex items-center gap-1 p-2 text-xs text-zinc-400"><Pin size={14} />{image.pinned ? '取消置顶' : '置顶常用'}</button>

@@ -12,7 +12,7 @@ import type { GalleryImage } from '../../src/types'
 import type { GalleryAnchor } from '../../src/components/GalleryGrid'
 import { useGalleryPosition } from '../../src/hooks/useGalleryPosition'
 const prefix = 'banana-gallery-view:["positions","positions"]'
-const query = 'view=all&assetType=recipe'
+const query = ''
 const images: GalleryImage[] = Array.from({length:240},(_,i)=>({id:String(i),filename:`${i}.png`,prompt:`image ${i}`,referenceImages:[],tags:[],favorited:false,assetType:'recipe',createdAt:new Date(Date.parse('2026-11-04')-i*1000).toISOString(),width:100,height:150}))
 let nextPage: (()=>void) | undefined
 let delayPages = false
@@ -108,15 +108,15 @@ it('waits for remaining pages before restoring an anchor near a partial page bou
   await waitFor(()=>expect(container.scrollTop).toBe(20+29*358.5))
 })
 it('flushes a pending anchor when changing collections and restores its independent position',async()=>{
-  const view=mount('view=all&group=earth&assetType=recipe')
+  const view=mount('group=earth')
   await screen.findByRole('button',{name:'管理收藏夹'})
   await waitFor(()=>expect(view.container.querySelector('#asset-0')).toBeTruthy())
   await act(async()=>{await new Promise(resolve=>setTimeout(resolve,30))})
   const c=view.container.querySelector('[data-gallery-grid]')!.parentElement!
   act(()=>{c.scrollTop=358.50;fireEvent.scroll(c)})
-  const key=prefix+':position:view=all&group=earth&assetType=recipe'
+  const key=prefix+':position:group=earth'
   expect(values.has(key)).toBe(false)
-  await userEvent.setup().click(screen.getByRole('button',{name:/^全部配方\s*240$/}))
+  await userEvent.setup().click(screen.getByRole('button',{name:/^全部图片\s*240$/}))
   await waitFor(()=>expect(c.scrollTop).toBe(0))
   const saved=JSON.parse(values.get(key)!)
   expect(saved).toMatchObject({id:expect.any(String)})
@@ -151,7 +151,7 @@ function Back() {
 }
 
 it.each(['sidebar', 'back'])('restores the filtered gallery and scroll anchor after returning from trash via %s', async method => {
-  const search = 'view=all&group=earth&q=image&assetType=recipe'
+  const search = 'group=earth&q=image'
   const view = render(<MemoryRouter initialEntries={['/?' + search]}>
     <SessionProvider><RequireAuth><GalleryProvider>
       <Routes><Route path="/" element={<GalleryPage />} /><Route path="/trash" element={<TrashPage />} /></Routes>
@@ -171,7 +171,7 @@ it.each(['sidebar', 'back'])('restores the filtered gallery and scroll anchor af
   await screen.findByRole('heading', { name: '回收站' })
   const saved = JSON.parse(values.get(prefix + ':position:' + search) || 'null')
   expect(saved).toMatchObject({ id: expect.any(String) })
-  await user.click(screen.getByRole('button', { name: method === 'sidebar' ? /^配方\s*240$/ : '浏览器返回' }))
+  await user.click(screen.getByRole('button', { name: method === 'sidebar' ? /^全部图片\s*240$/ : '浏览器返回' }))
   await screen.findByRole('button', { name: '管理收藏夹' })
   expect(screen.getByTestId('url').textContent).toBe('?' + search)
   await waitFor(() => expect(getScroller()?.scrollTop).toBe(20 + Math.floor(Number(saved.id) / 4) * 358.5 - saved.offset))

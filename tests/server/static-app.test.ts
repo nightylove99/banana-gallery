@@ -16,10 +16,11 @@ afterEach(() => {
   }
 })
 
-function createStaticTestApp() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'banana-gallery-static-'))
-  tempRoots.push(root)
-  fs.mkdirSync(path.join(root, 'assets'))
+function createStaticTestApp(hidden = false) {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'banana-gallery-static-'))
+  tempRoots.push(temporary)
+  const root = hidden ? path.join(temporary, '.worktree', 'dist') : temporary
+  fs.mkdirSync(path.join(root, 'assets'), { recursive: true })
   fs.writeFileSync(path.join(root, 'index.html'), '<!doctype html><title>Banana Gallery</title>')
   fs.writeFileSync(path.join(root, 'assets', 'app.js'), 'window.banana = true')
 
@@ -43,6 +44,12 @@ describe('attachStaticApp', () => {
       expect(route.text).toContain('<title>Banana Gallery</title>')
       expect(route.headers['x-robots-tag']).toBe('noindex, nofollow')
     }
+  })
+
+  it('serves SPA routes when dist is under a hidden worktree directory', async () => {
+    const app = createStaticTestApp(true)
+    await request(app).get('/?assetType=recipe').expect(200, /Banana Gallery/)
+    await request(app).get('/settings').expect(200, /Banana Gallery/)
   })
 
   it('不会把未知 API 或受保护资源路径回退成前端 HTML', async () => {

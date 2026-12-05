@@ -217,6 +217,10 @@ export async function purgeTrashItem(id: string, expectedVersion: number) {
   await assertOk(res, '清理失败，请重试')
 }
 
+export function copyGalleryImage(id: string) {
+  return requestApiJson<GalleryImage>(`${BASE}/images/${encodeURIComponent(id)}/copy`, '复制图片失败', { method: 'POST' })
+}
+
 export async function createRecipeFromImage(id: string) {
   return requestApiJson<GalleryImage>(`${BASE}/images/${id}/recipe`, '提炼配方失败', { method: 'POST' })
 }

@@ -11,9 +11,9 @@ it('previews only the current item and keeps navigation locked while confirming 
   const user = userEvent.setup()
   const { promise, resolve } = Promise.withResolvers<Response>()
   const items = ['one', 'two', 'three'].map(id => ({
-    id, filename: id + '.png', title: id, prompt: '完整提示词 ' + id, referenceImages: [id + '-ref.png'],
+    id, workCode: '#' + id.toUpperCase(), filename: id + '.png', generation: { title: id }, prompt: '完整提示词 ' + id, referenceImages: [id + '-ref.png'],
     createdAt: '2026-09-11', deletedAt: '2026-09-11T08:00:00Z', version: 1, width: 300, height: 200,
-    tags: [], favorited: false, assetType: 'work',
+    tags: [], favorited: false, assetType: 'recipe',
   }))
   vi.stubGlobal('fetch', async (url: string) => {
     if (url === '/api/session') return Response.json({ user: { id: 'preview', email: 'test@local' }, workspace: { id: 'preview', name: 'Test' } })
@@ -24,12 +24,15 @@ it('previews only the current item and keeps navigation locked while confirming 
     return Response.json({}, { status: 404 })
   })
   render(<MemoryRouter initialEntries={['/trash']}><App /></MemoryRouter>)
-  await user.click(await screen.findByRole('button', { name: '打开 one' }))
+  expect(await screen.findByRole('button', { name: '复制图片编号 #ONE' })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '打开 one' }))
   let preview = screen.getByRole('dialog', { name: 'one' })
   expect(within(preview).getAllByRole('img').map(img => img.getAttribute('src'))).toEqual(['/api/assets/images/one.png', '/api/assets/references/one-ref.png'])
   expect(within(preview).getByText('完整提示词 one')).toBeTruthy()
   expect(within(preview).getByText('300 × 200')).toBeTruthy()
   expect(within(preview).queryByRole('button', { name: /编辑|喜欢|生成|收藏夹|提炼/ })).toBeNull()
+  await user.click(within(preview).getByRole('button', { name: '复制图片编号 #ONE' }))
+  expect(await navigator.clipboard.readText()).toBe('#ONE')
   await user.click(within(preview).getByRole('button', { name: '复制提示词' }))
   expect(await navigator.clipboard.readText()).toBe('完整提示词 one')
   await user.click(within(preview).getByRole('button', { name: '永久删除' }))

@@ -191,8 +191,8 @@ function mergeHistoryTasks(full: GenerationTask[] | null, recent: GenerationTask
  return [...merged.values()]
 }
 
-type Props={works?:ReactNode;hasWork?:(job:GenerationTask)=>boolean;revision:number;requestFull?:boolean;fullRetryKey?:number;onHistoryMeta?:(meta:GenerationHistoryMeta)=>void;onResult:(job:GenerationTask)=>void;onPreview:(job:GenerationTask)=>void;onPreviewReference?:(filename:string,label:string)=>void;onDraft:(job:GenerationTask)=>void;onContinue:(job:GenerationTask)=>Promise<void>;onSaveRecipe:(job:GenerationTask)=>Promise<void>;onTasks?:(tasks:GenerationTask[],options?:{fullHistory?:boolean;recentTasks?:GenerationTask[]})=>void;onRetryGeneration?:(job:GenerationTask)=>Promise<void>;onResumeResult?:(job:GenerationTask)=>Promise<void>;onRetrySave?:(job:GenerationTask)=>Promise<void>;pendingQueryIds?:string[];pendingRetryId?:string;pendingSubmission?:boolean}
-export function GenerationHistory({works,hasWork,revision,requestFull=false,fullRetryKey=0,onHistoryMeta,onResult,onPreview,onPreviewReference,onDraft,onContinue,onSaveRecipe,onTasks,onRetryGeneration,onResumeResult,onRetrySave,pendingQueryIds=[],pendingRetryId,pendingSubmission=false}:Props){
+type Props={works?:ReactNode;hasWork?:(job:GenerationTask)=>boolean;revision:number;requestFull?:boolean;fullRetryKey?:number;onHistoryMeta?:(meta:GenerationHistoryMeta)=>void;onResult:(job:GenerationTask)=>void;onPreview:(job:GenerationTask)=>void;onPreviewReference?:(filename:string,label:string)=>void;onDraft:(job:GenerationTask)=>void;onContinue:(job:GenerationTask)=>Promise<void>;onTasks?:(tasks:GenerationTask[],options?:{fullHistory?:boolean;recentTasks?:GenerationTask[]})=>void;onRetryGeneration?:(job:GenerationTask)=>Promise<void>;onResumeResult?:(job:GenerationTask)=>Promise<void>;onRetrySave?:(job:GenerationTask)=>Promise<void>;pendingQueryIds?:string[];pendingRetryId?:string;pendingSubmission?:boolean}
+export function GenerationHistory({works,hasWork,revision,requestFull=false,fullRetryKey=0,onHistoryMeta,onResult,onPreview,onPreviewReference,onDraft,onContinue,onTasks,onRetryGeneration,onResumeResult,onRetrySave,pendingQueryIds=[],pendingRetryId,pendingSubmission=false}:Props){
  const [expanded,setExpanded]=useState(false)
  const listId=useId()
  const standalone=works===undefined
@@ -230,7 +230,7 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
  },[selectTab])
  const onTasksRef=useRef(onTasks);onTasksRef.current=onTasks
  const onHistoryMetaRef=useRef(onHistoryMeta);onHistoryMetaRef.current=onHistoryMeta
- const [savedRecipes,setSavedRecipes]=useState<string[]>([]),[recentTasks,setRecentTasks]=useState<GenerationTask[]>([])
+ const [recentTasks,setRecentTasks]=useState<GenerationTask[]>([])
  const recentTasksRef=useRef<GenerationTask[]>([])
  const lastRead=useRef<{startedAt:number;statuses:Map<string,GenerationTask['status']>}|null>(null)
  const [dismissedFailures,setDismissedFailures]=useState<Set<string>>(()=>{
@@ -505,7 +505,7 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
  <div className="flex flex-wrap items-center gap-2">
  <fieldset disabled={bulkBusy||!!rowBusy[job.id]} className="flex min-w-0 max-w-full flex-wrap gap-1.5 text-xs sm:gap-2 [&>button]:rounded-md [&>button]:border [&>button]:border-zinc-700 [&>button]:px-2 sm:[&>button]:px-2.5 [&>button]:py-1 [&>button]:text-zinc-300 [&>button:hover]:bg-zinc-800 [&>button:disabled]:opacity-50">
  {!job.purgePending&&<>
- {job.result&&<><button onClick={()=>leaveDrawer(()=>void runJob(job,'continue',()=>onContinue(job)))}>{rowBusy[job.id]==='continue'?'打开中…':'继续修改'}</button><button disabled={savedRecipes.includes(job.id)} onClick={()=>void runJob(job,'recipe',async()=>{await onSaveRecipe(job);setSavedRecipes(ids=>[...ids,job.id])})}>{rowBusy[job.id]==='recipe'?'保存中…':savedRecipes.includes(job.id)?'已存为配方':'存为配方'}</button></>}
+ {job.result&&<button onClick={()=>leaveDrawer(()=>void runJob(job,'continue',()=>onContinue(job)))}>{rowBusy[job.id]==='continue'?'打开中…':'继续修改'}</button>}
  <CopyPromptButton prompt={job.input.prompt}/><button onClick={()=>leaveDrawer(()=>onDraft(job))}>另开草稿</button>{sourceTask?.result&&<button onClick={()=>leaveDrawer(()=>onResult(sourceTask))}>查看来源结果</button>}
  {job.status==='queued'&&!hasOriginalResult(job)&&<button onClick={()=>void action(job,'cancel')}>{rowBusy[job.id]==='cancel'?'取消中…':hasPriorGeneration(job)?'停止自动重试':'取消排队'}</button>}
  {job.status === 'queued' && !job.deletedAt && !job.executing && !job.providerNetworkPaused && !hasOriginalResult(job) && retryDueAt(job) > now &&

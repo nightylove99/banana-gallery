@@ -1,6 +1,6 @@
 import { CopyWorkCodeButton } from './CopyWorkCodeButton'
 import { memo, useState } from 'react'
-import { Check, Ellipsis, FolderPlus, Heart, Sparkles, Trash2, Wand } from 'lucide-react'
+import { Check, CopyPlus, Ellipsis, FolderPlus, Heart, Trash2, Wand } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { generateFromAssetHref } from '@/lib/generate-state'
 import { cn } from '@/lib/utils'
@@ -10,9 +10,9 @@ import type { GalleryImage, GenerateFromAssetState } from '@/types'
 
 interface ImageCardProps {
   onAddToCollection?: (image: GalleryImage) => void
-  onExtractRecipe?: (id: string) => void
+  onCopyImage?: (id: string) => void
   onDelete?: (id: string) => void
-  extracting?: boolean
+  copying?: boolean
   deleting?: boolean
   compact?: boolean
   selected?: boolean
@@ -32,7 +32,7 @@ interface ImageCardProps {
 
 export const ImageCard = memo(function ImageCard({
   image, onOpen, onToggleFavorite, fit = 'cover', selected, onSelect, onAddToCollection,
-  onExtractRecipe, onDelete, extracting, deleting, compact, loading = 'lazy',
+  onCopyImage, onDelete, copying, deleting, compact, loading = 'lazy',
   fetchPriority = 'auto', initiallyLoaded = false, onImageLoad, prepare = true,
 }: ImageCardProps) {
   const [dockOpen, setDockOpen] = useState(false)
@@ -50,7 +50,6 @@ export const ImageCard = memo(function ImageCard({
     compact ? 'w-[22px] [@media(hover:none)]:w-8' : 'w-8',
   )
   const likeLabel = image.favorited ? '取消喜欢' : '喜欢'
-  const generateLabel = image.assetType === 'recipe' ? '用此配方生成' : '转入生成'
   const dockId = `asset-actions-${image.id}`
 
   return (
@@ -111,6 +110,8 @@ export const ImageCard = memo(function ImageCard({
       {onSelect && selected && <div aria-hidden className="pointer-events-none absolute inset-0 bg-indigo-500/10" />}
 
       {!onSelect && <>
+        {image.workCode && <CopyWorkCodeButton code={image.workCode} showIcon={false}
+          className="absolute left-1.5 top-1.5 z-10 min-h-6 bg-[#0f1018]/75 px-1.5 text-[11px] text-zinc-200 backdrop-blur-sm hover:bg-[#0f1018] hover:text-white" />}
         <button type="button" aria-label={dockOpen ? '收起卡片操作' : '展开卡片操作'} aria-expanded={dockOpen} aria-controls={dockId}
           onClick={() => setDockOpen(open => !open)}
           className="absolute right-1.5 top-1.5 z-10 hidden h-7 w-7 items-center justify-center rounded-md bg-[#0f1018]/85 text-zinc-200 [@media(hover:none)]:flex">
@@ -128,11 +129,10 @@ export const ImageCard = memo(function ImageCard({
           </button>
           {onAddToCollection && <button type="button" aria-label="加入收藏夹" title="加入收藏夹"
             className={actionStyle} onClick={() => onAddToCollection(image)}><FolderPlus size={15} /></button>}
-          {image.assetType !== 'recipe' && onExtractRecipe && <button type="button" aria-label="提炼成配方" title="提炼成配方"
-            className={actionStyle} disabled={extracting} onClick={() => onExtractRecipe(image.id)}><Sparkles size={15} /></button>}
-          {image.workCode && <CopyWorkCodeButton code={image.workCode} iconOnly className={actionStyle} />}
+          {onCopyImage && <button type="button" aria-label="复制为新条目" title="复制为新条目"
+            className={actionStyle} disabled={copying} onClick={() => onCopyImage(image.id)}><CopyPlus size={15} /></button>}
           <Link to={generateFromAssetHref(image.id)} state={{ fromAssetMode: 'incoming' } satisfies GenerateFromAssetState}
-            aria-label={generateLabel} title={generateLabel} className={actionStyle}
+            aria-label="转入生成" title="转入生成" className={actionStyle}
             onClick={event => event.stopPropagation()}><Wand size={15} /></Link>
           {onDelete && <div className="flex shrink-0 items-center">
             <span aria-hidden className="h-4 w-px bg-white/15" />

@@ -60,7 +60,7 @@ function createLocalApp() {
 
 it('resolves local image codes and links new and legacy generation results', async () => {
   const { app, galleryRepository } = createLocalApp()
-  const image = createImage()
+  const image = createImage({ referenceImages: ['current.png'], referenceNotes: ['current note'], notes: 'current entry notes' })
   const lookup = '/api/gallery/works/by-code/%23f75g25xx80'
   await galleryRepository.saveImages([image], scope)
 
@@ -69,7 +69,7 @@ it('resolves local image codes and links new and legacy generation results', asy
 
   const job: import('../../src/types').GenerationTask = {
     id: 'legacy', key: 'legacy', scope,
-    input: { prompt: 'task snapshot', provider: 'google', model: 'gemini-nano-banana-2.1', referenceFilenames: [], aspectRatio: '1:1' },
+    input: { prompt: 'task snapshot', provider: 'google', model: 'gemini-nano-banana-2.1', referenceFilenames: ['frozen.png'], referenceNotes: ['original note'], aspectRatio: '1:1' },
     status: 'completed', createdAt: image.createdAt, updatedAt: image.createdAt,
     result: { filename: image.filename, prompt: 'task snapshot', provider: 'google', model: 'gemini-nano-banana-2.1', aspectRatio: '1:1', width: 1024, height: 1024 },
   }
@@ -86,7 +86,9 @@ it('resolves local image codes and links new and legacy generation results', asy
     id: image.id, prompt: image.prompt, workCode: '#F75G25XX80',
     imageUrl: '/api/assets/images/' + encodeURIComponent(image.filename),
     generationTask: { id: 'linked', input: job.input },
+    notes: 'current entry notes', references: [{filename: 'current.png', note: 'current note'}],
   })
+  expect((await request(app).get('/api/v1/works/F75G25XX80/context')).body).toEqual(context.body)
   const taskResponse = await request(app).get(taskUrl)
   expect(taskResponse.status, taskResponse.text).toBe(200)
   expect(taskResponse.body).toMatchObject({
@@ -135,6 +137,29 @@ it('rejects ambiguous image codes and only uses filename fallback for a unique a
   expect((await list())[0].workCode).toBeUndefined()
 
   await galleryRepository.saveImages([first, { ...second, assetType: 'recipe' }], scope)
-  expect((await request(app).get(lookup)).body.id).toBe(first.id)
+  expect((await request(app).get(lookup)).status).toBe(409)
+  expect((await list())[0].workCode).toBeUndefined()
+
+  await galleryRepository.saveImages([{ ...second, assetType: 'recipe' }], scope)
+  expect((await request(app).get(lookup)).body.id).toBe(second.id)
   expect((await list())[0].workCode).toBe('#F75G25XX80')
+})
+
+it('copies a legacy recipe using only intentional business fields', async () => {
+  const { app, galleryRepository } = createLocalApp()
+  const source = createImage({
+    assetType: 'recipe', title: 'Template', notes: 'Notes', referenceImages: ['reference.png'],
+    referenceNotes: ['Ref note'], importRequestId: 'key', importFingerprint: 'fingerprint',
+    pinned: true, favorited: true, version: 4,
+  })
+  await galleryRepository.saveImages([source], scope)
+  const res = await request(app).post('/api/images/' + source.id + '/copy').send({}).expect(200)
+  expect(res.body).toMatchObject({ sourceAssetId: source.id, title: source.title, notes: source.notes,
+    referenceImages: source.referenceImages, referenceNotes: source.referenceNotes, workCode: expect.stringMatching(/^#/) })
+  expect(res.body.id).not.toBe(source.id)
+  expect(res.body.favorited).toBe(false)
+  for (const field of ['importRequestId', 'importFingerprint', 'pinned', 'version', 'deletedAt']) {
+    expect(res.body).not.toHaveProperty(field)
+  }
+  await request(app).post('/api/v1/recipes').send({ workId: source.id }).expect(200)
 })

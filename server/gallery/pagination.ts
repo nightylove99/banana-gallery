@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { withWorkCode } from './work-code'
 import type { GalleryImage } from '../../src/types'
 import { filterGalleryImages, galleryQueryFromParams, galleryQueryToParams, type GalleryQuery } from '../../src/lib/gallery-query'
 
@@ -6,7 +7,7 @@ export function galleryStatistics(images: readonly GalleryImage[]) {
   const tags: Record<string, number> = Object.create(null)
   const stats = { total: 0, works: 0, recipes: 0, favorites: 0, favoriteWorks: 0, favoriteRecipes: 0, tags }
   for (const image of images) {
-    if (image.deletedAt) continue
+    if (image.deletedAt || image.purgePending) continue
     stats.total++
     if (image.assetType === 'work') stats.works++
     if (image.assetType === 'recipe') stats.recipes++
@@ -20,8 +21,12 @@ export function galleryStatistics(images: readonly GalleryImage[]) {
   return stats
 }
 
+export function filterStoredGalleryImages(images: readonly GalleryImage[], query: GalleryQuery) {
+  return filterGalleryImages(query.q?.trim() ? images.map(withWorkCode) : images, query, { includeWorkCode: true })
+}
+
 function preparePage(images: readonly GalleryImage[], query: GalleryQuery, queryKey: string) {
-  const filtered = filterGalleryImages(images, query)
+  const filtered = filterStoredGalleryImages(images, query)
   const hash = createHash('sha256').update(JSON.stringify(images)).update(queryKey)
   let expiresAt = Infinity
   if (query.inbox === 'recent') {

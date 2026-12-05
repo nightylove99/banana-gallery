@@ -126,7 +126,8 @@ it('serves a private JPEG attachment without changing the original asset', async
 
 it('returns 404 for unavailable works and rejects scoped Agent tokens', async () => {
   const app = await setupApp()
-  for (const id of ['recipe', 'trash', 'purge', 'missing-file', 'unknown']) {
+  await request(app).get(downloadUrl('recipe')).expect(200).expect('Content-Type', 'image/jpeg')
+  for (const id of ['trash', 'purge', 'missing-file', 'unknown']) {
     await request(app).get(downloadUrl(id)).expect(404)
   }
   await request(app).get(downloadUrl(work.id)).set('Authorization', 'Bearer test-agent').expect(403)

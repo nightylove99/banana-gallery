@@ -3,16 +3,15 @@ import { Check, Folder, Plus } from 'lucide-react'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from './ui/dialog'
 import { createGroup, updateGroup, dissolveGroup } from '@/lib/organization'
 import { assetTitle } from '@/lib/gallery-query'
-import type { GalleryImage, ResultGroup, GalleryAssetType } from '@/types'
+import type { GalleryImage, ResultGroup } from '@/types'
 
 const inputClass = 'w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-400 focus:outline-none'
 const buttonClass = 'rounded-lg border border-zinc-700 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-800 disabled:opacity-40'
 
-export function CollectionDialog({ assetType, imageIds, groups: allGroups, onSaved, onClose, onRefresh, returnFocus }: {
-  assetType: GalleryAssetType; imageIds: string[]; groups: ResultGroup[]; onSaved: (group: ResultGroup) => void
+export function CollectionDialog({ imageIds, groups, onSaved, onClose, onRefresh, returnFocus }: {
+  imageIds: string[]; groups: ResultGroup[]; onSaved: (group: ResultGroup) => void
   onClose: () => void; onRefresh: () => Promise<void>; returnFocus?: () => void
 }) {
-  const groups = allGroups.filter(group => (group.assetType || 'recipe') === assetType)
   const adding = imageIds.length > 0
   const [creating, setCreating] = useState(!adding || groups.length === 0)
   const [name, setName] = useState('')
@@ -24,7 +23,7 @@ export function CollectionDialog({ assetType, imageIds, groups: allGroups, onSav
     try {
       const saved = group
         ? await updateGroup(group, { imageIds: [...new Set([...group.imageIds, ...imageIds])] })
-        : await createGroup(name.trim(), imageIds, assetType)
+        : await createGroup(name.trim(), imageIds)
       onSaved(saved); onClose()
     } catch (error) {
       setError(error instanceof Error ? error.message : '保存失败，请重试')

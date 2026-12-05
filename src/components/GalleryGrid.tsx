@@ -1,11 +1,11 @@
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import { Folder } from 'lucide-react'
-import type { GalleryAssetType, GalleryImage, ResultGroup } from '@/types'
+import type { GalleryImage, ResultGroup } from '@/types'
 import { useThumbnail } from '@/hooks/useThumbnail'
 import { getThumbnailLoader } from '@/lib/thumbnail-loader'
 import { ImageCard } from './ImageCard'
 export type GridDensity = 'compact' | 'standard' | 'roomy'
-export interface CollectionPreview { group: ResultGroup; count: number; cover?: GalleryImage; assetType: GalleryAssetType }
+export interface CollectionPreview { group: ResultGroup; count: number; cover?: GalleryImage }
 export interface GalleryAnchor { id: string; offset: number; kind?: 'image' | 'collection'; index?: number; top?: number }
 export interface GalleryGridHandle { getAnchor: () => GalleryAnchor | null; restoreAnchor: (anchor: GalleryAnchor) => boolean; scrollToImage: (id: string, offset?: number, focus?: boolean) => boolean }
 interface GalleryGridProps {
@@ -15,7 +15,7 @@ interface GalleryGridProps {
   density?: GridDensity; fit?: 'cover' | 'contain'
   collections?: CollectionPreview[]; onOpenCollection?: (id: string) => void
   onAddToCollection?: (image: GalleryImage) => void
-  onExtractRecipe?: (id: string) => void
+  onCopyImage?: (id: string) => void
   onDelete?: (id: string) => void
   pendingActions?: ReadonlySet<string>
 }
@@ -53,7 +53,7 @@ function thumbnailKey(image: GalleryImage) {
   return `${image.filename}:${image.thumbnailVersion || ''}`
 }
 
-export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(function GalleryGrid({ images, loading, emptyTitle, emptyDescription, onOpen, onToggleFavorite, density = 'standard', fit = 'cover', selected, onSelect, collections = EMPTY_COLLECTIONS, onOpenCollection, onAddToCollection, onExtractRecipe, onDelete, pendingActions }, ref) {
+export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(function GalleryGrid({ images, loading, emptyTitle, emptyDescription, onOpen, onToggleFavorite, density = 'standard', fit = 'cover', selected, onSelect, collections = EMPTY_COLLECTIONS, onOpenCollection, onAddToCollection, onCopyImage, onDelete, pendingActions }, ref) {
   const root = useRef<HTMLDivElement>(null)
   const [loadedThumbnails] = useState(() => new Set<string>())
   const position = useRef({ top: 0, direction: 'down' as 'up' | 'down', scrolling: false })
@@ -178,20 +178,20 @@ export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(funct
           key={`${image.id}:${key}`} image={image} fit={fit} loading="eager" fetchPriority={fetchPriority} prepare={prepare}
           initiallyLoaded={loadedThumbnails.has(key)} onImageLoad={onImageLoad} selected={selected?.has(image.id)}
           onSelect={onSelect} onOpen={onOpen} onToggleFavorite={onToggleFavorite} onAddToCollection={onAddToCollection}
-          compact={density === 'compact'} onExtractRecipe={onExtractRecipe} onDelete={onDelete}
-          extracting={pendingActions?.has(`extract:${image.id}`)} deleting={pendingActions?.has(`delete:${image.id}`)}
+          compact={density === 'compact'} onCopyImage={onCopyImage} onDelete={onDelete}
+          copying={pendingActions?.has(`copy:${image.id}`)} deleting={pendingActions?.has(`delete:${image.id}`)}
         />
       })}
     </div>}
   </div>
 })
-const CollectionCard = memo(function CollectionCard({ collection: { group, count, cover, assetType }, onOpen, fit, fetchPriority, prepare }: { collection: CollectionPreview; onOpen?: (id: string) => void; fit: 'cover' | 'contain'; fetchPriority: 'high' | 'low'; prepare: boolean }) {
+const CollectionCard = memo(function CollectionCard({ collection: { group, count, cover }, onOpen, fit, fetchPriority, prepare }: { collection: CollectionPreview; onOpen?: (id: string) => void; fit: 'cover' | 'contain'; fetchPriority: 'high' | 'low'; prepare: boolean }) {
   const [failed, setFailed] = useState(false)
   const thumbnail=useThumbnail(cover,{priority:fetchPriority,enabled:prepare})
   return <button data-collection-id={group.id} aria-label={`打开收藏夹 ${group.name}`} onClick={() => onOpen?.(group.id)} className="group relative aspect-[2/3] overflow-hidden rounded-lg border border-indigo-400/20 bg-[#171726] text-left transition-colors hover:border-indigo-400/60 focus-visible:outline-2 focus-visible:outline-indigo-400">
     {cover && !failed && !thumbnail.error ? <img src={thumbnail.src} data-thumbnail-size={thumbnail.size} alt="" decoding="async" loading="eager" fetchPriority={fetchPriority} onError={() => setFailed(true)} className={`h-full w-full ${fit === 'contain' ? 'object-contain' : 'object-cover'} opacity-80 transition-transform duration-300 motion-safe:group-hover:scale-[1.03]`} /> : <div className="flex h-full items-center justify-center pb-12 text-indigo-300/30"><Folder size={64} strokeWidth={1} /></div>}
     <div className="absolute inset-0 bg-gradient-to-t from-[#11111e] via-transparent to-black/20" />
     <span className="absolute left-3 top-3 flex items-center gap-1.5 rounded-md bg-black/50 px-2 py-1 text-xs text-indigo-100"><Folder size={13} />收藏夹</span>
-    <div className="absolute inset-x-0 bottom-0 space-y-1 p-4"><p className="line-clamp-2 font-medium text-white">{group.name}</p><p className="text-xs text-zinc-400">{count} 张{assetType === 'work' ? '作品' : '配方'}</p></div>
+    <div className="absolute inset-x-0 bottom-0 space-y-1 p-4"><p className="line-clamp-2 font-medium text-white">{group.name}</p><p className="text-xs text-zinc-400">{count} 张图片</p></div>
   </button>
 })

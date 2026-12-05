@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
-import { ArrowDownToLine, BookOpen, Columns2, FolderPlus, Heart, HeartOff, Images, Sparkles, Tag, Trash2, X } from 'lucide-react'
+import { ArrowDownToLine, Columns2, FolderPlus, Heart, HeartOff, Sparkles, Tag, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { fetchImage } from '@/api'
 import { exportImages, batchUpdate, updateGroup, type BatchAction, type BatchResult } from '@/lib/organization'
@@ -71,7 +71,7 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
   const selectedImages = selectedIds.flatMap(id => selectedById.get(id) ?? [])
   const source = selectedImages.length === 1 ? selectedImages[0] : null
   const candidates = source?.prompt.trim() ? images.filter(image => (
-    image.assetType === source.assetType && image.prompt.trim() === source.prompt.trim()
+    image.prompt.trim() === source.prompt.trim()
   )) : []
   const tagList = [...new Set(tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean))]
   const validTags = tagList.length > 0 && tagList.length <= 50 && tagList.every(tag => tag.length <= 80)
@@ -123,7 +123,7 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
       for (const result of results) {
         if (!result.ok || !result.image) continue
         const workCode = result.image.workCode ?? changed.get(result.id)?.workCode ?? selectedById.get(result.id)?.workCode
-        const image = result.image.assetType === 'work' && workCode ? { ...result.image, workCode } : result.image
+        const image = !result.image.workCode && workCode ? { ...result.image, workCode } : result.image
         changed.set(result.id, image)
       }
     } finally {
@@ -224,8 +224,6 @@ export function OrganizationBar({ onAddToCollection, onToggleFavorite, onDelete,
           <button type="button" className={cn(dockButton, 'text-rose-300 hover:bg-rose-400/10 hover:text-rose-200')}
             disabled={!canBatch} onClick={() => void execute({ type: 'trash' })}><Trash2 size={15} aria-hidden="true" />移入回收站</button>
           <ActionMenu label="批量更多操作" above={dock} className={dockButton} disabled={!canBatch} triggerRef={moreButton}>
-            <button onClick={() => void execute({ type: 'assetType', value: 'recipe' })}><BookOpen size={15} aria-hidden="true" />改为配方</button>
-            <button onClick={() => void execute({ type: 'assetType', value: 'work' })}><Images size={15} aria-hidden="true" />改为作品</button>
             <button aria-disabled={selectedCount > MAX_EXPORT} title={selectedCount > MAX_EXPORT ? '请选择不超过 100 项生成建议' : undefined}
               onClick={() => selectedCount > MAX_EXPORT ? toast.error('请选择不超过 100 项生成建议') : setModal('naming')}><Sparkles size={15} aria-hidden="true" />智能命名建议</button>
             <button aria-disabled={selectedCount > MAX_EXPORT} title={selectedCount > MAX_EXPORT ? '请选择不超过 100 项导出' : undefined}

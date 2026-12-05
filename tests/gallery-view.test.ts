@@ -1,12 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import {
-  filterImagesByView,
-  getFavoriteCountForWorks,
-  getHeaderTitle,
-  getTagsForAssetType,
-} from '../src/lib/gallery-view.ts'
+import { getGalleryTags } from '../src/lib/gallery-view.ts'
+import { filterGalleryImages, galleryBrowserQueryFromParams, galleryQueryFromParams } from '../src/lib/gallery-query.ts'
 import type { GalleryImage } from '../src/types.ts'
 
 const demoImages: GalleryImage[] = [
@@ -48,38 +44,25 @@ const demoImages: GalleryImage[] = [
   },
 ]
 
-test('filterImagesByView：作品视图只返回作品', () => {
-  const result = filterImagesByView(demoImages, 'work', 'all')
-  assert.deepEqual(result.map((image) => image.id), ['work-a', 'work-b'])
+test('图库标签合并两种旧类型并去重排序', () => {
+  assert.deepEqual(getGalleryTags(demoImages), ['城市', '电影感', '人像', '夜景'])
 })
 
-test('filterImagesByView：作品收藏视图只返回已收藏作品', () => {
-  const result = filterImagesByView(demoImages, 'work', 'favorites')
-  assert.deepEqual(result.map((image) => image.id), ['work-a'])
+test('网页忽略旧资源分区但保留来源筛选，API 仍识别旧类型', () => {
+  const params = new URLSearchParams('assetType=work&view=overview&favorites=true&source=generated')
+  const images = demoImages.map(image => ({ ...image, sourceType: image.id === 'work-b' ? 'gemini-web' : 'generated' } as GalleryImage))
+  assert.deepEqual(filterGalleryImages(images, galleryBrowserQueryFromParams(params)).map(image => image.id), ['recipe-a', 'work-a'])
+  assert.deepEqual(filterGalleryImages(images, galleryQueryFromParams(params)).map(image => image.id), ['work-a'])
 })
 
-test('filterImagesByView：配方视图忽略 favorites 只保留配方', () => {
-  const result = filterImagesByView(demoImages, 'recipe', 'favorites')
-  assert.deepEqual(result.map((image) => image.id), ['recipe-a'])
-})
-
-test('filterImagesByView：标签筛选按当前资产类型生效', () => {
-  const result = filterImagesByView(demoImages, 'recipe', 'tag:城市')
-  assert.deepEqual(result.map((image) => image.id), ['recipe-a'])
-})
-
-test('getTagsForAssetType：只返回当前资产类型标签并去重排序', () => {
-  assert.deepEqual(getTagsForAssetType(demoImages, 'work'), ['城市', '人像', '夜景'])
-  assert.deepEqual(getTagsForAssetType(demoImages, 'recipe'), ['城市', '电影感'])
-})
-
-test('getFavoriteCountForWorks：只统计作品收藏数', () => {
-  assert.equal(getFavoriteCountForWorks(demoImages), 1)
-})
-
-test('getHeaderTitle：返回分区标题', () => {
-  assert.equal(getHeaderTitle('work', 'all'), '作品库')
-  assert.equal(getHeaderTitle('work', 'favorites'), '喜欢的作品')
-  assert.equal(getHeaderTitle('recipe', 'all'), '配方库')
-  assert.equal(getHeaderTitle('recipe', 'tag:城市'), '# 城市')
+test('图库按编号搜索所有旧类型，但不返回正在清理的条目', () => {
+  const images = [
+    { ...demoImages[0], workCode: '#AB123' },
+    { ...demoImages[2], workCode: '#CD456' },
+    { ...demoImages[1], workCode: '#EF789', purgePending: true },
+  ] satisfies GalleryImage[]
+  const query = (q: string) => filterGalleryImages(images, { q }, { includeWorkCode: true }).map(image => image.id)
+  assert.deepEqual(query(' #ab123 '), ['work-a'])
+  assert.deepEqual(query(' #cd456 '), ['recipe-a'])
+  assert.deepEqual(query(' #ef789 '), [])
 })

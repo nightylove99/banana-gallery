@@ -51,14 +51,13 @@ function buildImage(id: string, assetType: GalleryImage['assetType']): GalleryIm
   }
 }
 
-test('useGallery：默认打开配方库', async () => {
+test('useGallery：默认同时显示两种旧类型的图片', async () => {
   setupDom([
     buildImage('work-a', 'work'),
     buildImage('recipe-a', 'recipe'),
   ])
 
   const snapshots: Array<{
-    assetType: GalleryImage['assetType']
     imageIds: string[]
     loading: boolean
   }> = []
@@ -68,11 +67,10 @@ test('useGallery：默认打开配方库', async () => {
 
     useEffect(() => {
       snapshots.push({
-        assetType: gallery.assetType,
         imageIds: gallery.images.map((image) => image.id),
         loading: gallery.loading,
       })
-    }, [gallery.assetType, gallery.images, gallery.loading])
+    }, [gallery.images, gallery.loading])
 
     return null
   }
@@ -85,8 +83,7 @@ test('useGallery：默认打开配方库', async () => {
   })
 
   const latest = snapshots.at(-1)
-  assert.equal(latest?.assetType, 'recipe')
-  assert.deepEqual(latest?.imageIds, ['recipe-a'])
+  assert.deepEqual(latest?.imageIds, ['recipe-a', 'work-a'])
 
   cleanup()
 })

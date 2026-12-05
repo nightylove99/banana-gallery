@@ -10,7 +10,7 @@ afterEach(()=>{cleanup();sessionStorage.clear();vi.restoreAllMocks();vi.unstubAl
 const uncertain:GenerationTask={id:'blocked',key:'blocked',scope:{workspaceId:'test',ownerUserId:'test',userId:'test'},input:{prompt:'旧请求',provider:'google',model:'gemini-3.1-flash-image',referenceFilenames:[]},status:'uncertain',createdAt:'2026-10-01T06:13:21Z',updatedAt:'2026-10-01T06:13:21Z',error:'上游 502'}
 const retrying:GenerationTask={id:'retrying',key:'retrying',scope:{workspaceId:'test',ownerUserId:'test',userId:'test'},input:{prompt:'限流任务',provider:'google',model:'gemini-3.1-flash-image',referenceFilenames:[]},status:'queued',createdAt:'2026-10-01T06:14:00Z',updatedAt:'2026-10-01T06:14:00Z',error:'自动重试中（第 1/3 次）：rate limited',retryCount:1,nextRetryAt:new Date(Date.now()+30_000).toISOString()}
 const completed:GenerationTask={id:'done',key:'done',scope:{workspaceId:'test',ownerUserId:'test',userId:'test'},input:{prompt:'已经出图',provider:'google',model:'gemini-3.1-flash-image',referenceFilenames:[]},status:'completed',createdAt:'2026-10-01T06:15:00Z',updatedAt:'2026-10-01T06:15:00Z',result:{filename:'done.png',prompt:'已经出图',width:1024,height:1024,provider:'google',model:'gemini-3.1-flash-image',aspectRatio:'1:1'}}
-function setup(initial:GenerationTask[],handlers:{works?:React.ReactNode;hasWork?:(job:GenerationTask)=>boolean;onPreviewReference?:(filename:string,label:string)=>void;onResult?:(job:GenerationTask)=>void;onPreview?:(job:GenerationTask)=>void;onSaveRecipe?:(job:GenerationTask)=>Promise<void>;onRetryGeneration?:(job:GenerationTask)=>Promise<void>;onResumeResult?:(job:GenerationTask)=>Promise<void>;onRetrySave?:(job:GenerationTask)=>Promise<void>}={},expand=true){
+function setup(initial:GenerationTask[],handlers:{works?:React.ReactNode;hasWork?:(job:GenerationTask)=>boolean;onPreviewReference?:(filename:string,label:string)=>void;onResult?:(job:GenerationTask)=>void;onPreview?:(job:GenerationTask)=>void;onRetryGeneration?:(job:GenerationTask)=>Promise<void>;onResumeResult?:(job:GenerationTask)=>Promise<void>;onRetrySave?:(job:GenerationTask)=>Promise<void>}={},expand=true){
  const tasks=structuredClone(initial)
  let bulkOperation:string,bulkTargets:GenerationTask[]=[]
  const fetch=vi.fn(async(url:string,init?:RequestInit)=>{
@@ -45,7 +45,7 @@ function setup(initial:GenerationTask[],handlers:{works?:React.ReactNode;hasWork
   return Response.json({tasks,error:null,canPurge:true})
  })
  vi.stubGlobal('fetch',fetch)
- render(<GenerationHistory works={handlers.works} hasWork={handlers.hasWork} onPreviewReference={handlers.onPreviewReference} revision={0} onResult={handlers.onResult??(()=>{})} onPreview={handlers.onPreview??(()=>{})} onDraft={()=>{}} onContinue={async()=>{}} onSaveRecipe={handlers.onSaveRecipe??(async()=>{})} onRetryGeneration={handlers.onRetryGeneration??(async()=>{})} onResumeResult={handlers.onResumeResult??(async()=>{})} onRetrySave={handlers.onRetrySave??(async()=>{})}/>)
+ render(<GenerationHistory works={handlers.works} hasWork={handlers.hasWork} onPreviewReference={handlers.onPreviewReference} revision={0} onResult={handlers.onResult??(()=>{})} onPreview={handlers.onPreview??(()=>{})} onDraft={()=>{}} onContinue={async()=>{}} onRetryGeneration={handlers.onRetryGeneration??(async()=>{})} onResumeResult={handlers.onResumeResult??(async()=>{})} onRetrySave={handlers.onRetrySave??(async()=>{})}/>)
  if(expand) fireEvent.click(screen.getByRole('button',{name:'展开生成历史'}))
  return {fetch,tasks,user:userEvent.setup()}
 }
@@ -122,16 +122,11 @@ it('点击条目左侧缩略图只打开大图预览，不替换顶部结果也�
  expect(onPreview.mock.calls[0][0].id).toBe('done')
  expect(onResult).not.toHaveBeenCalled()
 })
-it('历史操作按指定顺序显示，删除查看结果和下载，保存成功后防重复',async()=>{
- const onSaveRecipe=vi.fn(async(job:GenerationTask)=>{void job})
- const {user}=setup([completed],{onSaveRecipe})
+it('历史操作不再单独保存为配方',async()=>{
+ setup([completed])
  const card=(await screen.findAllByRole('article'))[0]
- expect(within(card).getAllByRole('button').filter(b=>b.textContent&&!b.hasAttribute('aria-expanded')).map(b=>b.textContent)).toEqual(['继续修改','存为配方','复制提示词','另开草稿','移入历史回收站'])
+ expect(within(card).getAllByRole('button').filter(b=>b.textContent&&!b.hasAttribute('aria-expanded')).map(b=>b.textContent)).toEqual(['继续修改','复制提示词','另开草稿','移入历史回收站'])
  expect(within(card).queryByRole('link',{name:'下载'})).toBeNull()
- await user.click(within(card).getByRole('button',{name:'存为配方'}))
- await waitFor(()=>expect(within(card).getByRole('button',{name:'已存为配方'})).toHaveProperty('disabled',true))
- expect(onSaveRecipe).toHaveBeenCalledOnce()
- expect(onSaveRecipe.mock.calls[0]?.[0]).toEqual(completed)
 })
 it('复制提示词写入提交时的完整原文，成功后短暂显示已复制且不请求后端',async()=>{
  const prompt='第一段\n\n  保留缩进\n最后一行'
@@ -231,17 +226,6 @@ it('一次正常成功隐藏尝试记录，一次失败保留诊断',async()=>{
  const cards=await screen.findAllByRole('article')
  expect(within(cards[1]).queryByText(/尝试记录/)).toBeNull()
  expect(within(cards[0]).getByText(/尝试记录/)).toBeTruthy()
-})
-it('配方保存失败仍可重试，不把失败当作已保存',async()=>{
- const onSaveRecipe=vi.fn().mockRejectedValueOnce(new Error('写入失败')).mockResolvedValueOnce(undefined)
- const {user}=setup([completed],{onSaveRecipe})
- const button=await screen.findByRole('button',{name:'存为配方'})
- await user.click(button)
- await waitFor(()=>expect(button).toHaveProperty('disabled',false))
- expect(screen.queryByRole('button',{name:'已存为配方'})).toBeNull()
- await user.click(button)
- await screen.findByRole('button',{name:'已存为配方'})
- expect(onSaveRecipe).toHaveBeenCalledTimes(2)
 })
 it('回收站中的旧 uncertain 记录不会在生成页提示',async()=>{
  const {user}=setup([{...uncertain,deletedAt:'2026-10-02T00:00:00Z'}],{works:<div>作品网格</div>},false)
@@ -585,15 +569,6 @@ it('取消过的首次排队可重新排队，旧版取消的原任务可继续�
  await screen.findByRole('button',{name:'重新排队'})
  expect(screen.getByRole('button',{name:'继续获取结果'})).toBeTruthy()
 })
-it('保存某一条配方不禁用其它条目的草稿操作',async()=>{
- let finish!:()=>void
- const onSaveRecipe=vi.fn(()=>new Promise<void>(resolve=>{finish=resolve}))
- const {user}=setup([completed,{...completed,id:'other'}],{onSaveRecipe})
- const cards=await screen.findAllByRole('article')
- await user.click(within(cards[0]).getByRole('button',{name:'存为配方'}))
- expect(within(cards[1]).getByRole('button',{name:'另开草稿'}).closest('fieldset')).toHaveProperty('disabled',false)
- await act(async()=>finish())
-})
 it('图片存在但入作品失败时只重试保存，不重新生成',async()=>{
  const onRetrySave=vi.fn(async(job:GenerationTask)=>{void job})
  const {user}=setup([{...completed,workSavePending:true,workSaveError:'空间不足'}],{onRetrySave})
@@ -659,7 +634,7 @@ it.each([
  try {
   const fetch = vi.fn(async () => Response.json({tasks}))
   vi.stubGlobal('fetch', fetch)
-  render(<GenerationHistory revision={0} pendingSubmission={pendingSubmission} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}} onSaveRecipe={async()=>{}}/>)
+  render(<GenerationHistory revision={0} pendingSubmission={pendingSubmission} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}}/>)
   await act(async () => { await vi.advanceTimersByTimeAsync(interval - 1) })
   expect(fetch).toHaveBeenCalledTimes(1)
   await act(async () => { await vi.advanceTimersByTimeAsync(1) })
@@ -804,7 +779,7 @@ it('aborts a stuck poll on refresh, backs off failures, and refreshes on visibil
    .mockRejectedValueOnce(new TypeError('offline'))
    .mockImplementation(async () => Response.json({ tasks: [], error: null }))
   vi.stubGlobal('fetch', fetch)
-  render(<GenerationHistory revision={0} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}} onSaveRecipe={async()=>{}}/>)
+  render(<GenerationHistory revision={0} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}}/>)
   const signal: AbortSignal = fetch.mock.calls[0][1].signal
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '刷新' })) })
   expect(signal.aborted).toBe(true)
@@ -825,7 +800,7 @@ it('fetches full history only when a search needs older records', async () => {
   ? Response.json({ tasks: [completed], error: null, hasMore: true })
   : Response.json({ tasks: [completed, { ...completed, id: 'older', input: { ...completed.input, prompt: '旧历史检索词' } }], error: null }))
  vi.stubGlobal('fetch', fetch)
- render(<GenerationHistory works={<div/>} revision={0} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}} onSaveRecipe={async()=>{}}/>)
+ render(<GenerationHistory works={<div/>} revision={0} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}}/>)
  const user = userEvent.setup()
  await user.click(screen.getByRole('button', { name: '任务记录' }))
  await screen.findByText(completed.input.prompt)
@@ -843,7 +818,7 @@ it('shows total count hint when truncated, loads full history on drawer scroll o
  vi.stubGlobal('fetch', fetch)
  const onTasks = vi.fn()
  const onHistoryMeta = vi.fn()
- render(<GenerationHistory works={<div/>} revision={0} onTasks={onTasks} onHistoryMeta={onHistoryMeta} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}} onSaveRecipe={async()=>{}}/>)
+ render(<GenerationHistory works={<div/>} revision={0} onTasks={onTasks} onHistoryMeta={onHistoryMeta} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}}/>)
  const user = userEvent.setup()
  await user.click(screen.getByRole('button', { name: '任务记录' }))
  const drawer = within(await screen.findByRole('dialog', { name: '任务记录' }))
@@ -876,7 +851,7 @@ it('passes only the recent response as recentTasks on scheduled polls after load
    .mockResolvedValueOnce(Response.json({ tasks: [latest, completed], error: null, hasMore: true }))
   vi.stubGlobal('fetch', fetch)
   const onTasks = vi.fn()
-  render(<GenerationHistory works={<div/>} revision={0} requestFull onTasks={onTasks} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}} onSaveRecipe={async()=>{}}/>)
+  render(<GenerationHistory works={<div/>} revision={0} requestFull onTasks={onTasks} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}}/>)
 
   await act(async () => {})
   expect(onTasks).toHaveBeenLastCalledWith([completed, older], { fullHistory: true })
@@ -896,13 +871,13 @@ it('loads full history when requestFull is enabled externally for GeneratePage i
  vi.stubGlobal('fetch', fetch)
  const onTasks = vi.fn()
  const { rerender } = render(
-  <GenerationHistory works={<div/>} revision={0} requestFull={false} onTasks={onTasks} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}} onSaveRecipe={async()=>{}}/>
+  <GenerationHistory works={<div/>} revision={0} requestFull={false} onTasks={onTasks} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}}/>
  )
  await waitFor(() => expect(onTasks).toHaveBeenCalledTimes(1))
  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/api/generation-tasks?limit=60'])
 
  rerender(
-  <GenerationHistory works={<div/>} revision={0} requestFull={true} onTasks={onTasks} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}} onSaveRecipe={async()=>{}}/>
+  <GenerationHistory works={<div/>} revision={0} requestFull={true} onTasks={onTasks} onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}}/>
  )
  await waitFor(() => {
   expect(onTasks).toHaveBeenLastCalledWith([completed, older], { fullHistory: true })

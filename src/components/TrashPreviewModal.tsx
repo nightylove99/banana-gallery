@@ -3,6 +3,8 @@ import { ChevronLeft, ChevronRight, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { imageAssetUrl, referenceAssetUrl } from '@/api'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { CopyWorkCodeButton } from './CopyWorkCodeButton'
+import { assetTitle } from '@/lib/gallery-query'
 import { TrashMediaPlaceholder, trashItemTitle } from './TrashCard'
 import type { TrashItem } from '@/types'
 
@@ -71,9 +73,9 @@ export function TrashPreviewModal({ item, index, total, busy, confirming, action
         </div>
         <aside key={item.id} className="min-w-0 space-y-4 p-4 md:overflow-y-auto">
           <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 text-sm">
-            <dt className="text-zinc-400">类型</dt><dd>{item.assetType === 'work' ? '作品' : '配方'}</dd>
+            {item.workCode && <><dt className="text-zinc-400">图片编号</dt><dd><CopyWorkCodeButton code={item.workCode} className="text-indigo-200 hover:text-white" /></dd></>}
             <dt className="text-zinc-400">尺寸</dt><dd>{item.width > 0 && item.height > 0 ? `${item.width} × ${item.height}` : '未知'}</dd>
-            <dt className="text-zinc-400">标题</dt><dd className="break-words">{item.title?.trim() || item.generation?.title?.trim() || '未命名'}</dd>
+            <dt className="text-zinc-400">标题</dt><dd className="break-words">{assetTitle(item).trim() || '未命名'}</dd>
             <dt className="text-zinc-400">移入时间</dt><dd>{Number.isFinite(date) ? <time dateTime={item.deletedAt}>{dateFormatter.format(date)}</time> : '日期未知'}</dd>
           </dl>
           <section>

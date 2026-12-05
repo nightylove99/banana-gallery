@@ -312,10 +312,10 @@ class GalleryClient:
                 job["failure"] = classify_failure(job)
                 return job
 
-    def _list_gallery(self, asset_type, query, from_date, to_date, limit, cursor, full_prompt):
+    def _list_gallery(self, query, from_date, to_date, limit, cursor, full_prompt):
         _validate_day(from_date)
         _validate_day(to_date)
-        params = {"assetType": asset_type, "pinFirst": "0", "sort": "newest", "limit": limit,
+        params = {"pinFirst": "0", "sort": "newest", "limit": limit,
                   "q": query, "from": from_date, "to": to_date, "cursor": cursor,
                   "fields": None if full_prompt else "summary"}
         return self._page(IMAGES, params)
@@ -331,11 +331,11 @@ class GalleryClient:
         return page
 
     def list_works(self, *, query=None, from_date=None, to_date=None, limit=20, cursor=None):
-        return self._list_gallery("work", query, from_date, to_date, limit, cursor, False)
+        return self._list_gallery(query, from_date, to_date, limit, cursor, False)
 
     def list_recipes(self, *, query=None, from_date=None, to_date=None, limit=20, cursor=None,
                      full_prompt=False):
-        return self._list_gallery("recipe", query, from_date, to_date, limit, cursor, full_prompt)
+        return self._list_gallery(query, from_date, to_date, limit, cursor, full_prompt)
 
     def list_history(self, *, status=None, provider=None, from_date=None, to_date=None,
                      limit=20, cursor=None):
@@ -362,28 +362,10 @@ class GalleryClient:
         return {field: value for field, value in {"title": title, "tags": tags, "sourceType": source}.items()
                 if value is not None}
 
-    def _create_recipe(self, work_id, updates):
-        recipe_id = None
-        try:
-            recipe = _object(self.runtime.json("POST", f"{IMAGES}/{segment(work_id)}/recipe"),
-                             "created recipe", "id")
-            recipe_id = recipe["id"]
-            if updates:
-                recipe = _object(self.runtime.json("PATCH", f"{IMAGES}/{segment(recipe_id)}", updates),
-                                 "updated recipe", "id")
-            return recipe
-        except GalleryError as error:
-            category = "uncertain" if recipe_id is None and error.category in {"network", "timeout"} else (
-                "save_failed" if recipe_id else error.category)
-            raise GalleryError(category, str(error), code=error.code, status=error.status,
-                               **({"recipeId": recipe_id} if recipe_id else {})) from error
-
     def save_recipe_from_work(self, code, title=None, tags=None, source_type=None):
         updates = self._recipe_updates(title, tags, source_type)
         work = self.inspect_work(code)
-        if self.runtime.token:
-            return self._save_recipe_v1({"workId": work["id"], **updates})
-        return self._create_recipe(work["id"], updates)
+        return self._save_recipe_v1({"workId": work["id"], **updates})
 
     def _save_recipe_v1(self, payload=None, **upload):
         try:
@@ -398,37 +380,9 @@ class GalleryClient:
         _string_units(prompt, "Prompt", 20000, nonempty=True)
         updates = self._recipe_updates(title, [] if tags is None else tags, source_type)
         path = local_image_path(image_path)
-        if self.runtime.token:
-            fields = {"prompt": prompt, **updates, "tags": json.dumps(updates["tags"])}
-            body, content_type = multipart("image", path, image_bytes(path), fields)
-            return self._save_recipe_v1(body=body, content_type=content_type)
-        body, content_type = multipart("image", path, image_bytes(path), {"prompt": prompt})
-        try:
-            work = _object(self.runtime.json("POST", IMAGES, body=body, content_type=content_type),
-                           "uploaded work", "id")
-        except GalleryError as error:
-            if error.category in {"network", "timeout"}:
-                raise GalleryError("uncertain", f"Could not confirm temporary upload: {error}") from error
-            raise
-        work_id = segment(work["id"])
-        recipe, failure = None, None
-        try:
-            recipe = self._create_recipe(work["id"], updates)
-        except GalleryError as error:
-            failure = error
-            raise
-        finally:
-            try:
-                self.runtime.json("DELETE", f"{IMAGES}/{work_id}")
-                self.runtime.json("DELETE", f"/api/trash/{work_id}", {"confirm": True})
-            except GalleryError as error:
-                if failure:
-                    failure.details.update(cleanupError=error.as_dict(), temporaryWorkId=work["id"])
-                elif recipe:
-                    raise GalleryError("save_failed", "Recipe saved, but temporary work cleanup failed",
-                                       recipeId=recipe["id"], temporaryWorkId=work["id"],
-                                       cleanupError=error.as_dict()) from error
-        return recipe
+        fields = {**updates, "prompt": prompt, "tags": json.dumps(updates["tags"])}
+        body, content_type = multipart("image", path, image_bytes(path), fields)
+        return self._save_recipe_v1(body=body, content_type=content_type)
 
     def batch_status(self, state_path):
         return self.batch.batch_status(state_path)

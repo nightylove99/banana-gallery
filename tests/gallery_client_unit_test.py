@@ -428,65 +428,63 @@ class GalleryClientTest(unittest.TestCase):
                     "category": incoming}})["category"], expected)
         self.assertEqual(classify_failure({"timedOut": True})["category"], "timeout")
 
-    def test_save_recipe_paths_only_purge_the_uploaded_work(self):
+    def test_listing_aliases_search_the_same_library_without_type_filters(self):
+        calls = []
+
+        def api(method, path, _body):
+            calls.append((method, path))
+            return reply({"items": [{"id": "item", "prompt": "matching prompt"}]})
+
+        with mock_server(api) as url:
+            client = self.client(url)
+            self.assertEqual(client.list_works(query="matching")["items"][0]["id"], "item")
+            self.assertEqual(client.list_recipes(query="matching")["items"][0]["id"], "item")
+            self.assertEqual(client.find_recipes_legacy("matching")[0]["prompt"], "matching prompt")
+        for method, path in calls:
+            self.assertEqual(method, "GET")
+            self.assertIn("q=matching", path)
+            self.assertNotIn("assetType", path)
+
+    def test_save_recipe_uses_one_write_request_for_token_and_local_clients(self):
         calls = []
 
         def api(method, path, body):
             calls.append((method, path))
-            if path == "/api/images" and method == "POST":
-                self.assertIn(b"new prompt", body)
-                return reply({"id": "temporary"})
-            if method == "POST" and path.endswith("/recipe"):
-                return reply({"id": "recipe"})
-            if method == "PATCH":
-                return reply({"id": "recipe", **json.loads(body)})
-            if method == "DELETE":
-                return reply({"ok": True})
+            if (method, path) == ("POST", "/api/v1/recipes"):
+                if body.startswith(b"{"):
+                    return reply({"id": "copied-recipe", **json.loads(body)})
+                self.assertIn(b'name="image"; filename="upload.png"', body)
+                self.assertIn(b'new prompt', body)
+                self.assertIn(b'["tag"]', body)
+                return reply({"id": "uploaded-recipe", "tags": ["tag"]})
             return self.api(method, path, body)
 
         with mock_server(api) as url:
-            client = self.client(url, default_source_type="openai")
-            self.assertEqual(client.save_recipe_from_work("#WORK", title="a")["sourceType"], "openai")
-            self.assertEqual(calls, [("GET", "/api/gallery/works/by-code/%23WORK/context"),
-                                     ("POST", "/api/images/work/recipe"), ("PATCH", "/api/images/recipe")])
-            calls.clear()
-            self.assertEqual(client.save_recipe_from_image(self.ref, "new prompt", tags=["tag"])["tags"], ["tag"])
-            self.assertEqual(calls, [("POST", "/api/images"), ("POST", "/api/images/temporary/recipe"),
-                                     ("PATCH", "/api/images/recipe"), ("DELETE", "/api/images/temporary"),
-                                     ("DELETE", "/api/trash/temporary")])
+            for token in ("", "test-token"):
+                with self.subTest(token=token):
+                    calls.clear()
+                    client = self.client(url, default_source_type="openai", token=token)
+                    result = client.save_recipe_from_work("#WORK", title="a")
+                    self.assertEqual(result["sourceType"], "openai")
+                    self.assertEqual(result["title"], "a")
+                    self.assertEqual(result["workId"], "work")
+                    self.assertEqual(calls, [("GET", "/api/gallery/works/by-code/%23WORK/context"),
+                                             ("POST", "/api/v1/recipes")])
+                    calls.clear()
+                    self.assertEqual(client.save_recipe_from_image(self.ref, "new prompt", tags=["tag"])["tags"], ["tag"])
+                    self.assertEqual(calls, [("POST", "/api/v1/recipes")])
 
-    def test_file_recipe_cleanup_runs_if_metadata_patch_fails(self):
-        deleted = []
+    def test_failed_recipe_save_does_not_attempt_to_create_or_delete_a_work(self):
+        calls = []
 
-        def api(method, path, body):
-            if method == "DELETE":
-                deleted.append(path)
-                return reply({"ok": True})
-            if method == "PATCH":
-                return reply({"error": "conflict"}, 409)
-            return reply({"id": "temporary" if path == "/api/images" else "recipe"})
+        def api(method, path, _body):
+            calls.append((method, path))
+            return reply({"error": "invalid image"}, 400)
 
         with mock_server(api) as url, self.assertRaises(GalleryError) as caught:
             self.client(url).save_recipe_from_image(self.ref, "new prompt", title="title")
-        self.assertEqual(caught.exception.category, "save_failed")
-        self.assertEqual(caught.exception.details["recipeId"], "recipe")
-        self.assertEqual(deleted, ["/api/images/temporary", "/api/trash/temporary"])
-
-    def test_file_recipe_cleanup_runs_on_interrupt(self):
-        deleted = []
-
-        def api(method, path, body):
-            if method == "DELETE":
-                deleted.append(path)
-                return reply({"ok": True})
-            return reply({"id": "temporary"})
-
-        with mock_server(api) as url:
-            client = self.client(url)
-            with patch.object(client, "_create_recipe", side_effect=KeyboardInterrupt):
-                with self.assertRaises(KeyboardInterrupt):
-                    client.save_recipe_from_image(self.ref, "prompt")
-        self.assertEqual(deleted, ["/api/images/temporary", "/api/trash/temporary"])
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(calls, [("POST", "/api/v1/recipes")])
 
     def test_probe_blocks_unauthorized_non_gallery_and_redirects(self):
         for code, response in ((401, {"error": "denied"}), (403, {}), (503, {}),

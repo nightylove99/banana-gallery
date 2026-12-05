@@ -7,7 +7,7 @@ import { Dialog, DialogClose, DialogContent, DialogTitle } from '@/components/ui
 import { readPendingQueries, reconcileQueries, resumeResultQuery } from '@/lib/generation-query'
 import { canGenerateAgain, historyRetryKey } from '@/lib/generation-task-actions'
 import {
-  AUTO_DOWNLOAD_PREFERENCE_KEY, GenerationDownloads, downloadGenerationResult, downloadWorkJpeg,
+  AUTO_DOWNLOAD_PREFERENCE_KEY, GenerationDownloads, downloadGenerationImage,
   readAutoDownloadPreference, resolveAutoDownloadEnabled,
 } from '@/lib/generation-downloads'
 import { createReferenceAsset } from '@/lib/reference-library'
@@ -28,7 +28,6 @@ import { useSession } from '@/auth/useSession'
 import { useGenerationDrafts, type AssetDraftSource } from '@/hooks/useGenerationDrafts'
 import type { DraftContent, DraftReference } from '@/lib/generation-drafts'
 import {
-  Check,
   Heart,
   Pencil,
   Trash2,
@@ -168,9 +167,9 @@ export default function GeneratePage() {
   const [result, setResult] = useState<(NonNullable<GenerationTask['result']> & { taskId?: string; referenceFilenames: string[]; sourceAssetId?: string; automaticWork?: boolean; workAssetId?: string }) | null>(null)
   const [savingAsset, setSavingAsset] = useState(false)
   const savingAssetRef = useRef(false)
-  const [savedResults, setSavedResults] = useState<Record<string, string[]>>({})
+  const [savedResults, setSavedResults] = useState<Set<string>>(() => new Set())
   const resultKey = JSON.stringify([session?.user.id, session?.workspace.id, result?.taskId, result?.filename])
-  const savedAssetTypes = savedResults[resultKey] || []
+  const resultSaved = savedResults.has(resultKey)
   const currentResultKey = useRef(resultKey)
   currentResultKey.current = resultKey
   const [lightbox, setLightbox] = useState<LightboxImage | null>(null)
@@ -1023,8 +1022,8 @@ export default function GeneratePage() {
     }
   }
 
-  const handleSaveAsset = async (assetType: 'work' | 'recipe') => {
-    if (!result || savingAssetRef.current || savedAssetTypes.includes(assetType)) return
+  const handleSaveWork = async () => {
+    if (!result || savingAssetRef.current || resultSaved) return
     savingAssetRef.current = true
     setSavingAsset(true)
     setActionBanner(null)
@@ -1037,7 +1036,7 @@ export default function GeneratePage() {
         width: result.width,
         height: result.height,
         referenceFilenames: result.referenceFilenames,
-        assetType,
+        assetType: 'work',
         generation: buildGenerationSnapshot({
           aspectRatio: result.aspectRatio,
           ...(result.imageSize ? { imageSize: result.imageSize } : {}),
@@ -1047,11 +1046,11 @@ export default function GeneratePage() {
           ...(result.quality ? { quality: result.quality } : {}),
         }),
       })
-      if (assetType === 'work' && saved?.id) {
+      if (saved?.id) {
         setResult(current => current === result ? { ...current, workAssetId: saved.id } : current)
       }
-      setSavedResults(previous => ({ ...previous, [resultKey]: [...new Set([...(previous[resultKey] || []), assetType])] }))
-      toast.success(assetType === 'recipe' ? '已存为配方！' : '已保存为作品！')
+      setSavedResults(previous => new Set(previous).add(resultKey))
+      toast.success('已保存为作品！')
     } catch (err) {
       const message = err instanceof Error ? err.message : '保存失败'
       const status = err instanceof ApiHttpError ? err.status : undefined
@@ -1064,9 +1063,9 @@ export default function GeneratePage() {
     }
   }
 
-  const downloadOriginal = (filename: string, src?: string) => {
-    try { downloadGenerationResult(filename, src) }
-    catch { toast.error('未能交给浏览器下载，请重试') }
+  const downloadImage = (filename: string, workId?: string, src?: string) => {
+    void downloadGenerationImage(filename, workId, src)
+      .catch(() => toast.error('未能交给浏览器下载，请重试'))
   }
   const findTaskWorkId = (taskId?: string) => taskId ? recentTasks.find(job => job.id === taskId)?.workAssetId : undefined
   const resultWorkId = findTaskWorkId(result?.taskId) ?? result?.workAssetId
@@ -1077,15 +1076,6 @@ export default function GeneratePage() {
   const draggingIndex = draggingRefId ? refs.findIndex((ref) => ref.id === draggingRefId) : -1
 
 
-  const historyRecipeKey = (job: GenerationTask) => JSON.stringify([session?.user.id, session?.workspace.id, job.id, job.result?.filename])
-  const saveHistoryRecipe = async (job: GenerationTask) => {
-    if (!job.result) return
-    const key = historyRecipeKey(job)
-    if (savedResults[key]?.includes('recipe')) return
-    await saveGeneratedToGallery({taskId:job.id,sourceAssetId:job.input.sourceAssetId,filename:job.result.filename,prompt:job.input.prompt,width:job.result.width,height:job.result.height,referenceFilenames:job.input.referenceFilenames,assetType:'recipe',generation:buildGenerationSnapshot({provider:job.result.provider,model:job.result.model,aspectRatio:job.result.aspectRatio,imageSize:job.result.imageSize,quality:job.result.quality,execution:job.result.execution??job.input.execution})})
-    setSavedResults(previous => ({...previous,[key]:[...new Set([...(previous[key]||[]),'recipe'])]}))
-    toast.success('已存为配方！')
-  }
   const showHistoryResult = (job: GenerationTask) => { if (job.result) { setResult({ ...job.result, taskId: job.id, workAssetId: job.workAssetId, automaticWork: job.workSavePending !== undefined || !!job.workAssetId, referenceFilenames: job.input.referenceFilenames, sourceAssetId: job.input.sourceAssetId }); setActionBanner(null); requestAnimationFrame(() => resultSectionRef.current?.scrollIntoView({block:'start'})) } }
   const draftFromHistory = (job: GenerationTask) => {
     historyNavigation.current++
@@ -1112,7 +1102,7 @@ export default function GeneratePage() {
     return openHistoryDraft({prompt:job.input.prompt,sourceAssetId:job.input.sourceAssetId,sourceTaskId:job.id,refs:[{id:crypto.randomUUID(),serverFilename:version.filename}],selectedModelKey:`${job.input.provider}:${job.input.model}`,aspectRatio:job.input.aspectRatio,imageSize:job.input.imageSize||'2K',quality:job.input.quality||'high'})
   }
 
-  const worksById = useMemo(() => new Map(gallery.allImages.filter(image => image.assetType === 'work' && !image.deletedAt && !image.purgePending).map(image => [image.id, image])), [gallery.allImages])
+  const worksById = useMemo(() => new Map(gallery.allImages.filter(image => !image.deletedAt && !image.purgePending).map(image => [image.id, image])), [gallery.allImages])
   const workSync = useRef({
     scope: taskScope,
     initialized: false,
@@ -1144,7 +1134,7 @@ export default function GeneratePage() {
       void fetchImage(id).then(image => {
         if (sync.scope !== currentTaskScope.current || workSync.current !== sync) return
         sync.seen.add(id)
-        if (image.assetType === 'work' && !image.deletedAt) gallery.addImage(image)
+        if (!image.deletedAt && !image.purgePending) gallery.addImage(image)
       }).catch(() => {
         // The gallery's existing refresh remains available if the targeted read fails.
       }).finally(() => sync.inFlight.delete(id))
@@ -1167,7 +1157,7 @@ export default function GeneratePage() {
         const key = workId ? `work:${workId}` : `file:${image.filename}`
         if (seen.has(key)) return []
         seen.add(key)
-        return [{ image, job, saved: !!saved }]
+        return [{ image, job, workId, saved: !!saved }]
       })
   }, [recentTasks, worksById])
   const hasMoreLoadedWorks = recentWorks.length > recentWorkLimit
@@ -1207,7 +1197,6 @@ export default function GeneratePage() {
   const detail = recentWorks[detailIndex]
   const sourceId = detail?.job.input.sourceTaskId
   const source = sourceId ? recentWorks.find(({ job }) => job.id === sourceId) : undefined
-  const recipeSaved = detail && savedResults[historyRecipeKey(detail.job)]?.includes('recipe')
   const favoriteLabel = detail?.image.favorited ? '取消喜欢' : '喜欢'
   const archiveHistoryResult = async (id: string) => {
     await taskRequest(`/${id}/trash`, { confirm: true })
@@ -1225,17 +1214,7 @@ export default function GeneratePage() {
   }
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#0a0a10] text-zinc-200 dark">
-      <Sidebar
-        currentPage="generate"
-        assetType={gallery.assetType}
-        filter={gallery.filter}
-        onAssetTypeChange={gallery.setAssetType}
-        onFilterChange={gallery.setFilter}
-        tags={gallery.tags}
-        workCount={gallery.workCount}
-        recipeCount={gallery.recipeCount}
-        favoriteCount={gallery.favoriteCount}
-      />
+      <Sidebar currentPage="generate" />
 
       {/* 主内容区 */}
       <main ref={mainScrollRef} className="flex min-w-0 flex-1 flex-col overflow-y-auto">
@@ -1570,25 +1549,16 @@ export default function GeneratePage() {
                         />
                         <div className="flex flex-wrap justify-center gap-3">
                           {!result.automaticWork && <Button
-                            onClick={() => handleSaveAsset('work')}
-                            disabled={savingAsset || generating || savedAssetTypes.includes('work')}
+                            onClick={handleSaveWork}
+                            disabled={savingAsset || generating || resultSaved}
                             variant="outline"
                             className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
                           >
                             <Save size={14} className="mr-1.5" />
-                            {savedAssetTypes.includes('work') ? '已保存作品' : '保存作品'}
+                            {resultSaved ? '已保存作品' : '保存作品'}
                           </Button>}
                           <Button
-                            onClick={() => handleSaveAsset('recipe')}
-                            disabled={savingAsset || generating || savedAssetTypes.includes('recipe')}
-                            variant="outline"
-                            className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
-                          >
-                            <Sparkles size={14} className="mr-1.5" />
-                            {savedAssetTypes.includes('recipe') ? '已存为配方' : '存为配方'}
-                          </Button>
-                          <Button
-                            onClick={() => resultWorkId ? downloadWorkJpeg(resultWorkId) : downloadOriginal(result.filename)}
+                            onClick={() => downloadImage(result.filename, resultWorkId)}
                             variant="outline"
                             className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
                           >
@@ -1616,7 +1586,7 @@ export default function GeneratePage() {
                   <span className="text-xs text-zinc-500">共 {historyMeta.total} 条任务</span>
                 )}
               </header>
-            <GenerationHistory key={taskScope} revision={historyRevision} requestFull={requestFullHistory} fullRetryKey={fullHistoryRetryKey} onHistoryMeta={setHistoryMeta} onTasks={handleHistoryTasks} pendingQueryIds={pendingQueryIds} pendingSubmission={!!pendingSubmission} pendingRetryId={pendingSubmission?.historyTaskId} onRetryGeneration={retryHistoryGeneration} onResumeResult={resumeHistoryResult} onRetrySave={async job=>{if(!job.result)return;await saveGeneratedToGallery({taskId:job.id,filename:job.result.filename,prompt:job.input.prompt,width:job.result.width,height:job.result.height,referenceFilenames:job.input.referenceFilenames,assetType:'work'});toast.success('作品已保存')}} onSaveRecipe={saveHistoryRecipe} onResult={showHistoryResult} onPreview={job => { if (job.result) setLightbox({ src: imageAssetUrl(job.result.filename), alt: '生成历史大图', downloadFilename: job.result.filename, taskId: job.id, workAssetId: job.workAssetId }) }} onPreviewReference={(filename, label) => setLightbox({ src: referenceAssetUrl(filename), alt: label, downloadFilename: filename })} onDraft={job => { void draftFromHistory(job) }} onContinue={async job => { await continueFromHistory(job) }} hasWork={job => recentWorks.some(work => work.job.id === job.id && work.saved)} works={<>
+            <GenerationHistory key={taskScope} revision={historyRevision} requestFull={requestFullHistory} fullRetryKey={fullHistoryRetryKey} onHistoryMeta={setHistoryMeta} onTasks={handleHistoryTasks} pendingQueryIds={pendingQueryIds} pendingSubmission={!!pendingSubmission} pendingRetryId={pendingSubmission?.historyTaskId} onRetryGeneration={retryHistoryGeneration} onResumeResult={resumeHistoryResult} onRetrySave={async job=>{if(!job.result)return;await saveGeneratedToGallery({taskId:job.id,filename:job.result.filename,prompt:job.input.prompt,width:job.result.width,height:job.result.height,referenceFilenames:job.input.referenceFilenames,assetType:'work'});toast.success('作品已保存')}} onResult={showHistoryResult} onPreview={job => { if (job.result) setLightbox({ src: imageAssetUrl(job.result.filename), alt: '生成历史大图', downloadFilename: job.result.filename, taskId: job.id, workAssetId: job.workAssetId }) }} onPreviewReference={(filename, label) => setLightbox({ src: referenceAssetUrl(filename), alt: label, downloadFilename: filename })} onDraft={job => { void draftFromHistory(job) }} onContinue={async job => { await continueFromHistory(job) }} hasWork={job => recentWorks.some(work => work.job.id === job.id && work.saved)} works={<>
             <div className="grid grid-cols-2 gap-3 @min-[520px]:grid-cols-3 @min-[860px]:grid-cols-4 @min-[1100px]:grid-cols-5">
               {recentWorks.slice(0, recentWorkLimit).map(({ image, job }) => {
                 const duration = generationTaskDuration(job)
@@ -1732,7 +1702,7 @@ export default function GeneratePage() {
               className="grid size-9 place-items-center rounded hover:bg-white/10 disabled:opacity-30"
               onClick={() => { if (nextPreviewWork) setPreviewWorkId(nextPreviewWork.id) }}><ChevronRight size={20} /></button>
             <button type="button" className="rounded border border-zinc-700 px-2.5 py-2 hover:bg-white/10"
-              onClick={() => preview.job.workAssetId ? downloadWorkJpeg(preview.job.workAssetId) : downloadOriginal(previewWork.filename)}>下载</button>
+              onClick={() => downloadImage(preview.job.result!.filename, preview.workId)}>下载</button>
             <button type="button" className="rounded border border-zinc-700 px-2.5 py-2 hover:bg-white/10"
               onClick={() => {
                 previewTrigger.current = null
@@ -1775,15 +1745,11 @@ export default function GeneratePage() {
               <Heart size={16} className={detail.image.favorited ? 'fill-rose-400 text-rose-400' : ''} />
             </button>}
           </div>
-          <div aria-label="其他操作" className="grid grid-cols-2 gap-1 @min-[315px]:grid-cols-[repeat(3,minmax(0,1fr))_auto]">
+          <div aria-label="其他操作" className="grid grid-cols-2 gap-1 @min-[315px]:grid-cols-[repeat(2,minmax(0,1fr))_auto]">
             <button type="button" className={secondaryAction}
-              onClick={() => detail.job.workAssetId ? downloadWorkJpeg(detail.job.workAssetId) : downloadOriginal(detail.job.result!.filename)}><Download size={14} />下载</button>
-            <button type="button" className={secondaryAction} disabled={detailBusy || recipeSaved}
-              onClick={() => guard(() => void runDetail(() => saveHistoryRecipe(detail.job)))}>
-              {recipeSaved ? <Check size={14} /> : <Save size={14} />}{recipeSaved ? '已存为配方' : '存为配方'}
-            </button>
+              onClick={() => downloadImage(detail.job.result!.filename, detail.workId)}><Download size={14} />下载</button>
             {detail.saved && <button type="button" className={secondaryAction} onClick={() => guard(() =>
-              navigate('/', { state: { openImageId: detail.image.id, assetType: 'work' } })
+              navigate('/', { state: { openImageId: detail.image.id } })
             )}>去图库查看</button>}
             <button type="button" title="移入历史回收站" className={cn(secondaryAction, 'text-red-400 hover:bg-red-950/40 hover:text-red-300')}
               disabled={detailBusy} onClick={confirmArchive}><Trash2 size={14} />删除</button>
@@ -1844,7 +1810,7 @@ export default function GeneratePage() {
             {lightbox.downloadFilename && <button
               type="button"
               className="absolute bottom-4 left-4 rounded-md border border-zinc-700 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-800"
-              onClick={() => lightboxWorkId ? downloadWorkJpeg(lightboxWorkId) : downloadOriginal(lightbox.downloadFilename!, lightbox.src)}
+              onClick={() => downloadImage(lightbox.downloadFilename!, lightboxWorkId, lightbox.src)}
             >{lightboxWorkId ? '下载' : '下载原图'}</button>}
           </>}
           <DialogClose

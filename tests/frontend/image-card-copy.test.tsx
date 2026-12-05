@@ -34,10 +34,10 @@ it('hides the card favorite button while batch selecting', () => {
   expect(screen.queryByRole('button', { name: '喜欢', exact: true })).toBeNull()
 })
 
-it('exposes all recipe actions directly and requires confirmation before recycling', async () => {
+it('exposes all image actions directly and requires confirmation before recycling', async () => {
   const user = userEvent.setup(), close = vi.fn(), favorite = vi.fn(), collection = vi.fn(), remove = vi.fn()
   render(<MemoryRouter><DetailModal image={image} onClose={close} onToggleFavorite={favorite} onAddToCollection={collection} onUpdateTags={() => {}} onUpdatePrompt={() => {}} onDelete={remove} /></MemoryRouter>)
-  for(const name of ['复制提示词','用此配方生成','取消喜欢','移入回收站','加入收藏夹','下载图片','用这张图继续修改'])expect(screen.getByRole('button',{name,exact:true})).toBeTruthy()
+  for(const name of ['复制提示词','转入生成','取消喜欢','移入回收站','加入收藏夹','下载图片','用这张图继续修改'])expect(screen.getByRole('button',{name,exact:true})).toBeTruthy()
   expect(screen.queryByRole('button',{name:'配方更多操作'})).toBeNull()
   await user.click(screen.getByRole('button',{name:'取消喜欢'}))
   expect(favorite).toHaveBeenCalledWith(image.id)
@@ -69,13 +69,13 @@ it('copies the card code by keyboard without opening the card', async () => {
   expect(open).not.toHaveBeenCalled()
 })
 
-it('copies the work code by the detail heading separately from the saved prompt', async () => {
+it('copies the image code of a legacy recipe by the detail heading separately from the saved prompt', async () => {
   const user = userEvent.setup()
   const close = vi.fn()
-  render(<MemoryRouter><DetailModal image={work} onClose={close} onToggleFavorite={() => {}} onUpdateTags={() => {}} onUpdatePrompt={() => {}} /></MemoryRouter>)
+  render(<MemoryRouter><DetailModal image={{ ...work, assetType: 'recipe' }} onClose={close} onToggleFavorite={() => {}} onUpdateTags={() => {}} onUpdatePrompt={() => {}} /></MemoryRouter>)
 
   const copyCode = screen.getByRole('button', { name: '复制图片编号 #F75G25XX80' })
-  expect(copyCode.previousElementSibling?.textContent).toBe('作品详情')
+  expect(copyCode.previousElementSibling?.textContent).toBe('图片详情')
   await user.click(copyCode)
   expect(await navigator.clipboard.readText()).toBe(work.workCode)
   await user.click(screen.getByRole('button', { name: '复制提示词', exact: true }))

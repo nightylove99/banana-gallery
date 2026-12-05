@@ -1,7 +1,6 @@
 import { WorkArchive } from './gallery/work-archive'
 import { isAvailableWork, withWorkCode, workCode } from './gallery/work-code'
 import { encodeWorkJpeg, formatWorkJpegFilename } from './gallery/work-download'
-import { normalizeCollections, preserveCollectionOwnership } from './gallery/collections'
 import {
   ImageIntakeError, inspectIncomingImage, isSupportedImageMimeType, normalizeIncomingPngFiles,
   rasterExtension, rasterMimeType, validateIncomingImageSize,
@@ -29,7 +28,7 @@ import { galleryImageSummary } from './gallery/image-summary'
 import { resourceFiles } from './gallery/resource-files'
 import { createOrganizationRouter } from './routes/organization'
 import { ThumbnailCache, thumbnailVersion, type ThumbnailSize } from './storage/thumbnails'
-import { createGalleryPage, GalleryPaginationCache, galleryStatistics } from './gallery/pagination'
+import { createGalleryPage, filterStoredGalleryImages, GalleryPaginationCache, galleryStatistics } from './gallery/pagination'
 import express from 'express'
 import cors from 'cors'
 import multer from 'multer'
@@ -44,7 +43,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createGoogleGenAI, type GenAIAuthStrategy } from './genai-auth.js'
 import type { AppSession, GalleryImage, GenerationTask, GenerationTaskScope, RuntimeSettings } from '../src/types'
 import type { GalleryRepository, ReadOnlyGalleryResources } from './gallery/gallery-repository.js'
-import { filterGalleryImages, galleryQueryFromParams } from '../src/lib/gallery-query.ts'
+import { assetNotes, galleryQueryFromParams } from '../src/lib/gallery-query.ts'
 import { GalleryBackups, defaultBackupPolicy, type AutomaticBackupPolicy } from './personal/backups.js'
 import { GalleryWriteCoordinator } from './gallery/write-coordinator.js'
 import { JsonGalleryRepository } from './gallery/json-gallery-repository.js'
@@ -307,13 +306,13 @@ export function createApp({
     })
   }
 
-  const mutations = Object.fromEntries(['post', 'patch', 'delete'].map(method => [method, (route: string, ...handlers: express.RequestHandler[]) => {
+  const mutations = Object.fromEntries(['post', 'patch', 'delete'].map(method => [method, (route: string | string[], ...handlers: express.RequestHandler[]) => {
     const handler = handlers.pop()!
     const wrapped: express.RequestHandler = async (req, res, next) => {
       await writeCoordinator.run(() => handler(req, res, next))
     }
     app[method as 'post' | 'patch' | 'delete'](route, ...handlers, wrapped)
-  }])) as Record<'post' | 'patch' | 'delete', (route: string, ...handlers: express.RequestHandler[]) => void>
+  }])) as Record<'post' | 'patch' | 'delete', (route: string | string[], ...handlers: express.RequestHandler[]) => void>
   const referenceUploadReceipts = new ReferenceUploadReceipts(dataFile, assetStorage)
 
   app.set('trust proxy', true)
@@ -959,10 +958,13 @@ export function createApp({
     res.setHeader('Cache-Control', 'no-store')
     let images = await galleryRepository.listImages(scope)
     if (typeof req.query.group === 'string' && req.query.group) {
-      const group = normalizeCollections((await galleryRepository.readResources?.(scope))?.groups || [], images).find(group => group.id === req.query.group)
-      images = images.filter(image => image.assetType === group?.assetType && group.imageIds.includes(image.id))
+      const group = (await galleryRepository.readResources?.(scope))?.groups?.find(group => group.id === req.query.group)
+      const ids = new Set(group?.imageIds)
+      images = images.filter(image => ids.has(image.id))
     }
-    res.json(galleryStatistics(filterGalleryImages(images, galleryQueryFromParams(new URL(req.originalUrl, 'http://local').searchParams))))
+    const params = new URL(req.originalUrl, 'http://local').searchParams
+    params.delete('assetType')
+    res.json(galleryStatistics(filterStoredGalleryImages(images, galleryQueryFromParams(params))))
   })
   const galleryPages = new GalleryPaginationCache()
   app.get(['/api/images', '/api/v1/works', '/api/v1/recipes'], async (req, res) => {
@@ -971,19 +973,17 @@ export function createApp({
 
     const groupId = typeof req.query.group === 'string' ? req.query.group : ''
     const activeImages = (images: readonly GalleryImage[], groups?: ReadOnlyGalleryResources['groups']) => {
-      if (!groupId) return images.filter(image => !image.deletedAt)
-      const group = normalizeCollections(groups || [], images).find(group => group.id === groupId)
+      if (!groupId) return images.filter(isAvailableWork)
+      const group = groups?.find(group => group.id === groupId)
       const ids = new Set(group?.imageIds)
-      return images.filter(image => !image.deletedAt && image.assetType === group?.assetType && ids.has(image.id))
+      return images.filter(image => isAvailableWork(image) && ids.has(image.id))
     }
     const listActiveImages = async () => activeImages(await galleryRepository.listImages(scope),
       groupId ? (await galleryRepository.readResources?.(scope))?.groups : undefined)
     const params = new URL(req.originalUrl, 'http://local').searchParams
     const v1 = isAgentApiV1(req)
-    if (v1) {
-      params.set('assetType', /^\/api\/v1\/works\/?$/i.test(req.path) ? 'work' : 'recipe')
-      if (!params.has('pinFirst')) params.set('pinFirst', '0')
-    }
+    if (v1 && !params.has('pinFirst')) params.set('pinFirst', '0')
+    if (!v1) params.delete('assetType')
     const project = v1
       ? (items: GalleryImage[]) => items.map(image => ({
           ...galleryImageSummary(image),
@@ -1008,7 +1008,7 @@ export function createApp({
     }
     let images = await listActiveImages()
     if (params.get('pinFirst') === '0' || ['q', 'assetType', 'sort', 'model', 'source', 'from', 'to', 'pinned', 'inbox', 'group'].some(key => req.query[key] !== undefined)) {
-      return res.json(await project(filterGalleryImages(images, galleryQueryFromParams(params))))
+      return res.json(await project(filterStoredGalleryImages(images, galleryQueryFromParams(params))))
     }
     const { tag, favorites } = req.query
     if (favorites === 'true') images = images.filter((image) => image.favorited)
@@ -1029,7 +1029,7 @@ export function createApp({
     const works = (await galleryRepository.listImages(scope)).filter(isAvailableWork)
     const matches = works.filter(image => workCode(image.id) === code)
     if (!matches.length) { res.status(404).json({ error: '找不到该图片编号' }); return }
-    if (matches.length > 1) { res.status(409).json({ error: '该图片编号对应多张作品' }); return }
+    if (matches.length > 1) { res.status(409).json({ error: '该图片编号对应多个图库条目' }); return }
     return { scope, image: matches[0], code, works }
   }
 
@@ -1053,13 +1053,14 @@ export function createApp({
       id: image.id,
       workCode: code,
       prompt: image.prompt,
+      notes: assetNotes(image),
       imageUrl: assetUrl('images', image.filename),
       generationTask: job && input ? { id: job.id, input: publicGenerationInput(input) } : null,
       generationTaskIssue: job ? undefined : ambiguous ? 'ambiguous' : 'unavailable',
-      references: (input?.referenceFilenames ?? image.referenceImages).map((filename, index) => ({
+      references: image.referenceImages.map((filename, index) => ({
         filename,
         url: assetUrl('references', filename),
-        note: (input ? input.referenceNotes : image.referenceNotes)?.[index],
+        note: image.referenceNotes?.[index],
       })),
     })
   })
@@ -1070,7 +1071,7 @@ export function createApp({
 
     const image = (await galleryRepository.listImages(scope)).find(image => image.id === req.params.id && isAvailableWork(image))
     const filename = image && sanitizeAssetFilename(image.filename)
-    const notFound = () => res.status(404).json({ error: '作品或原图不存在' })
+    const notFound = () => res.status(404).json({ error: '条目或原图不存在' })
     if (!image || !filename) return notFound()
 
     const sourcePath = assetStorage.getImagePath(filename)
@@ -1093,7 +1094,7 @@ export function createApp({
   app.get('/api/images/:id', async (req, res) => {
     const scope = requireSessionScope(req, res)
     if (!scope) return
-    const image = (await galleryRepository.listImages(scope)).find(image => image.id === req.params.id && !image.deletedAt)
+    const image = (await galleryRepository.listImages(scope)).find(image => image.id === req.params.id && isAvailableWork(image))
     if (!image) return res.status(404).json({ error: '条目不存在或已移入回收站' })
     res.json((await withThumbnailVersions([image]))[0])
   })
@@ -1103,7 +1104,7 @@ export function createApp({
     if (!scope) return
 
     const images = await galleryRepository.listImages(scope)
-    const index = images.findIndex((image) => image.id === req.params.id && !image.deletedAt)
+    const index = images.findIndex((image) => image.id === req.params.id && isAvailableWork(image))
     if (index === -1) return res.status(404).json({ error: 'Not found' })
 
     if (req.body?.expectedVersion !== undefined && (!Number.isInteger(req.body.expectedVersion) || req.body.expectedVersion < 0)) return res.status(400).json({ error: '版本号无效' })
@@ -1196,7 +1197,6 @@ export function createApp({
     }
     if (!image) return res.json({ ok: true })
     if (!image.deletedAt) return res.status(409).json({ error: '请先将条目移入回收站' })
-    await preserveCollectionOwnership(galleryRepository, images, scope)
     const remainingImages = images.filter(item => item.id !== image.id)
     const resourceReferences = resourceFiles(await galleryRepository.readResources?.(scope))
     // 持久化不可恢复状态后才开始清文件；失败保留条目，让用户看到并重试清理。
@@ -1213,27 +1213,26 @@ export function createApp({
     res.json({ ok: true })
   })
 
-  async function saveRecipeFromWork(res: express.Response, scope: GenerationTaskScope, workId: string, updates?: Partial<GalleryImage>) {
+  async function saveGalleryCopy(
+    res: express.Response, scope: GenerationTaskScope, sourceId: string,
+    legacyRecipe: boolean, updates?: Partial<GalleryImage>,
+  ) {
     const images = await galleryRepository.listImages(scope)
-    const source = images.find((image) => image.id === workId && !image.deletedAt)
-    if (!source) return res.status(404).json({ error: 'Not found' })
-    if (source.assetType !== 'work') {
-      return res.status(400).json({ error: 'Only works can be converted into recipes' })
-    }
+    const source = images.find(image => image.id === sourceId && isAvailableWork(image))
+    if (!source) return res.status(404).json({ error: '来源条目不存在或已移入回收站' })
 
-    const recipe = { ...createRecipeFromImage(source), ...updates }
-    images.unshift(recipe)
-    await galleryRepository.saveImages(images, scope)
-    warmImageThumbnail(recipe.filename)
-    res.json(updates ? publicRecipe(recipe) : recipe)
+    const copy = { ...createRecipeFromImage(source, legacyRecipe ? 'recipe' : 'work'), ...updates }
+    await galleryRepository.saveImages([copy, ...images], scope)
+    warmImageThumbnail(copy.filename)
+    res.json(updates ? publicRecipe(copy) : withWorkCode(copy))
   }
 
-  mutations.post('/api/images/:id/recipe', async (req, res) => {
+  mutations.post(['/api/images/:id/copy', '/api/images/:id/recipe'], async (req, res) => {
     const scope = requireSessionScope(req, res)
-    if (scope) await saveRecipeFromWork(res, scope, String(req.params.id))
+    if (scope) await saveGalleryCopy(res, scope, String(req.params.id), /\/recipe\/?$/i.test(req.path))
   })
 
-  // JSON copies an existing work; multipart saves a recipe directly.
+  // Legacy name: JSON copies a gallery entry; multipart uploads one directly.
   app.post('/api/v1/recipes', async (req, res, next) => {
     if (req.is('multipart/form-data')) return next()
     const scope = requireSessionScope(req, res)
@@ -1242,7 +1241,7 @@ export function createApp({
     if (typeof workId !== 'string' || !workId) return res.status(400).json({ error: 'workId is required' })
     const metadata = recipeMetadata(title, tags, sourceType)
     if (metadata.error) return res.status(400).json({ error: metadata.error })
-    await writeCoordinator.run(() => saveRecipeFromWork(res, scope, workId, metadata.updates))
+    await writeCoordinator.run(() => saveGalleryCopy(res, scope, workId, true, metadata.updates))
   })
 
   const uploadOptions = {
@@ -1757,8 +1756,8 @@ export function createApp({
   }
   app.locals.stopTaskQueue = () => taskQueue.stop()
   function publicGenerationInput(input: GenerationTask['input']) {
-    const { prompt, provider, model, aspectRatio, imageSize, quality, referenceFilenames, referenceNotes, sourceAssetId, sourceTaskId } = input
-    return { prompt, provider, model, aspectRatio, imageSize, quality, referenceFilenames, referenceNotes, sourceAssetId, sourceTaskId }
+    const { prompt, provider, model, aspectRatio, imageSize, quality, execution, referenceFilenames, referenceNotes, sourceAssetId, sourceTaskId } = input
+    return { prompt, provider, model, aspectRatio, imageSize, quality, execution, referenceFilenames, referenceNotes, sourceAssetId, sourceTaskId }
   }
 
   const generationWorkCodes = (images: readonly GalleryImage[]) => new GenerationWorkIndex(images).codeFor

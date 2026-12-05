@@ -172,11 +172,17 @@ export function galleryEntryFromGenerateSave(body: Record<string, unknown>): Gal
   return entry
 }
 
-export function createRecipeFromImage(source: GalleryImage): GalleryImage {
+/** Legacy recipe writes use the same copy rules as the unified gallery. */
+export function createRecipeFromImage(source: GalleryImage, assetType: GalleryAssetType = 'recipe'): GalleryImage {
+  const {
+    filename, prompt, referenceImages, referenceNotes, tags, title, notes,
+    generation, width, height, sourceUrl, sourceType, sourceFile,
+  } = source
   return {
-    ...source,
+    filename, prompt, referenceImages, referenceNotes, tags, title, notes,
+    generation, width, height, sourceUrl, sourceType, sourceFile,
     id: randomUUID(),
-    assetType: 'recipe',
+    assetType,
     sourceAssetId: source.id,
     createdAt: new Date().toISOString(),
     favorited: false,
