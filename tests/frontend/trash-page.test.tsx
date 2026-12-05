@@ -16,11 +16,12 @@ function mount() {
   ].map(item => ({ prompt: '提示词', deletedAt: '2026-09-11T08:00:00Z', referenceImages: [], tags: [], favorited: false, assetType: 'work', width: 1, height: 1, createdAt: '2026-09-11', ...item }))
   const calls: { id: string; method: string; version: number }[] = []
   let reads = 0
+  let externalRevision = 0
   let failNext = false
   let beforeNext: Promise<void> | undefined
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/session') return Response.json({ user: { id: 'trash', email: 'test@local' }, workspace: { id: 'trash', name: 'Test' } })
-    if (url === '/api/gallery/state') return Response.json({ revision: String(items.length), count: 0, trashCount: items.length })
+    if (url === '/api/gallery/state') return Response.json({ revision: `${items.length}:${externalRevision}`, count: 0, trashCount: items.length })
     if (url.startsWith('/api/images?') || url === '/api/groups') return Response.json([])
     if (url === '/api/trash') { reads++; return Response.json(items) }
     if (url.startsWith('/api/trash/')) {
@@ -40,7 +41,7 @@ function mount() {
     return Response.json({}, { status: 404 })
   })
   vi.stubGlobal('fetch', fetch)
-  return { ...render(<MemoryRouter initialEntries={['/trash']}><App /></MemoryRouter>), calls, reads: () => reads, pauseNext: (gate: Promise<void>) => { beforeNext = gate }, failNext: () => { failNext = true } }
+  return { ...render(<MemoryRouter initialEntries={['/trash']}><App /></MemoryRouter>), calls, reads: () => reads, changeTitle: (title: string) => { items = items.map(row => row.id === 'one' ? { ...row, title, version: row.version + 1 } : row); externalRevision++ }, pauseNext: (gate: Promise<void>) => { beforeNext = gate }, failNext: () => { failNext = true } }
 }
 
 it('uses strict thumbnails, distinguishes missing and pending items, and restores only eligible selections', async () => {
@@ -74,13 +75,14 @@ it('confirms a frozen version, reloads on conflict and never resends against the
   await user.keyboard('{Escape}')
   expect(fixture.calls).toEqual([])
   expect(document.activeElement).toBe(clear)
+  const readsBeforeAction = fixture.reads()
   fixture.failNext()
   await user.click(clear)
   dialog = screen.getByRole('dialog', { name: '清空回收站' })
   expect(within(dialog).getByText(/3 项/)).toBeTruthy()
   fireEvent.click(within(dialog).getByRole('button', { name: '确认清空' }))
   expect((await screen.findByRole('alert')).textContent).toContain('失败 1 项')
-  await waitFor(() => expect(fixture.reads()).toBe(2))
+  await waitFor(() => expect(fixture.reads()).toBeGreaterThan(readsBeforeAction))
   expect(fixture.calls).toEqual([
     { id: 'one', method: 'DELETE', version: 3 },
     { id: 'two', method: 'DELETE', version: 5 },
@@ -112,4 +114,12 @@ it('restores all recoverable entries serially and only purges the confirmed sele
     { id: 'two', method: 'POST', version: 5 },
     { id: 'pending', method: 'DELETE', version: 6 },
   ])
+})
+
+it('refreshes trash when another tab changes a record without changing the trash count', async () => {
+  const fixture = mount()
+  await screen.findByRole('button', { name: '打开 旧作品' })
+  fixture.changeTitle('外部更新的作品')
+  fireEvent(window, new Event('focus'))
+  expect(await screen.findByRole('button', { name: '打开 外部更新的作品' })).toBeTruthy()
 })

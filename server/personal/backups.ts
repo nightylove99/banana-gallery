@@ -14,6 +14,16 @@ export const defaultBackupPolicy: AutomaticBackupPolicy = { enabled: false, inte
 export interface BackupPaths { dataFile: string; imagesDir: string; referencesDir: string; backupDir: string }
 const hash = (buffer: Buffer | string) => createHash('sha256').update(buffer).digest('hex')
 const mainIndexFilename = 'gallery-data.json'
+const backupBytes = (snapshot: BackupManifest) => snapshot.files.reduce((bytes, file) => bytes + file.bytes, 0)
+const exists = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined
+const recoveryRootFor = (dataFile: string) => path.join(path.dirname(dataFile), 'recovery')
+const restoreMarkerFor = (dataFile: string) => path.join(recoveryRootFor(dataFile), 'restore-transaction.json')
+
+export function assertNoPendingRestore(dataFile: string): void {
+  if (exists(restoreMarkerFor(dataFile))) {
+    throw new Error('有未完成的原位置恢复。请保持停服，重新执行 ./gallery.sh restore <备份编号> --in-place；程序会先撤回上次的替换。')
+  }
+}
 
 /** Keep legacy fingerprints stable; frame split snapshots with two fixed-size digests. */
 export function backupIndexFingerprint(main: Buffer, tasks?: Buffer): string {
@@ -91,6 +101,7 @@ export class GalleryBackups {
     await fs.promises.mkdir(staging, { mode: 0o700 })
     try {
       const { indexes, references } = await this.coordinator.run(() => {
+        assertNoPendingRestore(dataFile)
         const raw = this.readIndex()
         const tasks = readGenerationTaskIndex(dataFile)
         if (raw.length + (tasks?.length ?? 0) > maxBytes) throw new Error(capacityError)
@@ -177,39 +188,52 @@ export class GalleryBackups {
     return entry
   }
 
-  async runAutomatic(policy: AutomaticBackupPolicy): Promise<BackupManifest | null> {
-    if (!policy.enabled) return null
+  async runAutomatic(policy: AutomaticBackupPolicy, loweredRetention = false): Promise<BackupManifest | null> {
+    if (!policy.enabled && !loweredRetention) return null
     return this.backupOperations.run(async () => {
       const previous = this.list().filter(snapshot => snapshot.automatic === true)
       const last = previous[0]
+      if (last && loweredRetention) {
+        // Apply an explicit lower limit without waiting for a new snapshot.
+        if (await this.isVerifiedAutomatic(last.id, true)) await this.trimAutomatic(previous, policy)
+        else if (!policy.enabled) throw new Error('最近的自动快照未通过校验，未清理旧快照')
+      }
+      if (!policy.enabled) return null
       if (last && (Date.now() - Date.parse(last.createdAt) < policy.intervalHours * 3600_000 ||
         await this.coordinator.run(() => {
           const tasks = readGenerationTaskIndex(this.paths.dataFile)
           return last.files.find(file => file.path === mainIndexFilename)?.sha256 === hash(this.readIndex()) &&
             last.files.find(file => file.path === generationTasksFilename)?.sha256 === (tasks && hash(tasks))
-        }))) {
-        // Older versions could publish before verification. Verify a candidate
-        // before trusting it to suppress a retry, once per service instance.
-        if (this.lastVerifiedAutomaticId === last.id) return null
-        try {
-          await this.verify(last.id)
-          this.lastVerifiedAutomaticId = last.id
-          return null
-        } catch { /* A corrupt snapshot must never suppress a replacement. */ }
+        })) && await this.isVerifiedAutomatic(last.id)) {
+        await this.trimAutomatic(previous, policy)
+        return null
       }
       const snapshot = await this.createSnapshot(true, policy.maxBytes)
-      const keep = [snapshot, ...previous]
-      let total = keep.reduce((sum, item) => sum + item.files.reduce((bytes, file) => bytes + file.bytes, 0), 0)
-      while (keep.length > 1 && (keep.length > policy.maxCount || total > policy.maxBytes)) {
-        const oldest = keep.pop()!
-        // 只清理由本程序标记的自动快照；手动备份、恢复前目录和未知文件不参与。
-        const known = this.manifest(oldest.id)
-        if (known.automatic !== true) throw new Error('备份归属变化，已停止清理')
-        await fs.promises.rm(path.join(this.paths.backupDir, oldest.id), { recursive: true })
-        total -= oldest.files.reduce((sum, file) => sum + file.bytes, 0)
-      }
+      await this.trimAutomatic([snapshot, ...previous], policy)
       return snapshot
     })
+  }
+
+  private async isVerifiedAutomatic(id: string, reverify = false): Promise<boolean> {
+    // Older versions could publish before verification. Never use a corrupt
+    // candidate to suppress a retry or as the only remaining backup.
+    if (!reverify && this.lastVerifiedAutomaticId === id) return true
+    try {
+      await this.verify(id)
+      this.lastVerifiedAutomaticId = id
+      return true
+    } catch { return false }
+  }
+
+  private async trimAutomatic(keep: BackupManifest[], policy: AutomaticBackupPolicy): Promise<void> {
+    let total = keep.reduce((sum, snapshot) => sum + backupBytes(snapshot), 0)
+    while (keep.length > 1 && (keep.length > policy.maxCount || total > policy.maxBytes)) {
+      const oldest = keep.pop()!
+      // Keep the latest verified backup, even if it alone exceeds the new cap.
+      if (this.manifest(oldest.id).automatic !== true) throw new Error('备份归属变化，已停止清理')
+      await fs.promises.rm(path.join(this.paths.backupDir, oldest.id), { recursive: true })
+      total -= backupBytes(oldest)
+    }
   }
 
   async restoreTo(id: string, target: string): Promise<void> {
@@ -243,44 +267,81 @@ export class GalleryBackups {
   /** Offline only: the CLI checks service ownership before calling this operation. */
   async restoreInPlace(id: string): Promise<{ recoveryDir: string }> {
     return this.backupOperations.run(async () => {
-      const recoveryRoot = path.join(path.dirname(this.paths.dataFile), 'recovery')
+      const { dataFile } = this.paths
+      const recoveryRoot = recoveryRootFor(dataFile)
+      const marker = restoreMarkerFor(dataFile)
       fs.mkdirSync(recoveryRoot, { recursive: true, mode: 0o700 })
-      const staging = path.join(recoveryRoot, `.restore-${randomUUID()}`)
+      await this.coordinator.run(() => this.rollbackPendingRestore())
+
+      const transaction = randomUUID()
+      const staging = path.join(recoveryRoot, `.restore-${transaction}`)
+      const recoveryDir = path.join(recoveryRoot, `before-restore-${transaction}`)
       await this.restoreTo(id, staging)
       try {
         return await this.coordinator.run(() => {
-          const recoveryDir = path.join(recoveryRoot, `before-restore-${randomUUID()}`)
           fs.mkdirSync(recoveryDir, { mode: 0o700 })
-          const swaps: Array<{ original: string; saved: string; installed: boolean; moved: boolean }> = []
+          const paths = this.restorePaths()
+          const originals = paths.map(([, original]) => exists(original))
+          const pending = path.join(staging, 'transaction.json')
+          fs.writeFileSync(pending, JSON.stringify({ transaction, originals }), { flag: 'wx', mode: 0o600, flush: true })
+          fs.renameSync(pending, marker)
           try {
-            // Replace index last; any error restores every earlier rename.
-            for (const [relative, original] of [
-              ['public/images', this.paths.imagesDir],
-              ['public/references', this.paths.referencesDir],
-              [generationTasksFilename, generationTasksFileFor(this.paths.dataFile)],
-              [mainIndexFilename, this.paths.dataFile],
-            ]) {
+            // Replace the main index last. Each rename is atomic on the data disk;
+            // the marker covers interruption between any two of them.
+            for (const [index, [relative, original]] of paths.entries()) {
               const saved = path.join(recoveryDir, relative)
               fs.mkdirSync(path.dirname(saved), { recursive: true })
               fs.mkdirSync(path.dirname(original), { recursive: true })
-              const swap = { original, saved, installed: false, moved: false }; swaps.push(swap)
-              if (fs.existsSync(original)) { fs.renameSync(original, saved); swap.moved = true }
+              if (originals[index]) fs.renameSync(original, saved)
               const incoming = path.join(staging, relative)
-              if (relative !== generationTasksFilename || fs.existsSync(incoming)) {
-                fs.renameSync(incoming, original); swap.installed = true
-              }
+              if (relative !== generationTasksFilename || exists(incoming)) fs.renameSync(incoming, original)
             }
+            fs.unlinkSync(marker)
             return { recoveryDir }
           } catch (error) {
-            for (const swap of swaps.reverse()) {
-              if (swap.installed) fs.rmSync(swap.original, { recursive: true, force: true })
-              if (swap.moved) fs.renameSync(swap.saved, swap.original)
-            }
+            this.rollbackPendingRestore()
             throw error
           }
         })
-      } finally { await fs.promises.rm(staging, { recursive: true, force: true }) }
+      } finally {
+        if (!exists(marker)) await fs.promises.rm(staging, { recursive: true, force: true })
+      }
     })
+  }
+
+  private restorePaths(): Array<[string, string]> {
+    const { dataFile, imagesDir, referencesDir } = this.paths
+    return [
+      ['public/images', imagesDir], ['public/references', referencesDir],
+      [generationTasksFilename, generationTasksFileFor(dataFile)], [mainIndexFilename, dataFile],
+    ]
+  }
+
+  private rollbackPendingRestore(): void {
+    const { dataFile } = this.paths
+    const marker = restoreMarkerFor(dataFile)
+    if (!exists(marker)) return
+    regularFile(marker)
+    const info = JSON.parse(fs.readFileSync(marker, 'utf8'))
+    const paths = this.restorePaths()
+    if (typeof info?.transaction !== 'string' || !/^[a-f0-9-]{36}$/.test(info.transaction) ||
+      !Array.isArray(info.originals) || info.originals.length !== paths.length ||
+      info.originals.some((present: unknown) => typeof present !== 'boolean')) {
+      throw new Error('原位置恢复记录损坏；请保留 recovery 目录并检查恢复前的数据。')
+    }
+    const recoveryRoot = recoveryRootFor(dataFile)
+    const recoveryDir = path.join(recoveryRoot, `before-restore-${info.transaction}`)
+    if (!fs.lstatSync(recoveryDir, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error('找不到上次原位置恢复的恢复前目录；请保持停服并检查 recovery 目录。')
+    }
+    for (const [index, [relative, original]] of [...paths.entries()].reverse()) {
+      const saved = path.join(recoveryDir, relative)
+      if (info.originals[index] && !exists(saved)) continue // Not moved yet or already rolled back.
+      fs.rmSync(original, { recursive: true, force: true })
+      if (info.originals[index]) fs.renameSync(saved, original)
+    }
+    fs.unlinkSync(marker)
+    fs.rmSync(path.join(recoveryRoot, `.restore-${info.transaction}`), { recursive: true, force: true })
   }
 
   private manifest(id: string, dir = path.join(this.paths.backupDir, id)): BackupManifest {

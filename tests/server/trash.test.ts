@@ -122,3 +122,12 @@ it('sorts legacy tombstones by parsed dates, exposes derived media state and kee
   expect(restored.body).toMatchObject({ version: 1, thumbnailVersion: expect.any(String), workCode: expect.stringMatching(/^#/) })
   expect(restored.body.deletedAt).toBeUndefined()
 })
+
+it('does not advertise tags that only occur in the trash', async () => {
+ const { app } = setup()
+ const api = request(app)
+ await api.get('/api/tags').expect(200, ['tag'])
+ await api.delete('/api/images/one').expect(200)
+ await api.delete('/api/images/two').expect(200)
+ await api.get('/api/tags').expect(200, [])
+})

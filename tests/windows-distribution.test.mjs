@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import net from 'node:net'
+import http from 'node:http'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { pathToFileURL } from 'node:url'
@@ -22,7 +23,7 @@ test('distribution carries only the fixed Qwen workflow JSON assets', async () =
 test('Windows distribution includes the external Agent client, skill and API guide', async () => {
   const { isReleaseSource } = await import('../scripts/package-windows.mjs')
   for (const file of [
-    'scripts/banana-gallery.py', 'scripts/gallery_client/client.py', 'scripts/archive-init.ts',
+    'scripts/banana-gallery.py', 'scripts/gallery_client/client.py', 'scripts/archive-init.ts', 'scripts/generation-queue-probe.mjs',
     'skills/banana-gallery/SKILL.md', 'skills/banana-gallery/examples/batch-matrix.json', 'doc/api-v1.md',
   ]) assert.equal(isReleaseSource(file), true, file)
   for (const file of [
@@ -49,6 +50,36 @@ test('Windows data stays outside versioned application directories', async () =>
   } finally {
     fs.rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('Windows restart refuses an active or unreadable queue using the running instance port', async t => {
+  const { distributionPaths } = await distribution()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'banana-restart-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const env = { ...process.env, BANANA_GALLERY_DATA_DIR: path.join(root, 'data'), BANANA_GALLERY_PORT: '3333' }
+  const { controlPath } = distributionPaths(path.join(root, 'app'), env)
+  let payload = { total: 1, items: [{ status: 'queued' }] }
+  const api = http.createServer((_req, res) => res.end(JSON.stringify(payload)))
+  await new Promise(resolve => api.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => api.close(resolve)))
+  let stopped = false
+  const manager = net.createServer(socket => socket.once('data', request => {
+    if (String(request).trim() === 'stop') {
+      stopped = true
+      socket.end(JSON.stringify({ error: 'unexpected stop' }))
+    } else socket.end(JSON.stringify({ state: 'running', port: api.address().port }))
+  }))
+  await new Promise((resolve, reject) => manager.once('error', reject).listen(controlPath, resolve))
+  t.after(() => new Promise(resolve => manager.close(resolve)))
+  const restart = (...args) => exec(process.execPath, [
+    path.join(import.meta.dirname, '../scripts/windows-gallery.mjs'), 'restart', ...args,
+  ], { env, timeout: 10_000 })
+  await assert.rejects(restart(), /有生图任务/)
+  payload = { unexpected: true }
+  await assert.rejects(restart(), /无法确认生图队列/)
+  assert.equal(stopped, false)
+  await assert.rejects(restart('--force'), /unexpected stop/)
+  assert.equal(stopped, true)
 })
 
 test('distribution forces loopback personal mode and cannot inherit hosted settings or secrets', async () => {
@@ -125,7 +156,7 @@ test('packaged runtime serves the gallery, preserves imported originals across r
   try {
     fs.mkdirSync(path.join(app, 'scripts'), { recursive: true })
     fs.mkdirSync(path.join(app, 'dist'))
-    for (const file of ['package.json', 'tsconfig.json', 'tsconfig.app.json', 'scripts/windows-gallery.mjs', 'scripts/verify-gallery-assets.ts', 'scripts/archive-init.ts']) {
+    for (const file of ['package.json', 'tsconfig.json', 'tsconfig.app.json', 'scripts/windows-gallery.mjs', 'scripts/generation-queue-probe.mjs', 'scripts/verify-gallery-assets.ts', 'scripts/archive-init.ts']) {
       fs.copyFileSync(path.join(project, file), path.join(app, file))
     }
     for (const dir of ['server', 'src']) fs.cpSync(path.join(project, dir), path.join(app, dir), { recursive: true })
@@ -153,6 +184,11 @@ test('packaged runtime serves the gallery, preserves imported originals across r
       return true
     })
     fs.writeFileSync(path.join(app, 'dist', 'index.html'), '<!doctype html><title>packaged gallery</title>')
+    const recovery = path.join(data, 'recovery')
+    fs.mkdirSync(recovery, { recursive: true })
+    fs.writeFileSync(path.join(recovery, 'restore-transaction.json'), '{}')
+    await assert.rejects(exec(process.execPath, startupArgs, { cwd: app, env: startupEnv, timeout: 15_000 }), /有未完成的原位置恢复/)
+    fs.rmSync(recovery, { recursive: true })
     // A leftover hosted .env must not alter a distributed personal startup.
     fs.writeFileSync(path.join(app, '.env'), 'AUTH_MODE=magic_link\nDATABASE_URL=invalid\nBIND_HOST=0.0.0.0\n')
     assert.match((await cli('status')).stdout, /未运行/)

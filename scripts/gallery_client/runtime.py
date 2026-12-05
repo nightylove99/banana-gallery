@@ -62,6 +62,11 @@ def classify_failure(task):
     failure = task.get("failure") or {}
     category = failure.get("category")
     status = task.get("status")
+    if status == "completed" and task.get("workSavePending"):
+        # The image exists and the server will retry saving its gallery entry.
+        if not task.get("timedOut"):
+            return None
+        return {"category": "timeout", "message": "Timed out waiting for Gallery to save the work"}
     if status == "uncertain" or failure.get("uncertain") or category == "uncertain":
         normalized = "uncertain"
     elif (task.get("workSaveError") or category in {"storage", "save_failed"}

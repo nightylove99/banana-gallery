@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { fetchTrash, purgeTrashItem, restoreImage } from '@/api'
 import type { TrashItem } from '@/types'
 import { useGalleryStore } from './GalleryProvider'
@@ -8,6 +8,7 @@ type TrashAction = 'restore' | 'purge'
 
 export function useTrash() {
   const store = useGalleryStore()
+  const { serverRevision, trashCount } = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const [items, setItems] = useState<TrashItem[]>([])
   const [loading, setLoading] = useState(true)
   const [readError, setReadError] = useState('')
@@ -16,6 +17,7 @@ export function useTrash() {
   const [busy, setBusy] = useState(false)
   const read = useRef<AbortController | null>(null)
   const running = useRef(false)
+  const lastRead = useRef<{ store: typeof store; serverRevision?: string; trashCount?: number } | null>(null)
 
   const reload = useCallback(async () => {
     read.current?.abort()
@@ -35,13 +37,22 @@ export function useTrash() {
   }, [])
 
   useEffect(() => {
+    const last = lastRead.current
+    if (busy || running.current || (last?.store === store && last.serverRevision === serverRevision && last.trashCount === trashCount)) return
+    lastRead.current = { store, serverRevision, trashCount }
     void reload()
-    return () => read.current?.abort()
-  }, [reload])
+  }, [store, serverRevision, trashCount, busy, reload])
+
+  useEffect(() => () => {
+    read.current?.abort()
+    lastRead.current = null
+  }, [])
 
   const run = async (action: TrashAction, targets: readonly TrashTarget[], onSuccess?: (id: string) => void) => {
     if (running.current || !targets.length) return
     running.current = true
+    read.current?.abort()
+    setLoading(false)
     setBusy(true)
     setActionError('')
     const label = action === 'restore' ? '恢复' : '清理'

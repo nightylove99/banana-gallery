@@ -113,6 +113,7 @@ it('saves write-only credentials, refreshes the model select, and disables write
         demoEnabled: true, envProviders: [],
       })
     }
+    if (url === '/api/preferences') return Response.json({ version: 0, favoriteModels: [] })
     if (url === '/api/generation/models') {
       readModel()
       const model = { provider: 'openai-compatible', model: saved ? 'relay-image' : 'old-model', label: saved ? 'Relay image' : 'Old model', available: saved, parameterMode: 'quality', defaultAspectRatio: '1:1', supportedAspectRatios: ['1:1'], supportedResolutions: [], supportedQualities: ['high'] }
@@ -173,7 +174,51 @@ it('shows read-only archive counts and sends a parameterless retry', async () =>
     expect(screen.getByText(/已归档 4.*等待磁盘 2.*失败 1.*冲突 3/)).toBeTruthy()
     expect(screen.getByText('归档磁盘不可用或标记不匹配')).toBeTruthy()
     await user.click(screen.getByRole('button', { name: '重试归档' }))
-    expect(retry).toHaveBeenCalledWith({ method: 'POST' })
+    expect(retry).toHaveBeenCalledWith({ method: 'POST', redirect: 'manual' })
     expect(await screen.findByText('已请求后台重试')).toBeTruthy()
   } finally { vi.unstubAllGlobals() }
+})
+
+it('saves the version read when the default settings form was opened, not the latest server version', async () => {
+  const { PersonalPreferencesPanel } = await import('../../src/components/PersonalPreferencesPanel')
+  let version = 3
+  const writes: number[] = []
+  const model = { provider: 'openai-compatible', model: 'gpt-image-1', label: 'Configured', available: true, parameterMode: 'quality', supportedQualities: ['medium', 'high'], supportedAspectRatios: ['1:1'], supportedResolutions: [] }
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/api/generation/models') return Response.json({ defaultModel: model, models: [model] })
+    if (init?.method === 'PATCH') {
+      const expectedVersion = JSON.parse(String(init.body)).expectedVersion
+      writes.push(expectedVersion)
+      return expectedVersion === version
+        ? Response.json({ version: ++version, favoriteModels: [] })
+        : Response.json({ error: '设置已在其他窗口修改' }, { status: 409 })
+    }
+    return Response.json({ version, favoriteModels: [] })
+  })
+  try {
+    render(<PersonalPreferencesPanel modelRevision={0} />)
+    const user = userEvent.setup()
+    await screen.findByRole('option', { name: 'medium' })
+    await user.selectOptions(screen.getByLabelText('默认质量'), 'medium')
+    version++
+    await user.click(screen.getByRole('button', { name: '保存默认设置' }))
+    await waitFor(() => expect(writes).toEqual([3]))
+    expect(await screen.findByText('设置已在其他窗口修改')).toBeTruthy()
+  } finally { vi.unstubAllGlobals() }
+})
+
+it('reports non-JSON auth expiry from storage and uses a manual access redirect', async () => {
+  const { preferenceRequest } = await import('../../src/lib/preferences')
+  const expired = vi.fn()
+  window.addEventListener('banana-session-expired', expired)
+  const fetch = vi.fn(async () => new Response('<html>Sign in</html>', { status: 401 }))
+  vi.stubGlobal('fetch', fetch)
+  try {
+    await expect(preferenceRequest('/personal/storage')).rejects.toMatchObject({ status: 401, message: '登录已过期，请重新登录' })
+    expect(expired).toHaveBeenCalledOnce()
+    expect(fetch).toHaveBeenCalledWith('/api/personal/storage', expect.objectContaining({ redirect: 'manual' }))
+  } finally {
+    window.removeEventListener('banana-session-expired', expired)
+    vi.unstubAllGlobals()
+  }
 })

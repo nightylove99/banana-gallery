@@ -1294,3 +1294,64 @@ it('retry-now rejects original-result, non-waiting, and Agent requests', async (
  await api.post('/api/generation-tasks/not-queued/retry-now').send({}).expect(409)
  await api.post('/api/generation-tasks/eligible/retry-now').set('Authorization','Bearer fixture-agent-secret').send({}).expect(403)
 })
+
+it('replays the original custom model after its catalog entry changes', async () => {
+ const generateImage = vi.fn()
+ const fx = fixture({ generateImage })
+ const api = request(fx.app)
+ const dataFile = path.join(fx.root, 'gallery-data.json')
+ const taskFile = generationTasksFileFor(dataFile)
+ const body = { provider:'openai-compatible' as const, model:'former-model', prompt:input.prompt, referenceFilenames:[] }
+ const original = { ...body, aspectRatio:'auto', quality:'high' as const }
+ fs.writeFileSync(taskFile, JSON.stringify({ generationTasks: [
+  storedJob('former-custom', 'cancelled', { input: original }),
+  storedJob('former-nondefault', 'cancelled', { input: { ...original, quality: 'medium', aspectRatio: '2:3' } }),
+ ] }))
+ for (const endpoint of ['/api/generation-tasks', '/api/v1/tasks']) {
+  await api.post(endpoint).send({ ...body, key:'former-custom' }).expect(202)
+    .expect(({body}) => expect(body.id).toBe('former-custom'))
+  await api.post(endpoint).send({ ...body, key:'former-custom', prompt:'changed' }).expect(409)
+    .expect(({body}) => expect(body.code).toBe('TASK_KEY_CONFLICT'))
+  await api.post(endpoint).send({ ...body, key:'former-custom', quality:null }).expect(202)
+  await api.post(endpoint).send({ ...body, key:'former-nondefault' }).expect(409)
+  await api.post(endpoint).send({ ...body, key:'former-nondefault', quality:'medium', aspectRatio:'2:3' }).expect(202)
+  await api.post(endpoint).send({ ...body, key:'new-custom' }).expect(400)
+ }
+ expect(generateImage).not.toHaveBeenCalled()
+})
+
+it('returns save-pending state from the legacy submission key lookup', async () => {
+ const fx = fixture({generateImage:vi.fn()})
+ seedHistory(fx,[storedJob('pending-key','completed',{workSavePending:true})])
+ const {body} = await request(fx.app).get('/api/generation-tasks/by-key/pending-key').expect(200)
+ expect(body.workSavePending).toBe(true)
+})
+
+it('retains an unreadable interrupted receipt without blocking gallery or health', async () => {
+ const png = await sharp({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer()
+ const generateImage = vi.fn(async () => ({buffer:png,mimeType:'image/png'}))
+ const fx = fixture({generateImage})
+ seedHistory(fx,[storedJob('bad-receipt','running'),storedJob('healthy-peer','queued')])
+ const receiptDirectory = path.join(fx.root, '.generation-receipts')
+ fs.mkdirSync(receiptDirectory)
+ const unreadable = path.join(receiptDirectory, 'bad-receipt.json')
+ fs.mkdirSync(unreadable)
+ const app = await fx.restart()
+ await request(app).get('/api/health').expect(200)
+ await request(app).get('/api/images').expect(200)
+ await vi.waitFor(async () => {
+  const tasks = (await request(app).get('/api/generation-tasks').expect(200)).body.tasks
+  expect(tasks.find((job:GenerationTask)=>job.id==='healthy-peer')).toMatchObject({status:'completed'})
+  expect(tasks.find((job:GenerationTask)=>job.id==='bad-receipt')).toMatchObject({status:'running'})
+ })
+ expect(fs.statSync(unreadable).isDirectory()).toBe(true)
+ const filename = 'gen_bad-receipt.png'
+ fs.rmdirSync(unreadable)
+ fs.writeFileSync(path.join(fx.root, 'images', filename), png)
+ fs.writeFileSync(unreadable, JSON.stringify({result:{...input,filename,width:1,height:1},outputBytes:png.length,completedAt:new Date().toISOString()}))
+ await vi.waitFor(async () => {
+  const {body} = await request(app).get('/api/generation-tasks/bad-receipt').expect(200)
+  expect(body).toMatchObject({status:'completed',result:{imageUrl:`/api/assets/images/${filename}`}})
+ },{timeout:3000})
+ expect(generateImage).toHaveBeenCalledTimes(1)
+})

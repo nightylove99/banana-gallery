@@ -10,7 +10,8 @@ import { resolveRuntimePaths } from './config/runtime-paths.ts'
 import { JsonGalleryRepository } from './gallery/json-gallery-repository.js'
 import { CloudflareAccessVerifier } from './auth/cloudflare-access-verifier.js'
 import { inspectGalleryDiskAssets } from './gallery/disk-asset-integrity.js'
-import { generationTasksFileFor, readGenerationTaskIndex } from './gallery/generation-task-storage.js'
+import { assertNoPendingRestore } from './personal/backups.js'
+import { generationTasksFileFor, parseGenerationTaskIndex, readGenerationTaskIndex } from './gallery/generation-task-storage.js'
 import { DEFAULT_GEMINI_IMAGE_MODEL } from './ai/google-gemini-image-provider.ts'
 import type { ImageGenerationProvider } from './ai/image-generation-provider.ts'
 import { createSeedreamRuntimeProvider } from './ai/seedream-runtime.ts'
@@ -32,6 +33,8 @@ const {
   referencesDir: REFS_DIR, distDir: DIST_DIR,
 } = resolveRuntimePaths(ROOT)
 
+assertNoPendingRestore(DATA_FILE)
+
 const runtimeEnv = loadAppEnv()
 assertAuthModeSupported(runtimeEnv)
 const PORT = Number.parseInt(process.env.PORT || '3333', 10) || 3333
@@ -47,8 +50,18 @@ function envFlagTrue(value: string | undefined): boolean {
 /** JSON + 磁盘：启动时检查元数据与 public 下文件是否一致，便于尽早发现「只恢复了 json、没拷图片」等问题 */
 if (fs.existsSync(DATA_FILE) || fs.existsSync(generationTasksFileFor(DATA_FILE))) {
   const raw: unknown = fs.existsSync(DATA_FILE) ? JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) : { images: [] }
+  let taskIndex: Buffer | undefined
   try {
-    const { missing } = inspectGalleryDiskAssets(raw, IMAGES_DIR, REFS_DIR, readGenerationTaskIndex(DATA_FILE))
+    const candidate = readGenerationTaskIndex(DATA_FILE)
+    if (candidate) parseGenerationTaskIndex(candidate)
+    taskIndex = candidate
+  } catch {
+    // Keep the bad sidecar on disk; the queue reports degraded storage. The
+    // missing-asset startup policy still applies to the independently valid gallery.
+    taskIndex = Buffer.from('{}')
+  }
+  try {
+    const { missing } = inspectGalleryDiskAssets(raw, IMAGES_DIR, REFS_DIR, taskIndex)
     if (missing.length > 0) {
       const preview = missing.slice(0, 12)
         .map(({ kind, filename, ownerId }) => `  · ${kind} ${filename} (条目 ${ownerId})`).join('\n')

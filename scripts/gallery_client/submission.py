@@ -460,7 +460,8 @@ class BatchRunner:
     def _run(self, path, state, deadline, *, resume=False):
         timed_out = False
         for item in state["items"]:
-            if item.get("taskId") or item["phase"] == "failed":
+            auth_rejected = (item.get("failure") or {}).get("httpStatus") == 401
+            if item.get("taskId") or (item["phase"] == "failed" and not (resume and auth_rejected)):
                 continue
 
             def progress(phase):
@@ -481,7 +482,7 @@ class BatchRunner:
                 item.update(phase="accepted", taskId=job["id"], status=status,
                             workCode=job.get("workCode"), failure=job.get("failure"))
             except GalleryError as error:
-                retryable = error.category in RETRYABLE
+                retryable = error.status == 401 or error.category in RETRYABLE
                 item.update(phase="retry_wait" if retryable else "failed", failure=error.as_dict())
                 timed_out = error.category == "timeout"
                 if retryable:
@@ -522,7 +523,7 @@ class BatchRunner:
                 if error.category in {"network", "timeout"}:
                     raise
                 job = {"status": "failed", "failure": error.as_dict()}
-            pending = job.get("workSavePending") and not job.get("failure")
+            pending = job["status"] == "completed" and job.get("workSavePending")
             item.update(status="saving" if pending else job["status"], workCode=job.get("workCode"),
                         failure=job.get("failure"))
             if download and self.client._saved(job):

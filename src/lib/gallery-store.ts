@@ -1,7 +1,7 @@
 import { fetchGroups } from './organization'
 import type { ResultGroup, GalleryImage, GalleryStateResponse } from '../types'
 import { fetchGalleryPages, fetchGalleryState, type GalleryStats } from '../api'
-interface GalleryState { trashCount?: number; groups: ResultGroup[]; groupsLoading: boolean; groupsError: string; allImages: GalleryImage[]; loading: boolean; error: string | null; pendingImages: GalleryImage[] | null; pendingCount: number; total: number; loadingMore: boolean; stats: GalleryStats | null }
+interface GalleryState { serverRevision?: string; trashCount?: number; groups: ResultGroup[]; groupsLoading: boolean; groupsError: string; allImages: GalleryImage[]; loading: boolean; error: string | null; pendingImages: GalleryImage[] | null; pendingCount: number; total: number; loadingMore: boolean; stats: GalleryStats | null }
 interface GalleryLoader {
   load: typeof fetchGalleryPages
   state: (signal?: AbortSignal) => Promise<GalleryStateResponse | null>
@@ -110,9 +110,12 @@ export class GalleryStore {
   private async readServerState(signal?: AbortSignal) {
     const request = ++this.stateRequest
     const state = await this.loader.state(signal)
-    if (!signal?.aborted && request === this.stateRequest &&
-        typeof state?.trashCount === 'number' && state.trashCount !== this.state.trashCount) {
-      this.publish({ trashCount: state.trashCount })
+    if (!signal?.aborted && request === this.stateRequest && state) {
+      const serverRevision = typeof state.revision === 'string' ? state.revision : this.state.serverRevision
+      const trashCount = typeof state.trashCount === 'number' ? state.trashCount : this.state.trashCount
+      if (serverRevision !== this.state.serverRevision || trashCount !== this.state.trashCount) {
+        this.publish({ serverRevision, trashCount })
+      }
     }
     return typeof state?.revision === 'string' ? state.revision : null
   }

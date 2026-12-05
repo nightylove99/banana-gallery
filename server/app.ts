@@ -19,7 +19,7 @@ import { createReferenceLibraryRouter } from './routes/reference-library'
 import { activeGenerationProviderCooldowns, GenerationTaskQueue, LOCAL_ACTIVE_LIMIT, TaskError } from './generation/task-queue'
 import { generationTaskReceipts } from './generation/task-receipts'
 import { hasOriginalResult } from '../src/lib/generation-task-actions'
-import { parseTaskInput } from './generation/task-input'
+import { matchesStoredTaskInput, parseTaskInput } from './generation/task-input'
 import {
   canBulkChangeGenerationTask, generationHistoryTabs, matchesGenerationHistorySearch, matchesGenerationHistoryTab,
   type GenerationBulkPreview,
@@ -48,6 +48,7 @@ import { assetNotes, galleryQueryFromParams } from '../src/lib/gallery-query.ts'
 import { GalleryBackups, defaultBackupPolicy, type AutomaticBackupPolicy } from './personal/backups.js'
 import { GalleryWriteCoordinator } from './gallery/write-coordinator.js'
 import { JsonGalleryRepository } from './gallery/json-gallery-repository.js'
+import { GenerationTaskIndexError } from './gallery/generation-task-storage.js'
 import { createRecipeFromImage, galleryEntryFromGenerateSave } from './gallery-normalize.ts'
 import type { AssetStorage } from './storage/asset-storage.js'
 import { DiskAssetStorage } from './storage/disk-asset-storage.js'
@@ -330,6 +331,14 @@ export function createApp({
   if (providerConfig) {
     app.use('/api/personal/provider-config', createProviderConfigRouter({
       store: providerConfig,
+      coordinator: writeCoordinator,
+      hasActiveOpenAITasks: async req => {
+        if (!req.authSession) return false
+        const scope = sessionScope(req.authSession)
+        const resources = await galleryRepository.readResources?.(scope)
+        return resources?.generationTasks?.some(job => job.input.provider === 'openai-compatible' &&
+          (job.status === 'queued' || job.status === 'running')) ?? false
+      },
       canManage: isLocalEntry,
       status: () => ({
         ...generation.providerStatus!,
@@ -401,27 +410,41 @@ export function createApp({
   const personalMetadata = new JsonGalleryRepository(dataFile)
   const backupPolicy = (): AutomaticBackupPolicy => ({ ...defaultBackupPolicy, ...(personalMetadata.readMetadata().backupPolicy as Partial<AutomaticBackupPolicy> || {}) })
   let automaticBackupError: string | null = null
-  let automaticBackupBusy = false
-  const runAutomaticBackup = async () => {
-    if (automaticBackupBusy) return
-    automaticBackupBusy = true
-    try { if (await backups.runAutomatic(backupPolicy())) automaticBackupError = null }
-    catch (error) { automaticBackupError = error instanceof Error ? error.message : '自动备份失败' }
-    finally { automaticBackupBusy = false }
+  let automaticBackupRun: Promise<void> | undefined
+  const runAutomaticBackup = async (afterCurrent = false, loweredRetention = false) => {
+    while (automaticBackupRun) {
+      if (!afterCurrent) return
+      await automaticBackupRun
+    }
+    automaticBackupRun = (async () => {
+      try {
+        const policy = backupPolicy()
+        if (!policy.enabled && !loweredRetention) return
+        await backups.runAutomatic(policy, loweredRetention)
+        automaticBackupError = null
+      }
+      catch (error) { automaticBackupError = error instanceof Error ? error.message : '自动备份失败' }
+    })()
+    try { await automaticBackupRun }
+    finally { automaticBackupRun = undefined }
   }
   app.locals.startAutomaticBackups = () => {
     void runAutomaticBackup()
     const timer = setInterval(() => { void runAutomaticBackup() }, 60_000); timer.unref()
     return () => clearInterval(timer)
   }
-  app.get('/api/personal/backups', (req, res) => res.json({ backups: backups.list(), policy: backupPolicy(), automaticBackupError, automaticBackupBusy, canManage: userAuthMode === 'local' || req.socket.localPort === localAccessPort }))
+  app.get('/api/personal/backups', (req, res) => res.json({ backups: backups.list(), policy: backupPolicy(), automaticBackupError, automaticBackupBusy: !!automaticBackupRun, canManage: userAuthMode === 'local' || req.socket.localPort === localAccessPort }))
   app.patch('/api/personal/backups/policy', async (req, res) => {
     const policy = req.body as AutomaticBackupPolicy
     if (typeof policy.enabled !== 'boolean' || !Number.isFinite(policy.intervalHours) || policy.intervalHours < 1 || policy.intervalHours > 168 || !Number.isInteger(policy.maxCount) || policy.maxCount < 1 || policy.maxCount > 100 || !Number.isSafeInteger(policy.maxBytes) || policy.maxBytes < 1024 ** 2 || policy.maxBytes > 1024 ** 4) return res.status(400).json({ error: '备份间隔须为 1–168 小时，数量 1–100，容量 1 MB–1 TB' })
     const normalized = { enabled: policy.enabled, intervalHours: policy.intervalHours, maxCount: policy.maxCount, maxBytes: policy.maxBytes }
-    await writeCoordinator.run(() => personalMetadata.saveMetadata({ backupPolicy: normalized }))
+    const loweredRetention = await writeCoordinator.run(() => {
+      const previous = backupPolicy()
+      personalMetadata.saveMetadata({ backupPolicy: normalized })
+      return normalized.maxCount < previous.maxCount || normalized.maxBytes < previous.maxBytes
+    })
     // 先持久化偏好再启动基线；失败可在设置中查看，保留之前的有效快照。
-    await runAutomaticBackup()
+    await runAutomaticBackup(true, loweredRetention)
     res.json({ policy: normalized, automaticBackupError })
   })
   app.post('/api/personal/backups', async (_req, res) => {
@@ -592,6 +615,25 @@ export function createApp({
     })
   })
 
+  async function getGenerationModelStatuses(provider?: ImageGenerationProviderName) {
+    const [localStatus, kreaStatus] = await Promise.all([
+      (!provider || provider === 'qwen-local') ? localQwenStatus?.() : undefined,
+      (!provider || provider === 'krea-local') ? localKreaStatus?.() : undefined,
+    ])
+    const definitions = provider
+      ? generation.definitions.filter(definition => definition.provider === provider)
+      : generation.definitions
+    return definitions.map(definition => ({
+      ...definition,
+      ...(definition.provider === 'krea-local' && kreaStatus?.reason ? { unavailableReason: kreaStatus.reason } :
+        definition.provider === 'qwen-local' && localStatus?.reason ? { unavailableReason: localStatus.reason } : {}),
+      available: definition.provider === 'krea-local' && kreaStatus ? kreaStatus.available :
+        definition.provider === 'qwen-local' && localStatus ? localStatus.available :
+        generation.availability[definition.provider] !== false &&
+        Boolean(generation.modelProviders[imageGenerationModelKey(definition.provider, definition.model)]),
+    }))
+  }
+
   app.get(['/api/generation/models', '/api/v1/models'], async (req, res) => {
     const scope = requireSessionScope(req, res)
     if (!scope) return
@@ -600,8 +642,7 @@ export function createApp({
     const preferences = storedPreferences && normalizeGenerationPreferences(storedPreferences)
     const savedDefault = preferences?.defaultGeneration
     const order = preferences?.favoriteModels || []
-    const localStatus = await localQwenStatus?.()
-    const kreaStatus = await localKreaStatus?.()
+    const models = await getGenerationModelStatuses()
     let defaultSettings = savedDefault?.provider === 'demo' && !enableDemoProvider ? undefined : savedDefault
     if (providerConfig && defaultSettings?.provider === 'openai-compatible') {
       // This channel exposes one configured model. Keep the user's choice of
@@ -614,17 +655,7 @@ export function createApp({
         provider: generation.defaultProvider,
         model: generation.defaultModel,
       },
-      models: [...generation.definitions].sort((a,b) => { const rank=(model:ImageGenerationModelDefinition) => { const index=order.indexOf(imageGenerationModelKey(model.provider,model.model));return index<0?order.length:index };return rank(a)-rank(b) }).map((definition) => ({
-        ...definition,
-        supportedResolutions: [...definition.supportedResolutions],
-        supportedQualities: [...definition.supportedQualities],
-        supportedAspectRatios: [...definition.supportedAspectRatios],
-        ...(definition.provider === 'krea-local' && kreaStatus?.reason ? {unavailableReason:kreaStatus.reason} : definition.provider === 'qwen-local' && localStatus?.reason ? { unavailableReason: localStatus.reason } : {}),
-        available:
-          definition.provider === 'krea-local' && kreaStatus ? kreaStatus.available : definition.provider === 'qwen-local' && localStatus ? localStatus.available :
-          generation.availability[definition.provider] !== false &&
-          Boolean(generation.modelProviders[imageGenerationModelKey(definition.provider, definition.model)]),
-      })),
+      models: models.sort((a,b) => { const rank=(model:ImageGenerationModelDefinition) => { const index=order.indexOf(imageGenerationModelKey(model.provider,model.model));return index<0?order.length:index };return rank(a)-rank(b) }),
     })
   })
 
@@ -897,7 +928,10 @@ export function createApp({
     await sendProtectedAsset(req, res, 'references')
   })
 
-  app.use('/api/preferences', createPreferencesRouter(galleryRepository, writeCoordinator, () => generation.definitions))
+  app.use('/api/preferences', createPreferencesRouter(galleryRepository, writeCoordinator,
+    () => generation.definitions,
+    async (provider, model) => (await getGenerationModelStatuses(provider)).some(definition => definition.model === model && definition.available),
+  ))
   app.use('/api/reference-library', createReferenceLibraryRouter({ repository: galleryRepository, storage: assetStorage, coordinator: writeCoordinator, canAccess: async (scope, kind, filename) => {
     return (kind === 'references' && referenceUploadReceipts.canClaim(scope, filename)) || await verifyAssetOwnership({ ...scope, ownerUserId: scope.ownerUserId || scope.userId }, kind, filename)
   } }))
@@ -1847,6 +1881,7 @@ export function createApp({
       input: publicGenerationInput(job.input),
       deleted: job.deletedAt || job.purgePending ? true : undefined,
       workCode: code,
+      workSavePending: job.workSavePending,
       failure: publicGenerationFailure(job.failure),
     })
   })
@@ -2011,10 +2046,11 @@ export function createApp({
   app.post(['/api/generation-tasks', '/api/v1/tasks'], generateRateLimiter, async (req, res) => {
     const scope = requireSessionScope(req, res); if (!scope) return
     try {
-      const input = parseTaskInput(req.body || {}, generation.definitions)
-      const job = await taskQueue.submit(scope, req.body.key, input, {
+      const body = req.body || {}
+      const job = await taskQueue.submit(scope, body.key, () => parseTaskInput(body, generation.definitions), {
         maxActive: isLocalEntry(req) ? LOCAL_ACTIVE_LIMIT : undefined,
-        validateNew: async resources => {
+        matchesExisting: input => matchesStoredTaskInput(body, input),
+        validateNew: async (resources, input) => {
           if (input.provider === 'openai-compatible' && !generation.modelProviders[imageGenerationModelKey(input.provider, input.model)]) {
             throw new TaskError('OpenAI 兼容渠道未配置，请在设置中填写 API Key，或配置 OPENAI_IMAGE_API_KEY。', 503)
           }
@@ -2040,6 +2076,7 @@ export function createApp({
       res.status(202).json(publicTaskResponse(req) ? agentTask(job, code) : job)
     } catch (error) {
       if (error instanceof TaskError) return res.status(error.status).json({ error: error.message, code: error.code, referenceFilenames: error.referenceFilenames })
+      if (error instanceof GenerationTaskIndexError) return res.status(503).json({ error: error.message })
       res.status(500).json({ error: '任务未能确认提交，请使用相同提交标识重试' })
     }
   })
@@ -2279,6 +2316,7 @@ export function createApp({
     const tagSet = new Set<string>()
 
     for (const image of await galleryRepository.listImages(scope)) {
+      if (image.deletedAt || image.purgePending) continue
       for (const tag of image.tags) tagSet.add(tag)
     }
 
@@ -2288,6 +2326,10 @@ export function createApp({
   app.use('/api/v1', (_req, res) => res.status(404).json({ error: 'API endpoint not found', code: 'NOT_FOUND' }))
 
   app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!res.headersSent && error instanceof GenerationTaskIndexError) {
+      res.status(503).json({ error: error.message })
+      return
+    }
     if (error instanceof ImageIntakeError) {
       res.status(400).json({ error: error.message })
       return

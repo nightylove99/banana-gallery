@@ -317,6 +317,29 @@ class GalleryClientTest(unittest.TestCase):
             self.assertEqual(runner.resume(state)["items"][0]["taskId"], "task-1")
             self.assertEqual(len(self.posts), 1)
 
+    def test_batch_resume_reuses_keys_after_a_rejected_token(self):
+        state = self.root / "batch.json"
+        headers = []
+        self.post_replies = [reply({"code": "INVALID_AGENT_TOKEN"}, 401)]
+        with mock_server(self.api, observe_headers=lambda h: headers.append(h.get("Authorization"))) as url:
+            first = self.client(url, token="old-token").batch.submit(
+                {"schemaVersion": 1, "items": [{"prompt": "one"}, {"prompt": "two"}]}, state_path=state)
+            self.assertEqual(first["pending"], 2)
+            self.assertEqual(first["items"][0]["failure"]["httpStatus"], 401)
+            self.assertEqual(len(self.posts), 1)
+
+            # Older CLI versions wrote a terminal phase for the same 401.
+            old_state = json.loads(state.read_text())
+            self.assertEqual(old_state["items"][0]["phase"], "retry_wait")
+            old_state["items"][0]["phase"] = "failed"
+            state.write_text(json.dumps(old_state))
+
+            resumed = self.client(url, token="new-token").batch.resume(state)
+            keys = [item["key"] for item in first["items"]]
+            self.assertEqual([post["key"] for post in self.posts], [keys[0], *keys])
+            self.assertTrue(all(item["taskId"] for item in resumed["items"]))
+            self.assertEqual(headers[-1], "Bearer new-token")
+
     def test_batch_resume_recovers_lost_receipt_before_opening_missing_reference(self):
         state = self.root / "batch.json"
         lost = True
@@ -356,6 +379,42 @@ class GalleryClientTest(unittest.TestCase):
             result = self.client(url, poll_interval=.01).wait_for_task("task-1", download=False)
             self.assertEqual(result["workCode"], "#DONE")
             self.assertFalse(responses)
+
+    def test_single_and_batch_wait_for_a_pending_work_with_a_save_error(self):
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                responses = [
+                    {"id": "task-1", "status": "completed", "workSavePending": True,
+                     "workSaveError": "temporarily unwritable", "failure": {"category": "storage"}},
+                    {"id": "task-1", "status": "completed", "workCode": "#DONE"},
+                ]
+
+                def api(method, path, body):
+                    if method == "GET" and path.startswith("/api/generation-tasks/task-"):
+                        return reply(responses.pop(0))
+                    return self.api(method, path, body)
+
+                with mock_server(api) as url:
+                    client = self.client(url, poll_interval=.01)
+                    if batch:
+                        state = self.root / "save-pending-batch.json"
+                        client.batch.submit({"schemaVersion": 1, "items": [{"prompt": "one"}]}, state_path=state)
+                        summary = client.batch.batch_wait(state, download=False)
+                        self.assertEqual(summary["completed"], 1)
+                        result = summary["items"][0]
+                    else:
+                        result = client.wait_for_task("task-1", download=False)
+                    self.assertEqual(result["workCode"], "#DONE")
+                    self.assertFalse(responses)
+
+    def test_pending_work_reaches_wait_deadline_instead_of_failing_early(self):
+        task = {"id": "task-1", "status": "completed", "workSavePending": True,
+                "workSaveError": "temporarily unwritable"}
+        with mock_server(lambda *_: reply(task)) as url:
+            result = self.client(url, poll_interval=.01).wait_for_task(
+                "task-1", timeout=.2, download=False)
+        self.assertTrue(result["timedOut"])
+        self.assertEqual(result["failure"]["category"], "timeout")
 
     def test_download_validates_and_preserves_existing_file_on_truncation(self):
         def api(method, path, body):

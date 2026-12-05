@@ -75,6 +75,47 @@ it('rolls all assets back when installing the restored index fails', async () =>
   expect(JSON.parse(fs.readFileSync(service.paths.dataFile, 'utf8')).images).toHaveLength(1)
 })
 
+it('recognizes an interrupted restore before a subsequent offline restore can touch the live data', async () => {
+  const { root, service } = setup()
+  const snapshot = await service.create()
+  fs.writeFileSync(path.join(root, 'public/images/a.png'), 'before interruption')
+  const rename = fs.renameSync.bind(fs)
+  const journal = path.join(root, 'recovery', 'restore-transaction.json')
+  let markerSeen = false
+  const crash = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+    if (String(from) === service.paths.imagesDir) markerSeen = fs.existsSync(journal)
+    if (String(to) === service.paths.dataFile) throw new Error('drive disconnected')
+    return rename(from, to)
+  })
+  await expect(service.restoreInPlace(snapshot.id)).rejects.toThrow(/drive disconnected/)
+  expect(markerSeen).toBe(true)
+  expect(fs.existsSync(journal)).toBe(true)
+  crash.mockRestore()
+
+  const restarted = new GalleryBackups(service.paths)
+  await expect(restarted.restoreInPlace('backup-does-not-exist')).rejects.toThrow()
+  expect(fs.readFileSync(path.join(root, 'public/images/a.png'), 'utf8')).toBe('before interruption')
+  expect(fs.existsSync(service.paths.dataFile)).toBe(true)
+  expect(fs.existsSync(journal)).toBe(false)
+  await restarted.restoreInPlace(snapshot.id)
+  expect(fs.existsSync(journal)).toBe(false)
+})
+
+it('trims only older automatic snapshots as soon as retention drops, even before another snapshot is due', async () => {
+  const { service } = setup()
+  const manual = await service.create()
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    for (const date of ['2026-09-11', '2026-09-12', '2026-09-13']) {
+      vi.setSystemTime(new Date(date))
+      await service.create(true)
+    }
+    const latest = service.list().find(snapshot => snapshot.automatic)
+    expect(await service.runAutomatic({ enabled: true, intervalHours: 24, maxCount: 2, maxBytes: 1 })).toBeNull()
+    expect(service.list().map(({ id }) => id).sort()).toEqual([latest!.id, manual.id].sort())
+  } finally { vi.useRealTimers() }
+})
+
 it('automatic backups run only when enabled, due and changed, and bound only their own retention', async () => {
   const { root, service } = setup()
   const policy = { enabled: true, intervalHours: 24, maxCount: 2, maxBytes: 1024 * 1024 }

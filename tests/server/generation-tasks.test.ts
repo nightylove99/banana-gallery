@@ -5,6 +5,7 @@ import {afterEach,expect,it,vi} from 'vitest'
 import {JsonGalleryRepository} from '../../server/gallery/json-gallery-repository'
 import {GalleryWriteCoordinator} from '../../server/gallery/write-coordinator'
 import {GenerationTaskQueue,TaskError} from '../../server/generation/task-queue'
+import {hasOriginalResult} from '../../src/lib/generation-task-actions'
 const roots:string[]=[]
 afterEach(()=>{for(const root of roots.splice(0))fs.rmSync(root,{recursive:true,force:true})})
 const scope={workspaceId:'test',ownerUserId:'test',userId:'test'}
@@ -637,4 +638,39 @@ it('does not reapply shared cooldown after an in-flight request from the old con
   await queue.submit(scope,'new-credentials',input)
   await vi.waitFor(async()=>expect((await queue.list(scope))[1]?.status).toBe('completed'))
  } finally {await queue.stop()}
+})
+
+it.each([
+ ['kling', 'paid-kling-id'],
+ ['qwen', 'https://dashscope.aliyuncs.com/paid-qwen.png'],
+] as const)('keeps a paid %s receipt received while another writer holds the lock through timeout', async (provider, upstreamTaskId) => {
+ const {repo,coordinator}=fixture()
+ let releaseWrite!: () => void
+ let registered!: () => void
+ const receiptRegistered = new Promise<void>(resolve => { registered = resolve })
+ const hold = new Promise<void>(resolve => { releaseWrite = resolve })
+ const execute = vi.fn(async (job: import('../../src/types').GenerationTask, control: import('../../server/generation/task-queue').TaskControl) => {
+  if (!job.upstreamTaskId && execute.mock.calls.length === 1) {
+   await control.onRequestStarted()
+   const lock = coordinator.run(() => hold)
+   const saved = control.onUpstreamTask(upstreamTaskId)
+   registered()
+   await saved
+   await lock
+   control.signal.throwIfAborted()
+  }
+  expect(job.upstreamTaskId).toBe(upstreamTaskId)
+  return {...input,filename:'recovered.png',width:1,height:1}
+ })
+ const queue = new GenerationTaskQueue({repository:repo,coordinator,execute,resumable:hasOriginalResult,timeoutMs:100,retryDelayMs:()=>1})
+ try {
+  await queue.submit(scope,'receipt-lock',{...input,provider})
+  await receiptRegistered
+  await new Promise(resolve => setTimeout(resolve, 150))
+  releaseWrite()
+  await vi.waitFor(async()=>expect((await queue.list(scope))[0]).toMatchObject({status:'completed',upstreamTaskId,attemptCount:2}))
+ } finally {
+  releaseWrite()
+  await queue.stop()
+ }
 })

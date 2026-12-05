@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { GalleryResources, GenerationExecution, GenerationFailure, GenerationProviderState, GenerationTask, GenerationTaskInput, GenerationTaskScope, GenerateResult } from '../../src/types'
 import type { GalleryRepository, GalleryScope, ReadOnlyGalleryResources } from '../gallery/gallery-repository'
 import { JsonGalleryRepository } from '../gallery/json-gallery-repository'
+import { GenerationTaskIndexError } from '../gallery/generation-task-storage'
 import type { GalleryWriteCoordinator } from '../gallery/write-coordinator'
 import { createQwenExecution, createKreaExecution } from '../ai/qwen-execution.ts'
 import { IMAGE_GENERATION_MODEL_DEFINITIONS, isImageGenerationProviderName, isLocalImageProvider } from '../../src/lib/image-generation-providers.ts'
@@ -18,6 +19,7 @@ type ProviderStates = NonNullable<GalleryResources['generationProviderStates']>
 const OVERLOAD_DELAYS = [8_000, 18_000, 35_000, 60_000]
 const TRANSIENT_DELAYS = [5_000, 15_000]
 const MAX_COOLDOWN_MS = 90_000
+const UNREADABLE_RECEIPT = '部分任务的落盘回执不可读，已保留原文件并暂停这些任务；请检查 .generation-receipts 内的回执和对应图片'
 const cooldownTime = (state?: Readonly<GenerationProviderState>) => Date.parse(state?.cooldownUntil || '') || 0
 function retryAfterDelay(failure: GenerationFailure, now: number) {
   const delay = failure.retryAfterMs
@@ -82,6 +84,7 @@ type ExecutionOutput = GenerateResult & { completedAt?: string; afterReceiptSave
 interface RunningExecution {
   controller: AbortController
   timeout: ReturnType<typeof setTimeout>
+  upstreamId?: string
 }
 interface Options {
   repository: GalleryRepository
@@ -113,12 +116,18 @@ export class GenerationTaskQueue {
   private workSaveRetries = new Map<string, { failures: number; nextAt: number }>()
   private executing = new Map<string, RunningExecution>()
   private pendingWrites = new Map<string, () => Promise<void>>()
+  private blockedReceipts = new Set<string>()
   private providerStateVersions = new Map<Provider, number>()
+  private storageBlocked = false
   lastError: string | null = null
   constructor(options: Options) { this.options = options }
   private async read(scope: GalleryScope): Promise<GalleryResources> {
     if (!this.options.repository.readResources) throw new TaskError('当前存储不支持生成历史', 503)
-    return this.options.repository.readResources(scope)
+    try { return await this.options.repository.readResources(scope) }
+    catch (error) {
+      if (error instanceof GenerationTaskIndexError) throw error
+      throw new TaskError('任务存储暂不可用，已保留现有任务', 503)
+    }
   }
   private async save(scope: GalleryScope, resources: GalleryResources) {
     if (!this.options.repository.saveResources) throw new TaskError('当前存储不支持生成历史', 503)
@@ -134,13 +143,17 @@ export class GenerationTaskQueue {
       if (this.disposed) return
       liveRunners.add(this.runnerId)
       const repository = this.options.repository
-      if (repository instanceof JsonGalleryRepository) {
-        const snapshot = repository.readOnlySnapshot()
-        this.discoverScopes(snapshot.resources)
-        if (this.hasInterruptedTask(snapshot.resources)) await this.recover(this.jsonScopes())
-      } else {
-        for (const scope of await repository.listResourceScopes?.() || []) this.scopes.set(scope.workspaceId, scope)
-        await this.recover()
+      try {
+        if (repository instanceof JsonGalleryRepository) {
+          const snapshot = repository.readOnlySnapshot()
+          this.discoverScopes(snapshot.resources)
+          if (this.hasInterruptedTask(snapshot.resources)) await this.recover(this.jsonScopes())
+        } else {
+          for (const scope of await repository.listResourceScopes?.() || []) this.scopes.set(scope.workspaceId, scope)
+          await this.recover()
+        }
+      } catch (error) {
+        this.reportStorageFailure(error)
       }
       if (this.disposed) return
       this.timer = setInterval(() => { this.schedule() }, 2000); this.timer.unref?.()
@@ -167,11 +180,21 @@ export class GenerationTaskQueue {
         let changed = false
         const recovered: string[] = []
         for (const job of resources.generationTasks || []) if (job.status === 'running' && !this.ownerAlive(job)) {
+          let receipt: GenerationReceipt | undefined
+          try {
+            receipt = await this.options.readReceipt?.(job)
+          } catch {
+            // This cannot be treated as a missing receipt: doing so might
+            // irreversibly lose the only evidence of a paid result.
+            if (!this.blockedReceipts.has(job.id)) console.warn(`[generation] ${UNREADABLE_RECEIPT}`)
+            this.blockedReceipts.add(job.id)
+            continue
+          }
+          this.blockedReceipts.delete(job.id)
           changed = true
           job.updatedAt = new Date().toISOString()
           delete job.runnerId
           delete job.runnerPid
-          const receipt = await this.options.readReceipt?.(job)
           if (receipt) {
             await this.applyCompletion(job, resources, receipt, job.attemptCount)
             recovered.push(job.id)
@@ -205,10 +228,15 @@ export class GenerationTaskQueue {
     const scoped = (jobs || []).filter(job => job.scope.workspaceId === scope.workspaceId)
     return repository instanceof JsonGalleryRepository ? structuredClone(scoped) : scoped
   }
-  async submit(scope: GenerationTaskScope, key: string, input: GenerationTaskInput, {
+  async submit(scope: GenerationTaskScope, key: string, requested: GenerationTaskInput | (() => GenerationTaskInput), {
     maxActive = DEFAULT_ACTIVE_LIMIT,
     validateNew,
-  }: { maxActive?: number; validateNew?: (resources: GalleryResources) => Promise<void> } = {}) {
+    matchesExisting,
+  }: {
+    maxActive?: number
+    validateNew?: (resources: GalleryResources, input: GenerationTaskInput) => Promise<void>
+    matchesExisting?: (input: GenerationTask['input']) => boolean
+  } = {}) {
     await this.start()
     if (this.disposed) throw new TaskError('服务正在停止，请稍后重试', 503)
     if (typeof key !== 'string' || !key || key.length > 128 || !/^[\w-]+$/.test(key)) throw new TaskError('提交标识无效')
@@ -217,14 +245,20 @@ export class GenerationTaskQueue {
       const resources = await this.read(scope), jobs = resources.generationTasks || []
       const existing = jobs.find(job => job.key === key && job.scope.workspaceId === scope.workspaceId)
       if (existing) {
-        if (!isDeepStrictEqual({ ...existing.input, execution: undefined }, { ...input, execution: undefined })) {
+        const matches = matchesExisting ? matchesExisting(existing.input) : isDeepStrictEqual(
+          { ...existing.input, execution: undefined },
+          { ...(typeof requested === 'function' ? requested() : requested), execution: undefined },
+        )
+        if (!matches) {
           throw new TaskError('同一提交标识对应不同输入，请核对后重试', 409, false, false, undefined, 'TASK_KEY_CONFLICT')
         }
         return existing
       }
-      await validateNew?.(resources)
+      if (this.storageBlocked) throw new TaskError('任务存储暂不可用，已暂停处理并保留现有任务', 503)
+      const input = typeof requested === 'function' ? requested() : requested
+      await validateNew?.(resources, input)
       if (this.disposed) throw new TaskError('服务正在停止，请稍后重试', 503)
-      const active = jobs.filter(job => job.status === 'queued' || job.status === 'running').length
+      const active = jobs.filter(job => job.status === 'queued' || (job.status === 'running' && !this.blockedReceipts.has(job.id))).length
       if (active >= maxActive) {
         throw new TaskError(`队列已有 ${maxActive} 项，请等待部分任务完成`, 429, false, false, undefined, 'QUEUE_FULL')
       }
@@ -380,7 +414,7 @@ export class GenerationTaskQueue {
   private nextClaim(jobs: readonly GenerationTask[], states?: Readonly<ProviderStates>) {
     const queued = jobs.filter(job => job.status === 'queued')
     if (queued.length === 0) return
-    const occupied = jobs.filter(job => job.status === 'running' || this.executing.has(job.id))
+    const occupied = jobs.filter(job => (job.status === 'running' && !this.blockedReceipts.has(job.id)) || this.executing.has(job.id))
     const now = Date.now()
     return queued.filter(job => {
       if (this.isExecuting(job.id)) return false
@@ -507,11 +541,11 @@ export class GenerationTaskQueue {
     }
     const timeout = setTimeout(() => {
       const error = new TaskError('等待生成结果超时', 504, true)
-      settle(endedAt => this.handleFailure(job, error, stateVersion, endedAt))
+      settle(endedAt => this.handleFailure(job, error, stateVersion, endedAt, run.upstreamId))
       controller.abort(error)
     }, this.options.timeoutMs ?? 20 * 60_000)
     timeout.unref?.()
-    const run = { controller, timeout }
+    const run: RunningExecution = { controller, timeout }
     this.executing.set(job.id, run)
     const execution = Promise.resolve().then(() => {
       controller.signal.throwIfAborted()
@@ -530,16 +564,22 @@ export class GenerationTaskQueue {
           const message = '请求发送时间未能保存，未发送生成请求，请检查存储空间和权限'
           throw new TaskError(message, 500, false, false, { category: 'storage', message, retryable: false, uncertain: false })
         }),
-        onUpstreamTask: (id, snapshot) => this.change(job.scope, job.id, current => {
-          if (!active() || !this.ownsAttempt(current, job)) throw new TaskError('任务所有者已变化', 409, true)
-          current.upstreamTaskId = id
-          if (snapshot && isLocalImageProvider(current.input.provider)) current.input.execution = structuredClone(snapshot)
-        }).then(() => {}),
+        onUpstreamTask: async (id, snapshot) => {
+          if (!active()) throw new TaskError('任务所有者已变化', 409, true)
+          // The adapter already received a paid upstream result. Register it before
+          // waiting for a gallery writer; the timeout cannot undo this side effect.
+          run.upstreamId = id
+          await this.change(job.scope, job.id, current => {
+            if (!this.ownsAttempt(current, job)) throw new TaskError('任务所有者已变化', 409, true)
+            current.upstreamTaskId = id
+            if (snapshot && isLocalImageProvider(current.input.provider)) current.input.execution = structuredClone(snapshot)
+          })
+        },
       })
     })
     void execution.then(
       output => settle(endedAt => this.complete(job, output, stateVersion, endedAt)),
-      error => settle(endedAt => this.handleFailure(job, error, stateVersion, endedAt)),
+      error => settle(endedAt => this.handleFailure(job, error, stateVersion, endedAt, run.upstreamId)),
     )
   }
   private isCurrentProviderVersion(job: GenerationTask, stateVersion: number | undefined) {
@@ -562,11 +602,12 @@ export class GenerationTaskQueue {
     const durationMs = Math.max(0, endedAt - Date.parse(attempt.requestStartedAt || attempt.startedAt))
     console.info(`[generation-attempt] provider=${loggedProvider} model=${loggedModel} attempt=${number}/${Math.max(number, maxAttempts)} outcome=${outcome}${statusField}${retryField} durationMs=${durationMs}`)
   }
-  private async handleFailure(job: GenerationTask, error: unknown, stateVersion: number | undefined, endedAt: number) {
+  private async handleFailure(job: GenerationTask, error: unknown, stateVersion: number | undefined, endedAt: number, upstreamId?: string) {
     let settled = false
     let eligibleAt = 0
     const current = await this.change(job.scope, job.id, async (current, resources) => {
       if (!this.ownsAttempt(current, job)) return
+      if (upstreamId) current.upstreamTaskId = upstreamId
       const retryCount = current.retryCount ?? 0
       const failure = error instanceof TaskError && error.failure
         ? { ...error.failure }
@@ -643,6 +684,10 @@ export class GenerationTaskQueue {
     if (this.idleSnapshot && this.idleSnapshot.revision === repository.snapshotRevision() && Date.now() < this.idleSnapshot.nextWakeAt) return
     this.idleSnapshot = undefined
     let snapshot = repository.readOnlySnapshot()
+    if (this.blockedReceipts.size) {
+      const running = new Set(snapshot.resources.generationTasks?.filter(job => job.status === 'running').map(job => job.id))
+      for (const id of this.blockedReceipts) if (!running.has(id)) this.blockedReceipts.delete(id)
+    }
     this.discoverScopes(snapshot.resources)
     if (this.workSaveRetries.size) {
       const pendingIds = new Set(snapshot.resources.generationTasks?.filter(job => job.status === 'completed' && job.workSavePending).map(job => job.id))
@@ -698,8 +743,10 @@ export class GenerationTaskQueue {
           this.runTask(job)
         }
       }
-      this.lastError = writeFailed ? '部分任务结果暂未写入，将重试保存' : null
-    } catch { this.lastError = '任务存储暂不可用，已暂停处理并保留现有任务' }
+      this.storageBlocked = false
+      this.lastError = writeFailed ? '部分任务结果暂未写入，将重试保存' :
+        this.blockedReceipts.size ? UNREADABLE_RECEIPT : null
+    } catch (error) { this.reportStorageFailure(error) }
     finally {
       this.wakeFinished = undefined
       finish()
@@ -708,6 +755,12 @@ export class GenerationTaskQueue {
         this.schedule()
       }
     }
+  }
+  private reportStorageFailure(error: unknown) {
+    const message = error instanceof GenerationTaskIndexError ? error.message : '任务存储暂不可用，已暂停处理并保留现有文件'
+    if (!this.storageBlocked || this.lastError !== message) console.warn(`[generation] ${message}`)
+    this.lastError = message
+    this.storageBlocked = true
   }
   stop() {
     this.disposed = true

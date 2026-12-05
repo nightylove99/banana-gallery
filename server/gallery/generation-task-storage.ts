@@ -5,6 +5,12 @@ import { resourceFiles } from './resource-files.js'
 
 export const generationTasksFilename = 'generation-tasks.json'
 
+export class GenerationTaskIndexError extends Error {
+  constructor() {
+    super('任务索引 generation-tasks.json 损坏或不可读，已暂停处理；请检查文件权限或从备份恢复')
+  }
+}
+
 export function generationTasksFileFor(dataFile: string): string {
   return path.basename(dataFile) === 'gallery-data.json'
     ? path.join(path.dirname(dataFile), generationTasksFilename)

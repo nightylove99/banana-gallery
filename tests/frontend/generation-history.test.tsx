@@ -910,3 +910,27 @@ it('立即试一次只用于等待中的任务，提交后刷新状态', async (
  expect(fetch).toHaveBeenCalledWith('/api/generation-tasks/retrying/retry-now', expect.objectContaining({ method: 'POST' }))
  await waitFor(() => expect(screen.queryByRole('button', { name: '立即试一次' })).toBeNull())
 })
+
+it('revalidates older tasks while the history drawer is open even if the recent page is unchanged', async () => {
+ vi.useFakeTimers()
+ try {
+  const older = { ...completed, id: 'older-refresh', input: { ...completed.input, prompt: '早期原记录' } }
+  const updated = { ...older, input: { ...older.input, prompt: '早期更新后记录' } }
+  const fetch = vi.fn(async (url: string, init: RequestInit) => {
+   const validator = new Headers(init.headers).get('If-None-Match')
+   if (url.endsWith('?limit=60')) return validator
+    ? new Response(null, { status: 304 })
+    : Response.json({ tasks: [completed], error: null, hasMore: true }, { headers: { ETag: '"recent"' } })
+   return validator
+    ? Response.json({ tasks: [completed, updated], error: null }, { headers: { ETag: '"full-2"' } })
+    : Response.json({ tasks: [completed, older], error: null }, { headers: { ETag: '"full-1"' } })
+  })
+  vi.stubGlobal('fetch', fetch)
+  render(<GenerationHistory works={<div/>} revision={0} requestFull onResult={()=>{}} onPreview={()=>{}} onDraft={()=>{}} onContinue={async()=>{}}/>)
+  await act(async () => {})
+  fireEvent.click(screen.getByRole('button', { name: '任务记录' }))
+  expect(screen.getByText('早期原记录')).toBeTruthy()
+  await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
+  expect(screen.getByText('早期更新后记录')).toBeTruthy()
+ } finally { cleanup(); vi.useRealTimers() }
+})

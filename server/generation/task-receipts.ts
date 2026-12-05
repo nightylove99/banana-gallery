@@ -24,9 +24,15 @@ export function generationTaskReceipts(dataFile: string, storage: AssetStorage) 
     },
     async read(job: GenerationTask): Promise<GenerationReceipt | undefined> {
       if (!/^[\w-]{1,128}$/.test(job.id)) return
+      const file = receiptPath(job.id)
+      const stat = await fs.promises.lstat(file).catch(error => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      })
+      if (!stat) return
+      if (!stat.isFile()) throw new Error('任务回执必须是普通文件')
       try {
-        const receipt = JSON.parse(await fs.promises.readFile(receiptPath(job.id), 'utf8')) as GenerationReceipt | null
-        if (!receipt) return
+        const receipt = JSON.parse(await fs.promises.readFile(file, 'utf8')) as GenerationReceipt | null
+        if (!receipt) throw new Error('任务回执为空')
         const { result, outputBytes, completedAt } = receipt
         if (!result || typeof result.filename !== 'string' || !rasterMimeType(result.filename) ||
           result.filename !== `gen_${job.id}${path.extname(result.filename)}` ||
@@ -34,12 +40,11 @@ export function generationTaskReceipts(dataFile: string, storage: AssetStorage) 
           !Number.isSafeInteger(result.width) || result.width <= 0 ||
           !Number.isSafeInteger(result.height) || result.height <= 0 ||
           typeof outputBytes !== 'number' || !Number.isSafeInteger(outputBytes) || outputBytes <= 0 ||
-          typeof completedAt !== 'string' || !Number.isFinite(Date.parse(completedAt))) return
+          typeof completedAt !== 'string' || !Number.isFinite(Date.parse(completedAt))) throw new Error('任务回执格式无效')
         const image = await fs.promises.lstat(storage.getImagePath(result.filename))
         if (image.isFile() && image.size === outputBytes) return receipt
-      } catch (error) {
-        if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      }
+      } catch { throw new Error('任务回执或对应图片不可读，已保留原文件') }
+      throw new Error('任务回执与对应图片不一致，已保留原文件')
     },
     async remove(id: string) {
       await fs.promises.rm(receiptPath(id), { force: true })

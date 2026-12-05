@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { probeGenerationQueue } from './generation-queue-probe.mjs'
 
 const script = fileURLToPath(import.meta.url)
 const appRoot = path.resolve(path.dirname(script), '..')
@@ -213,6 +214,18 @@ async function stop(paths) {
   console.log(result ? '已停止；数据保留。' : '未运行；数据保留。')
 }
 
+async function restart(paths, port, force) {
+  const current = await control(paths)
+  if (current?.state === 'running' && !force) {
+    const queue = await probeGenerationQueue(current.port, ['127.0.0.1'])
+    const override = '如需强制重启，请运行 gallery.cmd restart --force。'
+    if (queue.state !== 'confirmed') throw new Error(`无法确认生图队列是否空闲，已取消重启；${override}`)
+    if (queue.activeCount > 0) throw new Error(`仍有生图任务正在执行或等待，请等任务结束后再重启；${override}`)
+  }
+  await stop(paths)
+  await start(paths, port)
+}
+
 async function main() {
   const [major, minor] = process.versions.node.split('.').map(Number)
   if (!((major === 22 && minor >= 23) || major >= 24)) {
@@ -225,7 +238,7 @@ async function main() {
   if (command === 'serve') { await serve(paths, port); return }
   if (command === 'start') { await start(paths, port); return }
   if (command === 'stop') { await stop(paths); return }
-  if (command === 'restart') { await stop(paths); await start(paths, port); return }
+  if (command === 'restart') { await restart(paths, port, process.argv[3] === '--force'); return }
   if (command === 'status') {
     const status = await control(paths)
     console.log(status ? JSON.stringify(status, null, 2) : `未运行\n数据：${paths.dataDir}\n日志：${paths.logFile}`)
@@ -256,7 +269,7 @@ async function main() {
     } finally { lock.close() }
     return
   }
-  throw new Error('用法：gallery.cmd install|start|stop|restart|status|log|backup|verify|archive:init')
+  throw new Error('用法：gallery.cmd install|start|stop|restart [--force]|status|log|backup|verify|archive:init')
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(script)) {

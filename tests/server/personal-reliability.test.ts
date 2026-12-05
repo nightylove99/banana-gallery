@@ -129,6 +129,53 @@ it('automatic backup policy is validated, persisted and included in the baseline
   expect(snapshot.backupPolicy).toEqual(policy)
 })
 
+it('applies a lowered retention cap after a failed replacement and clears the error after successful maintenance', async () => {
+  const { app, root, repo, imagesDir } = setup()
+  const backupDir = path.join(root, 'backups')
+  const backups = new GalleryBackups({
+    dataFile: path.join(root, 'gallery.json'), imagesDir, referencesDir: path.join(root, 'references'), backupDir,
+  })
+  const policy = { enabled: true, intervalHours: 24, maxCount: 3, maxBytes: 1024 ** 2 }
+  repo.saveMetadata({ backupPolicy: policy })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    for (const date of ['2026-09-11', '2026-09-12', '2026-09-13']) {
+      vi.setSystemTime(new Date(date))
+      await backups.create(true)
+    }
+    const latest = backups.list()[0]
+    vi.setSystemTime(new Date('2026-09-14'))
+    // Change the index to make a replacement due, then fail on its required original.
+    fs.unlinkSync(path.join(imagesDir, 'main.png'))
+    const endpoint = '/api/personal/backups/policy'
+    const failed = await request(app).patch(endpoint).send({ ...policy, maxCount: 1 }).expect(200)
+    expect(failed.body.automaticBackupError).toMatch(/main\.png/)
+    expect.soft(backups.list().map(({ id }) => id)).toEqual([latest.id])
+    const maintenance = await request(app).patch(endpoint).send({ ...policy, maxCount: 1, intervalHours: 168 }).expect(200)
+    expect.soft(maintenance.body.automaticBackupError).toBeNull()
+    expect((await backups.verify(latest.id)).id).toBe(latest.id)
+  } finally { vi.useRealTimers() }
+})
+
+it('honors an explicit lower retention cap without creating a snapshot when automatic backups are off', async () => {
+  const { app, root, repo, imagesDir } = setup()
+  const backups = new GalleryBackups({
+    dataFile: path.join(root, 'gallery.json'), imagesDir, referencesDir: path.join(root, 'references'),
+    backupDir: path.join(root, 'backups'),
+  })
+  const policy = { enabled: false, intervalHours: 24, maxCount: 3, maxBytes: 1024 ** 2 }
+  repo.saveMetadata({ backupPolicy: policy })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(new Date('2026-09-11'))
+    await backups.create(true)
+    vi.setSystemTime(new Date('2026-09-12'))
+    const latest = await backups.create(true)
+    await request(app).patch('/api/personal/backups/policy').send({ ...policy, maxCount: 1 }).expect(200)
+    expect(backups.list().map(({ id }) => id)).toEqual([latest.id])
+  } finally { vi.useRealTimers() }
+})
+
 it('supports common title/notes and pins, rejecting stale revisions without overwriting', async () => {
   const { app } = setup()
   const changed = await request(app).patch('/api/images/one').send({ title: '常用构图', notes: '保留脸部细节', pinned: true, expectedVersion: 0 })
@@ -305,7 +352,7 @@ it('hot reloads saved channels and removes old models without publishing credent
   expect(after.models).not.toContainEqual(expect.objectContaining({ model: 'fixture-image' }))
 })
 
-it('uses the new OpenAI client on new submissions without interrupting an executing request', async () => {
+it('refuses OpenAI model changes until executing tasks finish, then uses the new client', async () => {
   const { app } = setup(true, 'openai-compatible')
   const api = request(app)
   const endpoint = '/api/personal/provider-config'
@@ -327,16 +374,20 @@ it('uses the new OpenAI client on new submissions without interrupting an execut
     expect((await api.get('/api/generation/providers')).body.defaultProvider).toBe('openai-compatible')
     const before = await submit('old-model')
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1))
+    const blocked = await api.put(endpoint).send({ openaiCompatible: { apiKey: 'fixture-new-model', model: 'new-model' } }).expect(409)
+    expect(blocked.body.error).toContain('等待')
+    expect((await api.get('/api/generation/models').expect(200)).body.defaultModel)
+      .toEqual({ provider: 'openai-compatible', model: 'old-model' })
+    finishOld()
+    await vi.waitFor(async () => {
+      expect((await api.get('/api/generation-tasks/' + before.body.id)).body.status).toBe('completed')
+    })
     await api.put(endpoint).send({ openaiCompatible: { apiKey: 'fixture-new-model', model: 'new-model' } }).expect(200)
     expect((await api.get('/api/generation/models').expect(200)).body.defaultModel)
       .toEqual({ provider: 'openai-compatible', model: 'new-model' })
     const after = await submit('new-model')
     await vi.waitFor(async () => {
       expect((await api.get('/api/generation-tasks/' + after.body.id)).body.status).toBe('completed')
-    })
-    finishOld()
-    await vi.waitFor(async () => {
-      expect((await api.get('/api/generation-tasks/' + before.body.id)).body.status).toBe('completed')
     })
   } finally {
     finishOld()

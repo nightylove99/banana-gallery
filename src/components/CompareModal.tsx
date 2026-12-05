@@ -50,9 +50,17 @@ export function CompareModal({ images, onClose, returnFocus, onToggleFavorite, o
 
   const promptDiff = new Set(images.map(image => image.prompt)).size > 1
   const refDiff = new Set(images.map(image => JSON.stringify(image.referenceImages))).size > 1
+  const referenceNotes = images.map(image => (image.referenceNotes ?? []).flatMap((note, index) =>
+    note ? [{ position: index + 1, note }] : [],
+  ))
+  const hasReferenceNotes = referenceNotes.some(notes => notes.length)
+  const referenceNotesDiff = new Set(referenceNotes.map(notes => JSON.stringify(notes))).size > 1
   const modelDiff = new Set(images.map(image => `${image.generation?.provider || ''}:${image.generation?.model || ''}`)).size > 1
-  const paramDiff = new Set(images.map(image => `${image.generation?.aspectRatio || `${image.width}x${image.height}`}:${image.generation?.imageSize || image.generation?.quality || ''}`)).size > 1
-  const hasAnyDiff = promptDiff || refDiff || modelDiff || paramDiff
+  const paramDiff = new Set(images.map(image => `${image.generation?.aspectRatio || `${image.width}x${image.height}`}:${image.generation?.imageSize || ''}`)).size > 1
+  const qualities = new Set(images.map(image => image.generation?.quality))
+  const qualityDiff = qualities.size > 1
+  const hasQuality = qualityDiff || !qualities.has(undefined)
+  const hasAnyDiff = promptDiff || refDiff || referenceNotesDiff || modelDiff || paramDiff || qualityDiff
 
   const gridClass = images.length === 1
     ? 'grid-cols-1'
@@ -298,10 +306,22 @@ export function CompareModal({ images, onClose, returnFocus, onToggleFavorite, o
                         <dt className={cn(paramDiff && 'text-amber-300')}>参数</dt>
                         <dd className="truncate text-zinc-200">
                           {image.generation?.aspectRatio || (image.width && image.height ? `${image.width}×${image.height}` : '未记录')}
-                          {image.generation?.imageSize || image.generation?.quality ? ` · ${image.generation?.imageSize || image.generation?.quality}` : ''}
+                          {image.generation?.imageSize ? ` · ${image.generation.imageSize}` : ''}
                         </dd>
+                        {hasQuality && <>
+                          <dt className={cn(qualityDiff && 'text-amber-300')}>质量</dt>
+                          <dd className="text-zinc-200">{image.generation?.quality || '未记录'}</dd>
+                        </>}
                         <dt className={cn(refDiff && 'text-amber-300')}>参考图</dt>
                         <dd className="text-zinc-200">{image.referenceImages.length} 张</dd>
+                        {hasReferenceNotes && <>
+                          <dt className={cn(referenceNotesDiff && 'text-amber-300')}>参考图备注</dt>
+                          <dd className="whitespace-pre-wrap break-words text-zinc-200">
+                            {referenceNotes[index].length ? referenceNotes[index].map(({ position, note }) => (
+                              <div key={position}><span className="text-zinc-500">{position}. </span><span>{note}</span></div>
+                            )) : '无'}
+                          </dd>
+                        </>}
                       </dl>
                       {image.referenceImages.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">

@@ -267,7 +267,9 @@ class GalleryClient:
         if job["status"] not in TERMINAL_FAILURES | {"queued", "running", "completed"}:
             raise GalleryError("network", "Unknown Gallery task status")
         failure = classify_failure(job)
-        if failure:
+        if job["status"] == "completed" and job.get("workSavePending"):
+            job.pop("failure", None)
+        elif failure:
             if job["status"] in {"queued", "running"} and not job.get("workSaveError"):
                 job.pop("failure", None)
                 job["lastFailure"] = failure

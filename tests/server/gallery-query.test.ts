@@ -37,3 +37,18 @@ it('avoids reading search text without terms and parses each eligible sort times
     expect(parse).toHaveBeenCalledTimes(rows.length)
   } finally { parse.mockRestore() }
 })
+
+it('uses the viewer’s calendar day for timestamps while preserving date-only entries', async () => {
+  const { filterGalleryImages } = await import('../../src/lib/gallery-query')
+  vi.stubEnv('TZ', 'America/Los_Angeles')
+  try {
+    const rows = [
+      image('morning', { createdAt: '2026-09-11T07:01:00Z' }),
+      image('night', { createdAt: '2026-09-12T06:59:00Z' }),
+      image('legacy', { createdAt: '2026-09-11' }),
+      image('next', { createdAt: '2026-09-12T07:01:00Z' }),
+    ]
+    expect(filterGalleryImages(rows, { dateFrom: '2026-09-11', dateTo: '2026-09-11' }).map(row => row.id).sort())
+      .toEqual(['legacy', 'morning', 'night'])
+  } finally { vi.unstubAllEnvs() }
+})

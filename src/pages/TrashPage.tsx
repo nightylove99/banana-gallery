@@ -29,9 +29,11 @@ export default function TrashPage() {
 
   const previewIndex = items.findIndex(item => item.id === previewId)
   const preview = items[previewIndex]
+  if (previewId && !preview) setPreviewId(null)
   const pending = items.filter(item => item.purgePending)
   const recoverable = items.filter(item => !item.purgePending)
   const selectedItems = items.filter(item => selected.has(item.id))
+  if (selectedItems.length !== selected.size) setSelected(new Set(selectedItems.map(item => item.id)))
   const recoverableSelection = selectedItems.filter(item => !item.purgePending)
   const disabled = loading || busy || !!readError
 

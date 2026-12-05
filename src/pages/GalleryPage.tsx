@@ -46,8 +46,14 @@ export default function GalleryPage() {
     let active = true
     void fetchPreferences().then(({ gallery }) => {
       if (!active || !gallery) return
-      if (!appearanceEdits.current.has('density')) setDensity(readPreference(storageKey + ':density', gallery.density))
-      if (!appearanceEdits.current.has('fit')) setFit(readPreference(storageKey + ':fit', gallery.fit))
+      if (!appearanceEdits.current.has('density')) {
+        setDensity(gallery.density)
+        writePreference(storageKey + ':density', gallery.density)
+      }
+      if (!appearanceEdits.current.has('fit')) {
+        setFit(gallery.fit)
+        writePreference(storageKey + ':fit', gallery.fit)
+      }
     }).catch(() => {})
     return () => { active = false }
   }, [storageKey])
@@ -81,6 +87,8 @@ export default function GalleryPage() {
   const { setFilter, setQuery, groups, groupsLoading, groupsError, reloadGroups, setGroups } = gallery
   const sidebarTag = gallery.filter.startsWith('tag:') ? gallery.filter.slice(4) : ''
   const viewQuery = { ...gallery.query, favorites: gallery.filter === 'favorites', tags: [...new Set([...(gallery.query.tags || []), ...(sidebarTag ? [sidebarTag] : [])])].sort() }
+  const sidebarFilter = gallery.filter === 'all' && viewQuery.tags.length === 1
+    ? `tag:${viewQuery.tags[0]}` as const : gallery.filter
   const hasImageFilters = [viewQuery.q?.trim(), viewQuery.inbox, viewQuery.source, viewQuery.model, viewQuery.dateFrom, viewQuery.dateTo, viewQuery.pinned, viewQuery.favorites, viewQuery.tags.length].some(Boolean)
   const activeConditionCount = [
     viewQuery.q?.trim(), viewQuery.inbox, viewQuery.source, viewQuery.model, viewQuery.dateFrom, viewQuery.dateTo,
@@ -250,7 +258,7 @@ export default function GalleryPage() {
     <Sidebar currentPage="gallery" onOpenTrash={() => {
       capturePosition()
       navigate('/trash', { state: { gallerySearch: viewValue } })
-    }} overview={overview} onOverview={openOverview} filter={gallery.filter} onFilterChange={openFilter} collectionId={gallery.query.groupId}
+    }} overview={overview} onOverview={openOverview} filter={sidebarFilter} onFilterChange={openFilter} collectionId={gallery.query.groupId}
       onOpenCollection={openCollection} onNewCollection={() => addToCollection([])} />
     <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
       <header className="relative z-20 flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-[#1E2336] px-5 py-3">

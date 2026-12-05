@@ -457,3 +457,33 @@ it('marks a restored server reference as missing when its preview fails, and rem
   await userEvent.click(screen.getByRole('button',{name:'移除参考图 1'}))
   expect(screen.queryByText('参考图 1 已失效')).toBeNull()
 })
+
+it('uses refreshed server defaults for the next new draft without changing the current draft', async () => {
+  const { IMAGE_GENERATION_MODEL_DEFINITIONS, GOOGLE_NANO_BANANA_2_1_MODEL } = await import('../../src/lib/image-generation-providers')
+  const model = IMAGE_GENERATION_MODEL_DEFINITIONS.find(option => option.model === GOOGLE_NANO_BANANA_2_1_MODEL)!
+  let defaultRatio = '1:1'
+  const readModels = vi.fn(() => Response.json({
+    defaultModel: { provider: model.provider, model: model.model },
+    defaultSettings: { provider: model.provider, model: model.model, aspectRatio: defaultRatio, imageSize: '2K' },
+    models: [{ ...model, available: true }],
+  }))
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/api/generation/models') return readModels()
+    if (url === '/api/session') return Response.json({ user: { id: 'owner', email: 'owner@test' }, workspace: { id: 'updated-defaults', name: 'Updated defaults' } })
+    if (url === '/api/generation-tasks?limit=60') return Response.json({ tasks: [], error: null })
+    if (url.startsWith('/api/images')) return Response.json([])
+    return Response.json({}, { status: 404 })
+  })
+  mount()
+  const user = userEvent.setup()
+  await screen.findByRole('option', { name: model.label })
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: '新建草稿' }).disabled).toBe(false))
+  const ratio = screen.getByRole<HTMLSelectElement>('combobox', { name: '宽高比' })
+  await user.selectOptions(ratio, '4:3')
+  defaultRatio = '16:9'
+  await act(async () => fireEvent(window, new Event('focus')))
+  expect(readModels).toHaveBeenCalledTimes(2)
+  expect(ratio.value).toBe('4:3')
+  await user.click(screen.getByRole('button', { name: '新建草稿' }))
+  await waitFor(() => expect(ratio.value).toBe('16:9'))
+})

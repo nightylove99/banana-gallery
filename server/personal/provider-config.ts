@@ -21,7 +21,13 @@ type ServiceAccount = {
   private_key: string
 }
 
-export class ProviderConfigError extends Error {}
+export class ProviderConfigError extends Error {
+  readonly status: number
+  constructor(message: string, status = 400) {
+    super(message)
+    this.status = status
+  }
+}
 
 function object(value: unknown, message: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ProviderConfigError(message)
@@ -100,7 +106,11 @@ export class ProviderConfig {
     return value === undefined ? {} : object(value, '本机生图凭据格式无效') as StoredConfig
   }
 
-  update(input: unknown) {
+  private effectiveOpenAIModel(config: StoredConfig) {
+    return config.openaiCompatible?.model || this.env.OPENAI_IMAGE_MODEL?.trim() || OPENAI_IMAGE_DEFAULT_MODEL
+  }
+
+  update(input: unknown, validateModelChange?: () => void) {
     const body = object(input, '生图凭据格式无效')
     const previous = this.read()
     const google = body.google === undefined ? {} : object(body.google, 'Google 凭据格式无效')
@@ -119,6 +129,8 @@ export class ProviderConfig {
     if (google.clearServiceAccount !== undefined && typeof google.clearServiceAccount !== 'boolean') {
       throw new ProviderConfigError('清除服务账号的参数无效')
     }
+    const modelChanged = this.effectiveOpenAIModel(previous) !== this.effectiveOpenAIModel(next)
+    if (modelChanged) validateModelChange?.()
     const clearsAccount = google.clearServiceAccount === true && fs.existsSync(this.accountFile)
     writePrivateJson(this.configFile, next)
     if (google.clearServiceAccount) {
@@ -133,7 +145,7 @@ export class ProviderConfig {
     if (clearsAccount || previous.google?.apiKey !== next.google?.apiKey || previous.google?.location !== next.google?.location) {
       changed.push('google')
     }
-    if (previous.openaiCompatible?.apiKey !== next.openaiCompatible?.apiKey ||
+    if (modelChanged || previous.openaiCompatible?.apiKey !== next.openaiCompatible?.apiKey ||
         previous.openaiCompatible?.baseUrl !== next.openaiCompatible?.baseUrl) {
       changed.push('openai-compatible')
     }
@@ -172,7 +184,7 @@ export class ProviderConfig {
     const openai = {
       openaiImageApiKey: stored.openaiCompatible?.apiKey || this.env.OPENAI_IMAGE_API_KEY?.trim() || undefined,
       openaiImageBaseUrl: stored.openaiCompatible?.baseUrl || this.env.OPENAI_IMAGE_BASE_URL?.trim() || OPENAI_IMAGE_DEFAULT_BASE_URL,
-      openaiImageModel: stored.openaiCompatible?.model || this.env.OPENAI_IMAGE_MODEL?.trim() || OPENAI_IMAGE_DEFAULT_MODEL,
+      openaiImageModel: this.effectiveOpenAIModel(stored),
     }
     const status: Pick<ProviderConfigStatus, 'google' | 'openaiCompatible'> = {
       google: {

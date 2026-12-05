@@ -7,7 +7,7 @@ import { cancelRemovedArchives, type ArchiveRecord } from './archive-record'
 import type { GalleryImage, GalleryResources, ResultGroup } from '../../src/types'
 import { normalizeGalleryData } from '../gallery-normalize.ts'
 import { resourceFiles } from './resource-files'
-import { generationTasksFileFor, parseGenerationTaskIndex, readGenerationTaskIndex, splitGenerationResources } from './generation-task-storage.js'
+import { GenerationTaskIndexError, generationTasksFileFor, parseGenerationTaskIndex, readGenerationTaskIndex, splitGenerationResources } from './generation-task-storage.js'
 import type { GalleryRepository, GalleryScope, ReadOnlyGalleryResources } from './gallery-repository.js'
 
 interface GalleryData {
@@ -106,7 +106,8 @@ export class JsonGalleryRepository implements GalleryRepository {
   }
 
   taskRevision(): string {
-    return fileSignature(this.taskFile, false)
+    try { return fileSignature(this.taskFile, false) }
+    catch { throw new GenerationTaskIndexError() }
   }
 
   async listImages(scope?: GalleryScope): Promise<GalleryImage[]> {
@@ -118,9 +119,10 @@ export class JsonGalleryRepository implements GalleryRepository {
     void scope
     const snapshot = this.readMainIndex()
     if (!snapshot.writeSafe || (snapshot.raw.schemaVersion !== undefined && snapshot.raw.schemaVersion !== 1)) throw new Error('图库索引损坏或版本不受支持，已阻止资源访问')
+    if (snapshot.permissions[kind].has(filename)) return true
     const taskIndex = this.readTaskIndex()
     const taskPermissions = taskIndex?.permissions ?? (this.legacyPermissions ??= resourceFiles(snapshot.legacyTasks))
-    return snapshot.permissions[kind].has(filename) || taskPermissions[kind].has(filename)
+    return taskPermissions[kind].has(filename)
   }
 
   async saveImages(images: GalleryImage[], scope?: GalleryScope, archive?: ArchiveRecord): Promise<void> {
@@ -219,8 +221,10 @@ export class JsonGalleryRepository implements GalleryRepository {
     if (this.taskSnapshot?.signature === signature) return this.taskSnapshot
     this.taskSnapshot = undefined
     if (signature === 'missing') return
-    const raw = readGenerationTaskIndex(this.dataFile)
-    if (raw) return this.taskSnapshot = { ...parseGenerationTaskIndex(raw), signature }
+    try {
+      const raw = readGenerationTaskIndex(this.dataFile)
+      if (raw) return this.taskSnapshot = { ...parseGenerationTaskIndex(raw), signature }
+    } catch { throw new GenerationTaskIndexError() }
   }
 
   private writeData(data: GalleryData): void {

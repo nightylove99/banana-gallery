@@ -9,10 +9,12 @@ import GalleryPage from '../../src/pages/GalleryPage'
 import type { GalleryImage, PersonalPreferences } from '../../src/types'
 let images: GalleryImage[]
 let serverAppearance: PersonalPreferences['gallery']
+let delayedAppearance: Promise<PersonalPreferences['gallery']> | undefined
 let storedValues: Map<string, string>
 beforeEach(() => {
   storedValues = new Map()
   serverAppearance = undefined
+  delayedAppearance = undefined
   vi.stubGlobal('localStorage', { getItem: (key: string) => storedValues.get(key) ?? null, setItem: (key: string, value: string) => storedValues.set(key, value) })
   images = ['海边', '山间'].map((title, i) => ({ id: String(i), filename: `${i}.png`, prompt: `ENGLISH 提示词 ${title}`, title, notes: i ? '' : '柔和', referenceImages: [], tags: ['风景'], favorited: false, createdAt: '2026-09-11', assetType: 'recipe', width: 1, height: 1 }))
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -21,7 +23,8 @@ beforeEach(() => {
       if (init?.method === 'PATCH') {
         serverAppearance = { density: 'standard', fit: 'cover', ...serverAppearance, ...JSON.parse(String(init.body)).gallery }
       }
-      return Response.json({ version: 1, favoriteModels: [], gallery: serverAppearance })
+      const gallery = init?.method === 'PATCH' ? serverAppearance : await (delayedAppearance ?? serverAppearance)
+      return Response.json({ version: 1, favoriteModels: [], gallery })
     }
     if (init?.method === 'PATCH') { const id = url.split('/').at(-1); const body = JSON.parse(String(init.body)); images = images.map(image => image.id === id ? { ...image, ...body, version: (image.version || 0) + 1 } : image); return Response.json(images.find(image => image.id === id)) }
     if (url.startsWith('/api/images')) return Response.json(images)
@@ -236,4 +239,38 @@ it('selects only visible assets with the same prompt', async () => {
   await user.click(screen.getByRole('checkbox', { name: '选择 海边' }))
   await user.click(screen.getByRole('button', { name: '选中同提示词 (2)' }))
   expect(screen.getByText('已选 2 项')).toBeTruthy()
+})
+
+it('replaces the browser appearance cache with server settings when the user has not edited it', async () => {
+  const cache = 'banana-gallery-view:["search-user","search"]'
+  storedValues.set(cache + ':density', '"compact"')
+  storedValues.set(cache + ':fit', '"cover"')
+  serverAppearance = { density: 'roomy', fit: 'contain' }
+  mount()
+  await waitFor(() => {
+    expect(screen.getByLabelText<HTMLSelectElement>('网格密度').value).toBe('roomy')
+    expect(screen.getByLabelText<HTMLSelectElement>('图片构图').value).toBe('contain')
+    expect(storedValues.get(cache + ':density')).toBe('"roomy"')
+    expect(storedValues.get(cache + ':fit')).toBe('"contain"')
+  })
+})
+
+it('highlights a single tag restored from a deep link in the sidebar', async () => {
+  render(<MemoryRouter initialEntries={['/?tag=风景']}><SessionProvider><RequireAuth><GalleryPage /></RequireAuth></SessionProvider></MemoryRouter>)
+  const nav = await screen.findByRole('navigation')
+  const scenery = await within(nav).findByRole('button', { name: /^风景/ })
+  expect(scenery.getAttribute('aria-current')).toBe('true')
+  expect(within(nav).getByRole('button', { name: /^全部图片/ }).getAttribute('aria-current')).toBeNull()
+})
+
+it('keeps local appearance edits made before the server preferences load', async () => {
+  const pending = Promise.withResolvers<PersonalPreferences['gallery']>()
+  delayedAppearance = pending.promise
+  mount()
+  const user = userEvent.setup()
+  await user.selectOptions(await screen.findByLabelText('网格密度'), 'compact')
+  pending.resolve({ density: 'roomy', fit: 'contain' })
+  await waitFor(() => expect(screen.getByLabelText<HTMLSelectElement>('图片构图').value).toBe('contain'))
+  expect(screen.getByLabelText<HTMLSelectElement>('网格密度').value).toBe('compact')
+  expect(storedValues.get('banana-gallery-view:["search-user","search"]:density')).toBe('"compact"')
 })

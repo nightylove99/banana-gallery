@@ -191,9 +191,9 @@ export default function GeneratePage() {
         if (controller.signal.aborted) return
         setModelOptions(providers.models)
         setModelStatus('ready')
+        setDefaultSettings(providers.defaultSettings)
         if (modelDefaultsLoaded.current) return
         modelDefaultsLoaded.current = true
-        setDefaultSettings(providers.defaultSettings)
         if (legacyRestoredProviderRef.current) {
           const legacyProvider = legacyRestoredProviderRef.current
           const restoredModel =

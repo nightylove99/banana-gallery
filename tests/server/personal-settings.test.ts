@@ -6,7 +6,7 @@ import {afterEach,expect,it} from 'vitest'
 import {createApp} from '../../server/app'
 const roots:string[]=[]
 afterEach(()=>{for(const root of roots.splice(0))fs.rmSync(root,{recursive:true,force:true})})
-function fixture(){const root=fs.mkdtempSync(path.join(os.tmpdir(),'banana-personal-settings-')),dataFile=path.join(root,'gallery.json');roots.push(root);fs.writeFileSync(dataFile,JSON.stringify({images:[]}));const options={ai:{models:{generateContent:async()=>({candidates:[]})}},strategy:{mode:'googleUnavailable' as const},dataFile,imagesDir:path.join(root,'images'),referencesDir:path.join(root,'references'),userAuthMode:'local' as const,localAuthSession:{user:{id:'test',email:'fake@local'},workspace:{id:'test',name:'test'}}};return {root,options,app:createApp(options)}}
+function fixture(){const root=fs.mkdtempSync(path.join(os.tmpdir(),'banana-personal-settings-')),dataFile=path.join(root,'gallery.json');roots.push(root);fs.writeFileSync(dataFile,JSON.stringify({images:[]}));const options={ai:{models:{generateContent:async()=>({candidates:[]})}},strategy:{mode:'googleUnavailable' as const},imageGenerationProviders:{'openai-compatible':{generateImage:async()=>({buffer:Buffer.alloc(0),mimeType:'image/png'})}},dataFile,imagesDir:path.join(root,'images'),referencesDir:path.join(root,'references'),userAuthMode:'local' as const,localAuthSession:{user:{id:'test',email:'fake@local'},workspace:{id:'test',name:'test'}}};return {root,options,app:createApp(options)}}
 it('reads retired Poe preferences through both endpoints without rewriting stored data', async () => {
  const {app,options} = fixture()
  const stored = JSON.stringify({images:[],resources:{preferences:{
@@ -77,4 +77,12 @@ it('merges concurrent gallery appearance changes without overwriting other prefe
  expect(body).toMatchObject({version:3,defaultGeneration,gallery:{density:'roomy',fit:'contain'}})
  await api.patch('/api/preferences').send({gallery:{density:'compact'},favoriteModels:[]}).expect(409)
  await api.patch('/api/preferences').send({gallery:{fit:'invalid'}}).expect(400)
+})
+
+it('rejects unconfigured models as new defaults without changing persisted preferences', async () => {
+ const {app} = fixture()
+ const api = request(app)
+ const defaultGeneration = {provider:'seedream',model:'doubao-seedream-5-5-261028',aspectRatio:'1:1',imageSize:'2K'}
+ await api.patch('/api/preferences').send({expectedVersion:0,defaultGeneration}).expect(400,{error:'默认生成模型未配置或不可用'})
+ await api.get('/api/preferences').expect(200,{version:0,favoriteModels:[]})
 })

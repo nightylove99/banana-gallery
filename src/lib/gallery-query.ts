@@ -27,6 +27,15 @@ export const gallerySourceLabel = (source: string) => ({
   openai: 'OpenAI',
 } as Record<string, string>)[source] || source
 const time = (value?: string) => value ? Date.parse(value) || 0 : 0
+function localDay(value: string) {
+  // Legacy entries may already contain a calendar date rather than an instant.
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value
+  const date = new Date(value)
+  if (!Number.isFinite(date.valueOf())) return value.slice(0, 10)
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${String(date.getFullYear()).padStart(4, '0')}-${month}-${day}`
+}
 const compareId = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 export function filterGalleryImages(images: readonly GalleryImage[], query: GalleryQuery, { includeWorkCode = false } = {}): GalleryImage[] {
   const words = (query.q || '').normalize('NFC').toLocaleLowerCase().trim().split(/\s+/).filter(Boolean)
@@ -39,7 +48,7 @@ export function filterGalleryImages(images: readonly GalleryImage[], query: Gall
     if (query.source && assetSource(image) !== query.source) return false
     if (query.model && assetModel(image) !== query.model) return false
     if (query.dateFrom || query.dateTo) {
-      const day = image.createdAt.slice(0, 10)
+      const day = localDay(image.createdAt)
       if ((query.dateFrom && day < query.dateFrom) || (query.dateTo && day > query.dateTo)) return false
     }
     if (!words.length) return true

@@ -3,7 +3,7 @@ import { formatImageGenerationSource } from '@/lib/image-generation-providers'
 import { CopyWorkCodeButton } from './CopyWorkCodeButton'
 import * as Dialog from '@radix-ui/react-dialog'
 import {ChevronDown,ChevronRight,X} from 'lucide-react'
-import {useCallback,useEffect,useId,useMemo,useRef,useState,type ReactNode} from 'react'
+import {useCallback,useEffect,useEffectEvent,useId,useMemo,useRef,useState,type ReactNode} from 'react'
 import {toast} from 'sonner'
 import {canGenerateAgain,canResumeResult,hasOriginalResult,hasPriorGeneration,isProviderOverload,isQueryAttempt,historyRetryKey} from '@/lib/generation-task-actions'
 import {ApiHttpError,imageAssetUrl,referenceAssetUrl} from '@/api'
@@ -246,8 +246,12 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
  const [requestedFull,setRequestedFull]=useState(false)
  const [fullTasks,setFullTasks]=useState<GenerationTask[]|null>(null)
  const fullTasksRef=useRef<GenerationTask[]|null>(null)
+ const fullEtag=useRef<string|undefined>(undefined)
+ const lastFullRead=useRef(-Infinity)
+ const [fullRefresh,setFullRefresh]=useState(0)
  const [fullError,setFullError]=useState('')
- const wantsFull=serverHasMore && (requestedFull || requestFull || ((standalone ? expanded : drawerOpen) && !!search.trim()))
+ const historyOpen=standalone ? expanded : drawerOpen
+ const wantsFull=serverHasMore && (requestedFull || requestFull || (historyOpen && (fullTasks !== null || !!search.trim())))
  const incompleteHistory=serverHasMore&&(!fullTasks||!!fullError)
  const loadingFull=wantsFull&&!fullTasks&&!fullError
  const tasks=useMemo(()=>mergeHistoryTasks(fullTasks,recentTasks,serverHasMore),[fullTasks,recentTasks,serverHasMore])
@@ -262,9 +266,11 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
  useEffect(()=>{
   if(!wantsFull)return
   const controller=new AbortController()
+  lastFullRead.current=Date.now()
   setFullError('')
-  void readGenerationHistory(undefined,controller.signal,true).then(data=>{
+  void readGenerationHistory(fullEtag.current,controller.signal,true).then(data=>{
    if(!controller.signal.aborted&&data){
+    fullEtag.current=data.etag
     fullTasksRef.current=data.tasks
     setFullTasks(data.tasks)
     setServerTotal(data.tasks.length)
@@ -274,7 +280,12 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
    if(!controller.signal.aborted)setFullError(cause instanceof Error?cause.message:'读取完整历史失败')
   })
   return()=>controller.abort()
- },[wantsFull,revision,refresh,fullRetryKey])
+ },[wantsFull,revision,refresh,fullRetryKey,fullRefresh])
+ const revalidateOlderHistory=useEffectEvent((foreground=false)=>{
+  // A recent-page 304 says nothing about the older records already visible.
+  if(historyOpen && wantsFull && fullTasksRef.current &&
+    (foreground || Date.now() - lastFullRead.current >= 12_000)) setFullRefresh(value=>value+1)
+ })
  const clockActive=tasks.some(job=>job.status==='running'&&!!job.requestStartedAt||job.status==='queued'&&(!!job.nextRetryAt||!!job.retryCount||Date.parse(job.providerCooldownUntil||'')>now))
  useEffect(()=>{if(!clockActive)return;const timer=setInterval(()=>tickClock(n=>n+1),1000);return()=>clearInterval(timer)},[clockActive])
  const awaitingConfirmation=pendingSubmission||!!pendingRetryId||pendingQueryIds.length>0
@@ -324,6 +335,7 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
      setServerHasMore(nextHasMore)
      setServerTotal(typeof data.total==='number'?data.total:(!nextHasMore?data.tasks.length:undefined))
      if(!nextHasMore){
+      fullEtag.current=undefined
       fullTasksRef.current=null
       setFullTasks(null)
      }
@@ -340,15 +352,15 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
     if(!controller.signal.aborted&&!document.hidden){
      const active=awaitingConfirmation||recentTasksRef.current.some(job=>!job.deletedAt&&(isActive(job.status)||job.workSavePending))
      const interval=failures ? Math.min(30_000,2000*2**(failures-1)) : active ? 2_000 : 12_000
-     timer=setTimeout(read,interval)
+     timer=setTimeout(()=>{revalidateOlderHistory();void read()},interval)
     }
    }
   }
   const onVisible=()=>{
    if(document.hidden){clearTimeout(timer);current?.abort()}
-   else void read()
+   else {revalidateOlderHistory(true);void read()}
   }
-  const onOnline=()=>{void read()}
+  const onOnline=()=>{revalidateOlderHistory(true);void read()}
   void read()
   document.addEventListener('visibilitychange',onVisible)
   window.addEventListener('online',onOnline)

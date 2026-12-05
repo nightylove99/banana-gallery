@@ -28,11 +28,11 @@ Archive delivery runs after the generated work is saved and does not change the 
 | --- | --- |
 | `GET /health` | `{status, version, authMode}`. |
 | `GET /models` | `{defaultModel, defaultSettings?, models}`; each model entry includes availability and accepted parameters. |
-| `GET /works`, `GET /recipes` | Both list the unified gallery as `{items, total, nextCursor}`. All entries have a stable `workCode`, including old recipes; existing work codes never change. Search text or a code with `q`; filter dates with `from` / `to` (`YYYY-MM-DD`), paginate with `limit` (1–200, default 60) and `cursor`. Newest first by default. Use `fields=full` for complete prompts or explicitly pass `assetType=work\|recipe` to filter by legacy classification. |
+| `GET /works`, `GET /recipes` | Both list the unified gallery as `{items, total, nextCursor}`. All entries have a stable `workCode`, including old recipes; existing work codes never change. Search text or a code with `q`; filter dates with `from` / `to` (`YYYY-MM-DD`). The HTTP endpoints return up to 60 entries if `limit` is omitted; an explicit integer `limit` of 1–200 (including 200) is accepted. Pass `nextCursor` as `cursor` for the next page. Newest first by default. Use `fields=full` for complete prompts or explicitly pass `assetType=work\|recipe` to filter by legacy classification. |
 | `GET /works/:code/context` | Any active gallery entry: `id`, `workCode`, protected `imageUrl`, and its **current** `prompt`, `notes` and ordered `references` (with per-reference notes). The original submitted prompt, parameters and reference filenames/notes are separately frozen in `generationTask.input`; `generationTask` is `null` when unavailable or ambiguous. URL-encode the leading `#`, e.g. `%23ABC123`. |
 | `POST /recipes` | Legacy route name. JSON `{workId, title?, tags?, sourceType?}` copies any active entry into a new gallery entry. Multipart `image` and `prompt`, with optional `title`, JSON-array string `tags`, and `sourceType`, upload directly. Returns the new `id`, `workCode`, prompt and tags. Works with an authorized session or Agent token. |
 | `POST /references/upload` | Multipart files under the repeated field `references` (up to 16 JPG/PNG/WebP/GIF/AVIF files). Returns `{filenames}` in upload order. The total multipart request is limited to 101 MiB. To recover a lost response, repeat the same upload with its original `Idempotency-Key` header (1–128 printable ASCII characters, no spaces); a successful receipt survives service restart for up to two hours. Use the returned names in a task before the upload lease expires. |
-| `POST /tasks` | JSON `{key, provider, model, prompt, referenceFilenames?, referenceNotes?, aspectRatio?, imageSize?, quality?, sourceAssetId?, sourceTaskId?}`. Returns `202` with the task and its frozen `input`. Same key and input return the existing task; changed input under the same key returns `409`. |
+| `POST /tasks` | JSON `{key, provider, model, prompt, referenceFilenames?, referenceNotes?, aspectRatio?, imageSize?, quality?, sourceAssetId?, sourceTaskId?}`. Returns `202` with the task and its frozen `input`. Same key and input return the existing task, even if its model is no longer in the catalogue; changed input under the same key returns `409`. |
 | `GET /tasks` | Compact page `{items, total, nextCursor}`. Filters: repeated `status`, `provider`, `from` (inclusive) / `to` (exclusive) as RFC3339 timestamps, `limit` (1–100, default 20), and `cursor`. Keep filters unchanged when following a cursor. |
 | `GET /tasks/:id`, `GET /tasks/by-key/:key` | Detailed public task receipt. The key lookup still identifies a retained trashed task with `deleted: true`. |
 
@@ -62,6 +62,8 @@ The CLI commands `works`, `recipes`, and `inspire` now search the same gallery. 
 
 The web owner's session can copy via `POST /api/images/:id/copy`, download a dated JPEG bearing the entry's code via `GET /api/images/:id/download`, and organize historical duplicates via `GET /api/gallery/duplicate-pairs` and `POST /api/gallery/duplicate-pairs/merge`. Merging accepts `{keepId, mergeIds, expectedVersions?, onlyIdentical?}`, unions tags, collection membership and flags, and moves copies to trash without deleting their files. These management endpoints do not grant Agent tokens additional access.
 
+While `workSavePending` is true, generation has completed but the gallery entry is not finalized. A simultaneous `workSaveError` describes the last save attempt, not a terminal failure. Both single-task and batch CLI `wait` keep polling within their timeout.
+
 The CLI's `inspect` and `wait` downloads never replace an existing local file. If a filename is already taken, the CLI adds `-1`, `-2`, and so on before the extension. Read the actual saved path from `imagePath` or `references[].path` rather than reconstructing it from the asset URL.
 
 ## Errors and retries
@@ -78,6 +80,8 @@ Error bodies are `{error, code?}`. Use HTTP status and `code`, not the human-rea
 | `500` / `503` | Write not confirmed, internal error, or service/channel temporarily unavailable. |
 
 After a timeout or missing submission receipt, check `GET /tasks/by-key/:key` first. If a retry is needed, reuse the same key and exact input. Never create a new key to work around an uncertain result.
+
+If a batch submission was rejected with HTTP `401`, correct `BANANA_GALLERY_TOKEN` and run `batch --resume` on the original state file. The CLI keeps the original keys and skips items with confirmed task IDs.
 
 An entry-point `429` rejects that submission before enqueueing; honor `Retry-After` or wait for a queue slot, then reuse the same key and exact input. An upstream `429` or `503` after acceptance can retry automatically up to four times; other transient service or network failures can retry a fresh generation up to twice. If an original upstream result can be retrieved, subsequent attempts only query that result. Hard quota, authentication, invalid input and content blocks do not auto-retry. The web UI can try a waiting task early; Agent tokens cannot bypass cooldowns.
 

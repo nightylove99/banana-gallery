@@ -19,10 +19,16 @@ export function PersonalPreferencesPanel({ modelRevision }: { modelRevision: num
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [retry, setRetry] = useState(0)
+  const [openedVersion, setOpenedVersion] = useState<number | null>(null)
 
   useEffect(() => {
     let active = true
-    fetchGenerationModels().then(catalog => {
+    setOpenedVersion(null)
+    // Read the version before the catalog so a concurrent save between
+    // requests can never approve writing over a newer preference snapshot.
+    fetchPreferences().then(async ({ version }) => {
+      if (!active) return
+      const catalog = await fetchGenerationModels()
       if (!active) return
       const defaults = catalog.defaultSettings
       const key = keyFor(defaults ?? catalog.defaultModel)
@@ -32,6 +38,7 @@ export function PersonalPreferencesPanel({ modelRevision }: { modelRevision: num
       setAspect(defaults?.aspectRatio ?? model?.defaultAspectRatio ?? '1:1')
       setSize(defaults?.imageSize ?? preferredSize(model))
       setQuality(defaults?.quality ?? 'high')
+      setOpenedVersion(version)
       setError('')
     }).catch(error => { if (active) setError(error instanceof Error ? error.message : '读取默认设置失败') })
     return () => { active = false }
@@ -47,17 +54,17 @@ export function PersonalPreferencesPanel({ modelRevision }: { modelRevision: num
   }
 
   async function save() {
-    if (!selected) return
+    if (!selected?.available || openedVersion === null) return
     setBusy(true)
     try {
-      const preferences = await fetchPreferences()
-      await preferenceRequest<PersonalPreferences>('/preferences', 'PATCH', {
-        expectedVersion: preferences.version,
+      const saved = await preferenceRequest<PersonalPreferences>('/preferences', 'PATCH', {
+        expectedVersion: openedVersion,
         defaultGeneration: {
           provider: selected.provider, model: selected.model, aspectRatio: aspect,
           ...(selected.parameterMode === 'resolution' ? { imageSize: size } : { quality }),
         },
       })
+      setOpenedVersion(saved.version)
       toast.success('默认设置已保存')
       setError('')
     } catch (error) {
@@ -71,12 +78,12 @@ export function PersonalPreferencesPanel({ modelRevision }: { modelRevision: num
     <div className="space-y-3 border-t border-zinc-800 pt-4 text-sm">
       <h3 className="font-semibold text-white">新建生图默认参数</h3>
       {error && <p role="alert" className="text-amber-300">{error} <button className="underline" onClick={() => setRetry(n => n + 1)}>重试读取</button></p>}
-      <fieldset disabled={busy || !models.length} className="min-w-0 space-y-3 disabled:opacity-60">
+      <fieldset disabled={busy || openedVersion === null || !models.length} className="min-w-0 space-y-3 disabled:opacity-60">
         <div className="grid gap-3 md:grid-cols-3">
           <label className="grid min-w-0 gap-1">默认模型
             <select className={control} value={modelKey} onChange={event => choose(event.target.value)}>
               {!selected && <option value={modelKey}>{models.length ? '原模型不可用，请重新选择' : '尚无模型'}</option>}
-              {models.map(model => <option key={keyFor(model)} value={keyFor(model)}>{model.label}{model.available ? '' : '（未配置）'}</option>)}
+              {models.map(model => <option key={keyFor(model)} value={keyFor(model)} disabled={!model.available}>{model.label}{model.available ? '' : '（未配置）'}</option>)}
             </select>
           </label>
           <label className="grid gap-1">默认比例
@@ -94,7 +101,7 @@ export function PersonalPreferencesPanel({ modelRevision }: { modelRevision: num
             </select>
           </label>}
         </div>
-        <button type="button" disabled={!selected || busy} onClick={() => void save()}
+        <button type="button" disabled={!selected?.available || busy} onClick={() => void save()}
           className="rounded-lg border border-zinc-700 px-3 py-2 disabled:opacity-50">{busy ? '保存中…' : '保存默认设置'}</button>
       </fieldset>
     </div>

@@ -94,3 +94,20 @@ it('reports a rejected delete without removing or navigating away from the item'
   expect(await screen.findByText('无法删除这张图')).toBeTruthy()
   expect(screen.getByRole('dialog', { name: '第一张 · 1 / 2' })).toBeTruthy()
 })
+
+it('shows quality and reference note differences even when resolution and references match', async () => {
+  const user = userEvent.setup()
+  const first = { ...sample('a', '第一张', '相同提示词'), referenceImages: ['guide.png'], referenceNotes: ['保持角色'] }
+  const second = { ...first, id: 'b', title: '第二张', referenceNotes: ['沿用背景'] }
+  render(<CompareModal images={[
+    { ...first, generation: { ...first.generation, aspectRatio: '2:3', quality: 'medium' } },
+    { ...second, generation: { ...second.generation, aspectRatio: '2:3', quality: 'high' } },
+  ]} onClose={vi.fn()} />)
+  await user.click(screen.getByRole('button', { name: /参数与提示词/ }))
+  expect(screen.getByLabelText('存在差异')).toBeTruthy()
+  for (const label of ['质量', '参考图备注']) {
+    expect(screen.getAllByText(label).every(node => node.classList.contains('text-amber-300'))).toBe(true)
+  }
+  expect(screen.getByText('保持角色')).toBeTruthy()
+  expect(screen.getByText('沿用背景')).toBeTruthy()
+})
