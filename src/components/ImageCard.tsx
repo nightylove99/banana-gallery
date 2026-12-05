@@ -110,8 +110,6 @@ export const ImageCard = memo(function ImageCard({
       {onSelect && selected && <div aria-hidden className="pointer-events-none absolute inset-0 bg-indigo-500/10" />}
 
       {!onSelect && <>
-        {image.workCode && <CopyWorkCodeButton code={image.workCode} showIcon={false}
-          className="absolute left-1.5 top-1.5 z-10 min-h-6 bg-[#0f1018]/75 px-1.5 text-[11px] text-zinc-200 backdrop-blur-sm hover:bg-[#0f1018] hover:text-white" />}
         <button type="button" aria-label={dockOpen ? '收起卡片操作' : '展开卡片操作'} aria-expanded={dockOpen} aria-controls={dockId}
           onClick={() => setDockOpen(open => !open)}
           className="absolute right-1.5 top-1.5 z-10 hidden h-7 w-7 items-center justify-center rounded-md bg-[#0f1018]/85 text-zinc-200 [@media(hover:none)]:flex">
@@ -131,6 +129,7 @@ export const ImageCard = memo(function ImageCard({
             className={actionStyle} onClick={() => onAddToCollection(image)}><FolderPlus size={15} /></button>}
           {onCopyImage && <button type="button" aria-label="复制为新条目" title="复制为新条目"
             className={actionStyle} disabled={copying} onClick={() => onCopyImage(image.id)}><CopyPlus size={15} /></button>}
+          {image.workCode && <CopyWorkCodeButton code={image.workCode} iconOnly className={actionStyle} />}
           <Link to={generateFromAssetHref(image.id)} state={{ fromAssetMode: 'incoming' } satisfies GenerateFromAssetState}
             aria-label="转入生成" title="转入生成" className={actionStyle}
             onClick={event => event.stopPropagation()}><Wand size={15} /></Link>

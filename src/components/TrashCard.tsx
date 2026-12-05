@@ -91,8 +91,6 @@ export function TrashCard({ item, selecting, selected, disabled, onOpen, onSelec
         onClick={event => onOpen(event.currentTarget)}
         className="absolute inset-0 cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-300 disabled:cursor-default"
       />
-      {item.workCode && <CopyWorkCodeButton code={item.workCode} showIcon={false}
-        className="absolute left-1.5 top-1.5 z-10 min-h-6 bg-[#0f1018]/75 px-1.5 text-[11px] text-zinc-200 hover:bg-[#0f1018] hover:text-white" />}
       <div
         role="group"
         aria-label="卡片操作"
@@ -107,6 +105,7 @@ export function TrashCard({ item, selecting, selected, disabled, onOpen, onSelec
           </button>
           <span aria-hidden="true" className="h-4 w-px bg-white/15" />
         </>}
+        {item.workCode && <CopyWorkCodeButton code={item.workCode} iconOnly className={actionStyle} />}
         <button
           type="button"
           aria-label={purgeLabel}
