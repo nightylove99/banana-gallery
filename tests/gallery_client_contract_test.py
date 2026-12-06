@@ -101,6 +101,7 @@ class GalleryClientContractTest(unittest.TestCase):
         self.assertTrue(cli("models", "--provider", "google", "--available-only")["models"])
         job = cli("generate", "--key", "original", "--prompt", "original prompt",
                   "--provider", "google", "--model", "gemini-nano-banana-2.1",
+                  "--aspect-ratio", "8:1",
                   "--reference", ref, "--reference-notes-file", "-", stdin='["palette"]')
         work = cli("wait", job["id"], "--timeout", "15")
         work_path = Path(work["imagePath"])
@@ -108,24 +109,36 @@ class GalleryClientContractTest(unittest.TestCase):
         self.assertTrue(work_path.parent.name.startswith("banana-gallery-"))
         self.assertEqual(cli("generate", "--key", "original", "--prompt", "original prompt",
                              "--provider", "google", "--model", "gemini-nano-banana-2.1",
+                             "--aspect-ratio", "8:1",
                              "--reference", ref, "--reference-notes-file", "-",
                              stdin='["palette"]')["id"], job["id"])
         context = cli("inspect", work["workCode"])
+        self.assertEqual(context["generationTask"]["input"]["aspectRatio"], "8:1")
         self.assertEqual(context["generationTask"]["input"]["referenceNotes"], ["palette"])
         self.assertTrue(Path(context["references"][0]["path"]).is_file())
         replaced = cli("iterate", "--from", work["workCode"], "--key", "replace", "--reference", ref)
         replaced_work = cli("wait", replaced["id"], "--timeout", "15", "--no-download")
         self.assertNotIn("imagePath", replaced_work)
+        replaced_input = cli("inspect", replaced_work["workCode"], "--no-download")["generationTask"]["input"]
+        self.assertEqual(replaced_input["aspectRatio"], "8:1")
         appended = cli("iterate", "--from", replaced_work["workCode"], "--key", "append",
                        "--append-reference", ref, "--prompt", "updated prompt",
+                       "--aspect-ratio", "4:1",
                        "--reference-notes-file", "-", stdin='["first", "second"]')
         appended_work = cli("wait", appended["id"], "--timeout", "15", "--no-download")
         frozen = cli("inspect", appended_work["workCode"], "--no-download")["generationTask"]["input"]
         self.assertEqual(frozen["sourceTaskId"], replaced["id"])
+        self.assertEqual(frozen["aspectRatio"], "4:1")
         self.assertEqual(frozen["referenceNotes"], ["first", "second"])
         state = root / "batch.json"
-        manifest = {"schemaVersion": 1, "defaults": {"provider": "google", "model": "gemini-nano-banana-2.1"},
-                    "matrix": {"prompts": ["batch first", "batch second"], "referenceGroups": [[ref.name], []]}}
+        manifest = {
+            "schemaVersion": 1,
+            "defaults": {"provider": "google", "model": "gemini-nano-banana-2.1", "aspectRatio": "1:8"},
+            "matrix": {
+                "prompts": ["batch first", {"prompt": "batch second", "aspectRatio": "1:4"}],
+                "referenceGroups": [[ref.name], []],
+            },
+        }
         result = cli("batch", "--manifest", "-", "--base-dir", root, "--state", state,
                      stdin=json.dumps(manifest))
         self.assertEqual(result["total"], 4)
@@ -134,6 +147,11 @@ class GalleryClientContractTest(unittest.TestCase):
         summary = cli("wait", "--batch", state, "--timeout", "15")
         self.assertEqual(summary["completed"], 4)
         self.assertTrue(all(Path(item["imagePath"]).is_file() for item in summary["items"]))
+        batch_ratios = [
+            cli("inspect", item["workCode"], "--no-download")["generationTask"]["input"]["aspectRatio"]
+            for item in summary["items"]
+        ]
+        self.assertEqual(batch_ratios, ["1:8", "1:8", "1:4", "1:4"])
         works = cli("works", "--limit", "20")["items"]
         self.assertEqual(works[-1]["workCode"], address["oldCode"])
         self.assertTrue(works[-1]["pinned"])

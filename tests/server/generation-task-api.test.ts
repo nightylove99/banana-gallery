@@ -819,6 +819,98 @@ it('does not advertise or accept demo tasks when disabled', async () => {
  }
 })
 
+it.each([undefined, 'gemini-3.1-flash-image'])('projects consistent provider, web and v1 capabilities (configured Google model: %s)', async (configuredModel) => {
+ const fx = fixture({ generateImage: async () => { throw new Error('must not generate') } }, {
+  imageGenerationProviderModels: { google: configuredModel },
+ })
+ const api = request(fx.app)
+ const { body: web } = await api.get('/api/generation/models').expect(200)
+ const { body: v1 } = await api.get('/api/v1/models').expect(200)
+ const { body: directory } = await api.get('/api/generation/providers').expect(200)
+ expect(v1).toEqual(web)
+ const googleModels = web.models.filter((model: { provider: string }) => model.provider === 'google')
+ expect(googleModels).toHaveLength(1)
+ const [google] = googleModels
+ expect(google).toMatchObject({
+  model: 'gemini-nano-banana-2.1',
+  supportedAspectRatios: ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1'],
+  supportedResolutions: ['1K', '2K', '4K'],
+ })
+ for (const provider of directory.providers) {
+  expect(web.models).toContainEqual(expect.objectContaining({
+   provider: provider.id, model: provider.model,
+   supportedAspectRatios: provider.supportedAspectRatios, supportedResolutions: provider.supportedResolutions,
+  }))
+ }
+})
+
+it('does not advertise or accept extreme ratios for another configured Google model', async () => {
+ const model = 'fixture-alternate-image-model'
+ const fx = fixture({ generateImage: async () => { throw new Error('must not generate') } }, {
+  imageGenerationProviderModels: { google: model },
+ })
+ const api = request(fx.app)
+ const standard = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9']
+ for (const route of ['/api/generation/models', '/api/v1/models']) {
+  const { body } = await api.get(route).expect(200)
+  expect(body.models).toContainEqual(expect.objectContaining({ model, supportedAspectRatios: standard }))
+ }
+ const { body } = await api.get('/api/generation/providers').expect(200)
+ expect(body.providers).toContainEqual(expect.objectContaining({ id: 'google', model, supportedAspectRatios: standard }))
+ await api.post('/api/v1/tasks').send({ ...input, model, key: 'alternate', aspectRatio: '1:8' })
+  .expect(400, { error: '当前模型不支持该比例' })
+})
+
+it('validates extreme ratios and low resolutions identically for new web and v1 tasks', async () => {
+ const generation = vi.fn(async () => ({ buffer: recoveredPng, mimeType: 'image/png' }))
+ const fx = fixture({ generateImage: generation })
+ const api = request(fx.app)
+ for (const [index, endpoint] of ['/api/generation-tasks', '/api/v1/tasks'].entries()) {
+  for (const definition of IMAGE_GENERATION_MODEL_DEFINITIONS.filter(model => model.provider !== 'google')) {
+   await api.post(endpoint).send({
+    key: `unsupported-${index}-${definition.provider}`, prompt: 'Invalid extreme ratio',
+    provider: definition.provider, model: definition.model, aspectRatio: '8:1',
+   }).expect(400, { error: '当前模型不支持该比例' })
+  }
+  for (const [sizeIndex, imageSize] of ['0.5K', '512px'].entries()) {
+   await api.post(endpoint).send({ ...input, key: `unsupported-${index}-size-${sizeIndex}`, aspectRatio: '8:1', imageSize })
+    .expect(400, { error: '当前模型不支持该分辨率' })
+  }
+ }
+ const body = { ...input, key: 'extreme-ratio', aspectRatio: '8:1', imageSize: '4K', referenceFilenames: [] }
+ const submitted = await api.post('/api/v1/tasks').send(body).expect(202)
+ expect(submitted.body.input).toMatchObject({ aspectRatio: '8:1', imageSize: '4K' })
+ await api.post('/api/generation-tasks').send(body).expect(202)
+  .expect(({ body }) => expect(body.id).toBe(submitted.body.id))
+ await vi.waitFor(async () => {
+  const detail = await api.get(`/api/v1/tasks/${submitted.body.id}`).expect(200)
+  expect(detail.body).toMatchObject({ input: { aspectRatio: '8:1', imageSize: '4K' }, result: { width: 1, height: 1 } })
+ })
+ expect(generation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ aspectRatio: '8:1', imageSize: '4K' }))
+})
+
+it('saves and restores an extreme Google default from an old Poe preference without accepting invalid defaults', async () => {
+ const fx = fixture({ generateImage: async () => { throw new Error('must not generate') } })
+ const api = request(fx.app)
+ const defaultGeneration = { provider: 'google', model: 'gemini-nano-banana-2.1', aspectRatio: '1:8', imageSize: '1K' }
+ await api.patch('/api/preferences').send({
+  expectedVersion: 0, defaultGeneration: { ...defaultGeneration, provider: 'poe', model: 'nano-banana-2.1' },
+ }).expect(200).expect(({ body }) => expect(body.defaultGeneration).toEqual(defaultGeneration))
+ await api.patch('/api/preferences').send({ expectedVersion: 1, defaultGeneration: { ...defaultGeneration, imageSize: '0.5K' } })
+  .expect(400, { error: '当前模型不支持该分辨率' })
+ await api.patch('/api/preferences').send({
+  expectedVersion: 1, defaultGeneration: { ...defaultGeneration, provider: 'demo', model: 'banana-demo-v1' },
+ }).expect(400, { error: '当前模型不支持该比例' })
+ await fx.restart()
+ const restarted = request(fx.app)
+ await restarted.get('/api/preferences').expect(200)
+  .expect(({ body }) => expect(body.defaultGeneration).toEqual(defaultGeneration))
+ for (const route of ['/api/generation/models', '/api/v1/models']) {
+  await restarted.get(route).expect(200)
+   .expect(({ body }) => expect(body.defaultSettings).toEqual(defaultGeneration))
+ }
+})
+
 it('routes the configured OpenAI-compatible model from discovery to a completed task', async () => {
  const model = 'vendor/custom-image'
  const env = loadAppEnv({

@@ -8,6 +8,7 @@ import {
   formatImageGenerationSource,
   formatImageGenerationProvider,
   imageGenerationModelKey,
+  normalizeGenerationDefaults,
   normalizeGenerationPreferences,
 } from '../src/lib/image-generation-providers.ts'
 
@@ -138,6 +139,31 @@ test('模型键和历史来源文案保持稳定', () => {
     formatImageGenerationSource('retired-provider', 'archived-model'),
     '已下线渠道 · archived-model',
   )
+})
+
+test('只有 Google Nano Banana 2.1 声明超宽与超长比例，不增加低分辨率', () => {
+  const extremeRatios = ['1:4', '4:1', '1:8', '8:1']
+  const google = findImageGenerationModelDefinition('google', 'gemini-nano-banana-2.1')
+  assert.ok(google)
+  assert.deepEqual(google.supportedAspectRatios, [
+    '1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', ...extremeRatios,
+  ])
+  assert.deepEqual(google.supportedResolutions, ['1K', '2K', '4K'])
+  for (const definition of IMAGE_GENERATION_MODEL_DEFINITIONS) {
+    const provider = IMAGE_GENERATION_PROVIDER_DEFINITIONS[definition.provider]
+    assert.deepEqual(provider.supportedAspectRatios, definition.supportedAspectRatios)
+    if (definition !== google) {
+      assert.ok(extremeRatios.every(ratio => !definition.supportedAspectRatios.includes(ratio)), definition.provider)
+    }
+  }
+})
+
+test('旧渠道回退到 Google 时保留合法的极端比例', () => {
+  for (const aspectRatio of ['1:4', '4:1', '1:8', '8:1']) {
+    assert.deepEqual(normalizeGenerationDefaults({ provider: 'poe', model: 'nano-banana-2.1', aspectRatio, imageSize: '4K' }), {
+      provider: 'google', model: 'gemini-nano-banana-2.1', aspectRatio, imageSize: '4K',
+    })
+  }
 })
 
 test('弃用的 Google Nano Banana 2 会被迁移到 2.1，且不丢分辨率与收藏', () => {

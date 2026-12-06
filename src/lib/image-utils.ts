@@ -1,4 +1,4 @@
-// 图库用于匹配图片尺寸的常见宽高比
+// 用于匹配图片尺寸的宽高比；不代表各生图模型的能力。
 export const SUPPORTED_ASPECT_RATIOS = [
   { label: '1:1', w: 1, h: 1 },
   { label: '2:3', w: 2, h: 3 },
@@ -10,6 +10,10 @@ export const SUPPORTED_ASPECT_RATIOS = [
   { label: '9:16', w: 9, h: 16 },
   { label: '16:9', w: 16, h: 9 },
   { label: '21:9', w: 21, h: 9 },
+  { label: '1:4', w: 1, h: 4 },
+  { label: '4:1', w: 4, h: 1 },
+  { label: '1:8', w: 1, h: 8 },
+  { label: '8:1', w: 8, h: 1 },
 ] as const
 
 export type AspectRatioLabel = (typeof SUPPORTED_ASPECT_RATIOS)[number]['label']
@@ -18,7 +22,7 @@ export const SUPPORTED_RESOLUTIONS = ['1K', '1.5K', '2K', '3K', '4K'] as const
 export type Resolution = (typeof SUPPORTED_RESOLUTIONS)[number]
 
 /**
- * 根据实际像素宽高，匹配最接近的 Gemini 支持宽高比。
+ * 根据实际像素宽高，匹配最接近的候选宽高比。
  * 使用比值差的对数距离比较，对极端比例更鲁棒。
  */
 export function matchAspectRatio(width: number, height: number): AspectRatioLabel {

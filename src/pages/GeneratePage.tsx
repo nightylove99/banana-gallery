@@ -1,4 +1,5 @@
 import { formatImageGenerationSource } from '@/lib/image-generation-providers'
+import { AspectRatioOptions } from '@/components/AspectRatioOptions'
 import { CopyWorkCodeButton } from '@/components/CopyWorkCodeButton'
 import { RetryableImage } from '@/components/RetryableImage'
 import { DetailModal } from '@/components/DetailModal'
@@ -22,6 +23,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  type ReactNode,
 } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useSession } from '@/auth/useSession'
@@ -56,6 +58,7 @@ import {
   defaultModelForProvider,
   isImageGenerationProviderName,
   generationAspectRatios,
+  isGoogleExtendedAspectRatio,
   resolveLocalQwenOutputSize,
   imageGenerationModelKey,
   normalizeImageGenerationModelKey,
@@ -380,6 +383,8 @@ export default function GeneratePage() {
   },[selectedModel.provider,imageSize,aspectRatio,firstReferenceGeometry,firstReferenceUrl])
 
   useEffect(() => {
+    // The placeholder model list must not rewrite draft settings before the catalog arrives.
+    if (modelStatus !== 'ready') return
     if (
       selectedModel.parameterMode === 'resolution' &&
       !selectedModel.supportedResolutions.includes(imageSize)
@@ -392,10 +397,7 @@ export default function GeneratePage() {
     }
     if (!supportedAspectRatios.includes(aspectRatio)) {
       setAspectRatio(
-        aspectRatioForModel(
-          { ...selectedModel, supportedAspectRatios: [...supportedAspectRatios], defaultAspectRatio: supportedAspectRatios[0] },
-          preferredAspectRatioRef.current,
-        ),
+        aspectRatioForModel(selectedModel, preferredAspectRatioRef.current, supportedAspectRatios),
       )
     }
     if (
@@ -404,7 +406,7 @@ export default function GeneratePage() {
     ) {
       setQuality('high')
     }
-  }, [aspectRatio, imageSize, quality, selectedModel, supportedAspectRatios])
+  }, [aspectRatio, imageSize, modelStatus, quality, selectedModel, supportedAspectRatios])
 
   // 提示词框在绘制前只测量一次，并保留主内容区的滚动位置。
   const updatePromptHeight = useCallback(() => {
@@ -1323,12 +1325,18 @@ export default function GeneratePage() {
                     )
                     if (nextModel) {
                       if (nextModel.defaultResolution) setImageSize(nextModel.defaultResolution)
-                      setAspectRatio(
-                        aspectRatioForModel(
-                          nextModel,
-                          preferredAspectRatioRef.current,
-                        ),
-                      )
+                      const ratios = generationAspectRatios(nextModel, refs.length)
+                      const wasExtreme = isGoogleExtendedAspectRatio(aspectRatio)
+                      // Preserve an extreme ratio from default preferences as well as a user selection.
+                      if (wasExtreme) preferredAspectRatioRef.current = aspectRatio
+                      const preferredRatio = aspectRatioForModel(nextModel, preferredAspectRatioRef.current)
+                      const nextRatio = ratios.includes(preferredRatio)
+                        ? preferredRatio
+                        : aspectRatioForModel(nextModel, null, ratios)
+                      setAspectRatio(nextRatio)
+                      if (wasExtreme && !ratios.includes(aspectRatio)) {
+                        toast.info(`当前模型不支持 ${aspectRatio}，已切换为 ${nextRatio === 'source' ? '跟随第一张参考图' : nextRatio === 'auto' ? '自动' : nextRatio}`)
+                      }
                     }
                   }}
                   options={modelStatus !== 'ready'
@@ -1346,11 +1354,9 @@ export default function GeneratePage() {
                     preferredAspectRatioRef.current = value
                     setAspectRatio(value)
                   }}
-                  options={supportedAspectRatios.map((value) => ({
-                    value,
-                    label: value === 'source' ? '跟随第一张参考图' : value === 'auto' ? '自动' : value,
-                  }))}
-                />
+                >
+                  <AspectRatioOptions ratios={supportedAspectRatios} />
+                </SelectField>
                 {selectedModel.parameterMode === 'resolution' ? (
                   <SelectField
                     label="分辨率"
@@ -1844,11 +1850,13 @@ function SelectField({
   value,
   onChange,
   options,
+  children,
 }: {
   label: string
   value: string
   onChange: (v: string) => void
-  options: { value: string; label: string; disabled?: boolean }[]
+  options?: { value: string; label: string; disabled?: boolean }[]
+  children?: ReactNode
 }) {
   return (
     <div className="space-y-1">
@@ -1862,7 +1870,7 @@ function SelectField({
           'outline-none focus:border-zinc-500 appearance-none cursor-pointer',
         )}
       >
-        {options.map((o) => (
+        {children ?? options?.map((o) => (
           <option key={o.value} value={o.value} disabled={o.disabled}>
             {o.label}
           </option>
@@ -1898,21 +1906,16 @@ function entryRejection(error: unknown): ActionErrorBanner | undefined {
   }
 }
 
-function defaultAspectRatioForModel(
-  model: Pick<GenerationModelStatus, 'defaultAspectRatio' | 'supportedAspectRatios'>,
-): string {
-  return model.defaultAspectRatio ?? model.supportedAspectRatios[0] ?? '1:1'
-}
-
 function aspectRatioForModel(
   model: Pick<GenerationModelStatus, 'defaultAspectRatio' | 'supportedAspectRatios'>,
   preferredAspectRatio: string | null,
+  supportedAspectRatios: readonly string[] = model.supportedAspectRatios,
 ): string {
-  if (
-    preferredAspectRatio &&
-    model.supportedAspectRatios.includes(preferredAspectRatio)
-  ) {
+  if (preferredAspectRatio && supportedAspectRatios.includes(preferredAspectRatio)) {
     return preferredAspectRatio
   }
-  return defaultAspectRatioForModel(model)
+  if (model.defaultAspectRatio && supportedAspectRatios.includes(model.defaultAspectRatio)) {
+    return model.defaultAspectRatio
+  }
+  return supportedAspectRatios[0] ?? '1:1'
 }

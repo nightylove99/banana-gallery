@@ -179,6 +179,39 @@ it('shows read-only archive counts and sends a parameterless retry', async () =>
   } finally { vi.unstubAllGlobals() }
 })
 
+it('groups the supported extreme ratios in the default preference picker', async () => {
+  const { PersonalPreferencesPanel } = await import('../../src/components/PersonalPreferencesPanel')
+  const google = {
+    provider: 'google', model: 'gemini-nano-banana-2.1', label: 'Google', available: true,
+    parameterMode: 'resolution', supportedQualities: [], supportedAspectRatios: ['1:1', '1:4', '4:1', '1:8', '8:1'],
+    supportedResolutions: ['1K', '2K', '4K'],
+  }
+  const seedream = {
+    ...google, provider: 'seedream', model: 'doubao-seedream-5-5-261028', label: 'Seedream',
+    supportedAspectRatios: ['1:1', '16:9'],
+  }
+  vi.stubGlobal('fetch', async (url: string) => url === '/api/generation/models' ? Response.json({
+    defaultModel: google, models: [google, seedream],
+    defaultSettings: { provider: google.provider, model: google.model, aspectRatio: '1:8', imageSize: '2K' },
+  }) : Response.json({ version: 1, favoriteModels: [] }))
+  try {
+    render(<PersonalPreferencesPanel modelRevision={0} />)
+    await screen.findByRole('option', { name: 'Google' })
+    const ratio = screen.getByLabelText<HTMLSelectElement>('默认比例')
+    expect(ratio.value).toBe('1:8')
+    expect([...ratio.querySelectorAll('optgroup')].map(group => ({
+      label: group.label, ratios: [...group.querySelectorAll('option')].map(option => option.value),
+    }))).toEqual([
+      { label: '常用比例', ratios: ['1:1'] },
+      { label: '超宽与超长', ratios: ['1:4', '4:1', '1:8', '8:1'] },
+    ])
+
+    await userEvent.selectOptions(screen.getByLabelText('默认模型'), 'seedream:doubao-seedream-5-5-261028')
+    expect(ratio.querySelector('optgroup')).toBeNull()
+    expect([...ratio.options].map(option => option.value)).toEqual(['1:1', '16:9'])
+  } finally { vi.unstubAllGlobals() }
+})
+
 it('saves the version read when the default settings form was opened, not the latest server version', async () => {
   const { PersonalPreferencesPanel } = await import('../../src/components/PersonalPreferencesPanel')
   let version = 3

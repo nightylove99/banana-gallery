@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { fetchGenerationModels } from '@/api'
+import { AspectRatioOptions } from '@/components/AspectRatioOptions'
 import { fetchPreferences, preferenceRequest } from '@/lib/preferences'
 import { imageGenerationModelKey } from '@/lib/image-generation-providers'
 import type { GenerationModelStatus, PersonalPreferences } from '@/types'
@@ -88,7 +89,7 @@ export function PersonalPreferencesPanel({ modelRevision }: { modelRevision: num
           </label>
           <label className="grid gap-1">默认比例
             <select className={control} value={aspect} onChange={event => setAspect(event.target.value)}>
-              {selected?.supportedAspectRatios.map(value => <option key={value}>{value}</option>)}
+              {selected && <AspectRatioOptions ratios={selected.supportedAspectRatios} />}
             </select>
           </label>
           {selected?.parameterMode === 'resolution' ? <label className="grid gap-1">默认分辨率

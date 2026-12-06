@@ -119,6 +119,7 @@ it('restores an existing Flash 1.5K draft as 5.5 at 1K with its reference', asyn
 
 it.each([
   [{ selectedModelKey: 'poe:nano-banana-2' }, '3:2', '3:2'],
+  [{ selectedModelKey: 'poe:nano-banana-2' }, '8:1', '8:1'],
   [{ selectedModelKey: 'poe:gpt-image-2.6-sunburst' }, 'auto', '1:1'],
   [{ provider: 'poe', model: 'gpt-image-2' }, 'auto', '1:1'],
 ])('restores a legacy Poe draft (%j) on Google with a supported ratio', async (modelFields, aspectRatio, expectedRatio) => {
@@ -142,6 +143,41 @@ it.each([
     expect(view.container.querySelector('img[src*="old.png"]')).not.toBeNull()
   })
   expect(window.localStorage.getItem(`banana-generation-drafts:v1:${scope}`)).toBeNull()
+})
+
+it.each([
+  ['google', 'gemini-nano-banana-2.1', ['1:1', '8:1'], '8:1'],
+  ['seedream', 'doubao-seedream-5-5-261028', ['1:1'], '1:1'],
+] as const)('preserves a restored extreme ratio until the %s model catalog arrives', async (provider, model, supportedAspectRatios, resolvedRatio) => {
+  mockSession()(`slow-models-${provider}`)
+  const sessionFetch = globalThis.fetch
+  let resolveModels!: (response: Response) => void
+  const pendingModels = new Promise<Response>(resolve => { resolveModels = resolve })
+  vi.stubGlobal('fetch', (url: string) => url === '/api/generation/models' ? pendingModels : sessionFetch(url))
+
+  const scope = JSON.stringify(['owner', `slow-models-${provider}`])
+  await saveGenerationDraft(scope, {
+    id: 'wide', updatedAt: '2026-09-11', prompt: '超宽画幅草稿', selectedModelKey: `${provider}:${model}`,
+    aspectRatio: '8:1', imageSize: '2K', quality: 'high', refs: [],
+  })
+  mount()
+  const prompt = screen.getByLabelText<HTMLTextAreaElement>('提示词')
+  await waitFor(() => expect(prompt.value).toBe('超宽画幅草稿'))
+  expect(screen.getByText('正在获取模型状态…')).toBeTruthy()
+
+  const user = userEvent.setup()
+  await user.type(prompt, '，继续编辑')
+  await waitFor(async () => expect(await loadGenerationDraft(scope, 'wide')).toMatchObject({
+    prompt: '超宽画幅草稿，继续编辑', aspectRatio: '8:1',
+  }))
+  await act(async () => resolveModels(Response.json({
+    defaultModel: { provider, model },
+    models: [{
+      provider, model, label: 'Slow catalog model', available: true, parameterMode: 'resolution',
+      supportedAspectRatios, supportedResolutions: ['1K', '2K'], supportedQualities: [],
+    }],
+  })))
+  expect(screen.getByLabelText<HTMLSelectElement>('宽高比').value).toBe(resolvedRatio)
 })
 
 it('lets users reopen the previous draft after creating a new one', async () => {

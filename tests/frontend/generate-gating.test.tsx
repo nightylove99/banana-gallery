@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { toast } from 'sonner'
 import type { GenerationFailure } from '../../src/types'
 
 const generateImageMock = vi.fn()
@@ -24,7 +25,7 @@ const fetchGenerationModelsMock = vi.fn(async () => ({
       maxReferenceImages: 14,
       supportedResolutions: ['1K', '2K', '4K'],
       supportedQualities: [],
-      supportedAspectRatios: ['1:1', '16:9'],
+      supportedAspectRatios: ['1:1', '16:9', '1:4', '4:1', '1:8', '8:1'],
     },
     {
       provider: 'seedream' as const,
@@ -35,7 +36,8 @@ const fetchGenerationModelsMock = vi.fn(async () => ({
       maxReferenceImages: 10,
       supportedResolutions: ['1K', '2K'],
       supportedQualities: [],
-      supportedAspectRatios: ['1:1', '16:9'],
+      defaultAspectRatio: '1:1',
+      supportedAspectRatios: ['16:9', '1:1'],
     },
   ],
 }))
@@ -76,6 +78,7 @@ vi.mock('@/lib/generation-tasks', async (importOriginal) => {
 })
 vi.mock('sonner', () => ({
   toast: {
+    info: vi.fn(),
     success: vi.fn(),
     error: vi.fn(),
   },
@@ -130,6 +133,7 @@ afterEach(() => {
   saveGeneratedToGalleryMock.mockReset()
   uploadGenerateRefsMock.mockClear()
   fetchGenerationModelsMock.mockClear()
+  vi.mocked(toast.info).mockClear()
 })
 
 async function renderPage(withSources = false) {
@@ -147,6 +151,52 @@ async function renderPage(withSources = false) {
   await waitFor(() => expect(textarea).toHaveProperty('readOnly', false))
   return { user, textarea }
 }
+
+it('groups only the ratios actually supported by the selected generation model', async () => {
+  const { user } = await renderPage()
+  const model = screen.getByLabelText('模型')
+  const ratio = screen.getByLabelText<HTMLSelectElement>('宽高比')
+  expect(ratio.querySelector('optgroup')).toBeNull()
+  await user.selectOptions(model, 'google:gemini-nano-banana-2.1')
+
+  const common = within(ratio).getByRole('group', { name: '常用比例' })
+  expect(within(common).getAllByRole<HTMLOptionElement>('option').map(option => option.value)).toEqual(['1:1', '16:9'])
+  const extreme = within(ratio).getByRole('group', { name: '超宽与超长' })
+  expect(within(extreme).getAllByRole<HTMLOptionElement>('option').map(option => option.value)).toEqual(['1:4', '4:1', '1:8', '8:1'])
+
+  await user.selectOptions(model, 'seedream:doubao-seedream-5-5-261028')
+  expect(ratio.querySelector('optgroup')).toBeNull()
+  expect([...ratio.options].map(option => option.value)).toEqual(['16:9', '1:1'])
+})
+
+it('notifies once on extreme-ratio fallback and restores the previous choice when switching back', async () => {
+  const { user } = await renderPage()
+  const model = screen.getByLabelText('模型')
+  const ratio = screen.getByLabelText<HTMLSelectElement>('宽高比')
+  await user.selectOptions(model, 'google:gemini-nano-banana-2.1')
+  await user.selectOptions(ratio, '8:1')
+  await user.selectOptions(model, 'seedream:doubao-seedream-5-5-261028')
+
+  expect(ratio.value).toBe('1:1')
+  expect(toast.info).toHaveBeenCalledExactlyOnceWith('当前模型不支持 8:1，已切换为 1:1')
+
+  await user.selectOptions(model, 'google:gemini-nano-banana-2.1')
+  expect(ratio.value).toBe('8:1')
+  expect(toast.info).toHaveBeenCalledTimes(1)
+})
+
+it('does not restore the old extreme ratio after an explicit choice on the fallback model', async () => {
+  const { user } = await renderPage()
+  const model = screen.getByLabelText('模型')
+  const ratio = screen.getByLabelText<HTMLSelectElement>('宽高比')
+  await user.selectOptions(model, 'google:gemini-nano-banana-2.1')
+  await user.selectOptions(ratio, '8:1')
+  await user.selectOptions(model, 'seedream:doubao-seedream-5-5-261028')
+  await user.selectOptions(ratio, '16:9')
+  await user.selectOptions(model, 'google:gemini-nano-banana-2.1')
+
+  expect(ratio.value).toBe('16:9')
+})
 
 describe('GeneratePage 错误横幅', () => {
   it('4K 不可用时会展示 403 标题与说明', async () => {

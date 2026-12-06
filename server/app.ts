@@ -72,6 +72,7 @@ import {
   IMAGE_GENERATION_PROVIDER_DEFINITIONS,
   formatImageGenerationSource,
   defaultModelForProvider,
+  googleImageAspectRatios,
   RETIRED_GENERATION_PROVIDER_MESSAGE,
   imageGenerationModelKey,
   normalizeGenerationPreferences,
@@ -198,6 +199,7 @@ export function createApp({
     const providers = { ...injectedImageGenerationProviders }
     const availability = { ...initialAvailability }
     const models = { ...initialModels }
+    if (models.google) models.google = resolveImageGenerationModel('google', models.google)
     const modelProviders = { ...injectedImageGenerationModelProviders }
     let strategy = initialStrategy
 
@@ -605,12 +607,16 @@ export function createApp({
     res.json({
       defaultProvider: generation.defaultProvider,
       providers: Object.values(IMAGE_GENERATION_PROVIDER_DEFINITIONS).filter(definition => enableDemoProvider || definition.id !== 'demo').map(
-        (definition) => ({
-          ...definition,
-          model: generation.models[definition.id] ?? defaultModelForProvider(definition.id),
-          available: generation.availability[definition.id] ??
-            Boolean(generation.providers[definition.id]),
-        }),
+        (definition) => {
+          const model = generation.models[definition.id] ?? defaultModelForProvider(definition.id)
+          return {
+            ...definition,
+            model,
+            ...(definition.id === 'google' ? { supportedAspectRatios: googleImageAspectRatios(model) } : {}),
+            available: generation.availability[definition.id] ??
+              Boolean(generation.providers[definition.id]),
+          }
+        },
       ),
     })
   })
@@ -2427,16 +2433,17 @@ function buildGenerationModelDefinitions(
     }
 
     const providerDefinition = IMAGE_GENERATION_PROVIDER_DEFINITIONS[provider]
+    const supportedAspectRatios = provider === 'google' ? googleImageAspectRatios(model) : providerDefinition.supportedAspectRatios
     definitions.push({
       provider,
       model,
       label: formatImageGenerationSource(provider, model),
       parameterMode: 'resolution',
-      defaultAspectRatio: providerDefinition.supportedAspectRatios[0] ?? '1:1',
+      defaultAspectRatio: supportedAspectRatios[0] ?? '1:1',
       maxReferenceImages: providerDefinition.maxReferenceImages,
       supportedResolutions: providerDefinition.supportedResolutions,
       supportedQualities: [],
-      supportedAspectRatios: providerDefinition.supportedAspectRatios,
+      supportedAspectRatios,
     })
   }
 

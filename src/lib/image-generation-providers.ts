@@ -70,6 +70,17 @@ const ALL_ASPECT_RATIOS = [
   '21:9',
 ] as const
 
+export const GOOGLE_EXTENDED_ASPECT_RATIOS = ['1:4', '4:1', '1:8', '8:1'] as const
+const GOOGLE_NANO_BANANA_ASPECT_RATIOS = [...ALL_ASPECT_RATIOS, ...GOOGLE_EXTENDED_ASPECT_RATIOS] as const
+
+export function isGoogleExtendedAspectRatio(aspectRatio: string): boolean {
+  return GOOGLE_EXTENDED_ASPECT_RATIOS.some(ratio => ratio === aspectRatio)
+}
+
+export function googleImageAspectRatios(model: string): readonly string[] {
+  return model === GOOGLE_NANO_BANANA_2_1_MODEL ? GOOGLE_NANO_BANANA_ASPECT_RATIOS : ALL_ASPECT_RATIOS
+}
+
 export const OPENAI_IMAGE_DEFAULT_MODEL = 'gpt-image-1'
 export const DEMO_IMAGE_MODEL = 'banana-demo-v1'
 export const OPENAI_IMAGE_SIZE_PRESETS: Readonly<Record<string, string>> = {
@@ -128,7 +139,7 @@ export const IMAGE_GENERATION_MODEL_DEFINITIONS: readonly ImageGenerationModelDe
     maxReferenceImages: 14,
     supportedResolutions: ['1K', '2K', '4K'],
     supportedQualities: [],
-    supportedAspectRatios: ALL_ASPECT_RATIOS,
+    supportedAspectRatios: GOOGLE_NANO_BANANA_ASPECT_RATIOS,
   },
   {
     provider: 'qwen',
@@ -193,7 +204,7 @@ export const IMAGE_GENERATION_PROVIDER_DEFINITIONS: Record<
     label: 'Google Gemini',
     maxReferenceImages: 14,
     supportedResolutions: ['1K', '2K', '4K'],
-    supportedAspectRatios: ALL_ASPECT_RATIOS,
+    supportedAspectRatios: GOOGLE_NANO_BANANA_ASPECT_RATIOS,
   },
   'krea-local': { id: 'krea-local', label: '本地 Krea', maxReferenceImages: 0, supportedResolutions: ['1K', '2K'], supportedAspectRatios: Object.keys(LOCAL_QWEN_SIZE_PRESETS['1K']) },
   'qwen-local': { id: 'qwen-local', label: '本地 Qwen', maxReferenceImages: 10, supportedResolutions: ['1K', '2K'], supportedAspectRatios: Object.keys(LOCAL_QWEN_SIZE_PRESETS['1K']) },
@@ -269,7 +280,7 @@ export function normalizeGenerationDefaults(defaults: StoredGenerationDefaults):
     return {
       provider: 'google',
       model: GOOGLE_NANO_BANANA_2_1_MODEL,
-      aspectRatio: ALL_ASPECT_RATIOS.some(ratio => ratio === aspectRatio) ? aspectRatio : '1:1',
+      aspectRatio: GOOGLE_NANO_BANANA_ASPECT_RATIOS.some(ratio => ratio === aspectRatio) ? aspectRatio : '1:1',
       imageSize: imageSize === '1K' || imageSize === '4K' ? imageSize : '2K',
     }
   }

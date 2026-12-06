@@ -16,7 +16,7 @@ On Windows use `py -3 "C:\path\to\banana-gallery\scripts\banana-gallery.py"` (fo
 
 Set `BANANA_GALLERY_URL` to the instance's HTTP(S) origin; the default is `http://127.0.0.1:3333`. If the instance owner provides an Agent token, inject it as `BANANA_GALLERY_TOKEN` from the environment. Do not write it to the project, manifest, or conversation. `--api-base` and `--token` override the environment when placed before the subcommand. Windows and remote URLs never start the service automatically; if a local source checkout is offline, run `npm start` after building it, or use `gallery.cmd start` for a Windows ZIP. For a remote instance use its provided HTTPS entry point. Run `ensure` and `models --available-only` before submitting; the catalogue shows available providers, model IDs, and reference limits.
 
-If the owner changes image channels in the local web settings, refresh the model catalogue with `models --available-only` before choosing a model. Provider credentials are managed by the owner, not through the Agent API.
+Use `models --available-only` to check each model's `supportedAspectRatios` and `supportedResolutions`. When you want a specific aspect ratio, pass `--aspect-ratio` to `generate` or `iterate`, or set `aspectRatio` in the batch manifest. Refresh the catalogue after the owner changes image channels in the local web settings. Provider credentials are managed by the owner, not through the Agent API.
 
 The host owner can optionally enable server-side JPEG archiving of newly saved generated works. It does not change Agent receipts or CLI downloads. Agent tokens cannot inspect archive status, retry delivery, or configure or browse the host target.
 

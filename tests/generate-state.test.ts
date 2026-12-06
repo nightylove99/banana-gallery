@@ -54,7 +54,7 @@ test('buildGeneratePageState：优先使用已保存的 generation 快照', () =
   })
 })
 
-test('buildGeneratePageState：旧作品缺少 generation 时回退到尺寸推断', () => {
+test('buildGeneratePageState：旧作品缺少 generation 时按像素推断极端画幅', () => {
   const image: GalleryImage = {
     id: 'work-1',
     filename: 'work.jpg',
@@ -63,8 +63,8 @@ test('buildGeneratePageState：旧作品缺少 generation 时回退到尺寸推�
     tags: [],
     favorited: false,
     createdAt: '2026-03-20T00:00:00.000Z',
-    width: 1024,
-    height: 1024,
+    width: 3072,
+    height: 384,
     assetType: 'work',
   }
 
@@ -72,7 +72,7 @@ test('buildGeneratePageState：旧作品缺少 generation 时回退到尺寸推�
     sourceAssetId: 'work-1',
     prompt: '作品提示词',
     referenceImages: [],
-    aspectRatio: '1:1',
+    aspectRatio: '8:1',
     imageSize: '2K',
   })
 })
