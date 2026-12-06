@@ -2492,7 +2492,9 @@ function parseGeminiImportMetadata(rawMetadata: unknown): {
   const tags = Array.isArray(parsed.tags)
     ? parsed.tags.filter((tag): tag is string => typeof tag === 'string' && tag.trim().length > 0)
     : []
-  const uniqueTags = Array.from(new Set(['gemini-web', ...tags.map((tag) => tag.trim())]))
+  const uniqueTags = Array.from(
+    new Set(tags.map((tag) => tag.trim()).filter((tag) => tag.length > 0 && tag !== 'gemini-web')),
+  )
   const sourceUrl = typeof parsed.sourceUrl === 'string' && parsed.sourceUrl.trim()
     ? parsed.sourceUrl.trim()
     : undefined

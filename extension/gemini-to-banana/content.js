@@ -51,7 +51,7 @@
       </div>
       <label>提示词<textarea class="banana-save-panel__prompt"></textarea></label>
       <label>类型<select class="banana-save-panel__asset-type"><option value="recipe">配方</option><option value="work">作品</option></select></label>
-      <label>标签<input class="banana-save-panel__tags" value="gemini-web"></label>
+      <label>标签<input class="banana-save-panel__tags" value=""></label>
       <p class="banana-save-panel__status"></p>
       <div class="banana-save-panel__actions">
         <button type="button" class="banana-save-panel__save">确认保存</button>

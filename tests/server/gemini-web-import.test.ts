@@ -114,7 +114,7 @@ describe('Gemini web extension import API', () => {
       .field('metadata', JSON.stringify({
         prompt: 'a banana gallery from Gemini',
         assetType: 'work',
-        tags: ['saved'],
+        tags: ['gemini-web', 'saved'],
         sourceUrl: 'https://gemini.google.com/app/test',
         capturedAt: '2026-06-20T01:02:03.000Z',
       }))
@@ -126,7 +126,7 @@ describe('Gemini web extension import API', () => {
     expect(response.body).toEqual(expect.objectContaining({
       prompt: 'a banana gallery from Gemini',
       assetType: 'work',
-      tags: ['gemini-web', 'saved'],
+      tags: ['saved'],
       sourceFile: 'gemini-web',
         sourceType: 'gemini-web',
         sourceUrl: 'https://gemini.google.com/app/test',
@@ -151,7 +151,7 @@ describe('Gemini web extension import API', () => {
 
     expect(response.status).toBe(200)
     expect(response.body.assetType).toBe('recipe')
-    expect(response.body.tags).toEqual(['gemini-web'])
+    expect(response.body.tags).toEqual([])
   })
 
   it('拒绝缺少主图、非图片和缺少提示词的请求', async () => {
