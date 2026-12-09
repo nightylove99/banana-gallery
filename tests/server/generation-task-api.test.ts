@@ -829,13 +829,12 @@ it.each([undefined, 'gemini-3.1-flash-image'])('projects consistent provider, we
  const { body: directory } = await api.get('/api/generation/providers').expect(200)
  expect(v1).toEqual(web)
  const googleModels = web.models.filter((model: { provider: string }) => model.provider === 'google')
- expect(googleModels).toHaveLength(1)
- const [google] = googleModels
- expect(google).toMatchObject({
-  model: 'gemini-nano-banana-2.1',
-  supportedAspectRatios: ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1'],
-  supportedResolutions: ['1K', '2K', '4K'],
- })
+ const supportedAspectRatios = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1']
+ expect(googleModels).toEqual([
+  expect.objectContaining({ model: 'gemini-nano-banana-3', supportedAspectRatios, supportedResolutions: ['1K', '2K', '4K', '8K'] }),
+  expect.objectContaining({ model: 'gemini-nano-banana-2.1', supportedAspectRatios, supportedResolutions: ['1K', '2K', '4K'] }),
+ ])
+ expect(web.defaultModel.model).toBe(configuredModel ? 'gemini-nano-banana-2.1' : 'gemini-nano-banana-3')
  for (const provider of directory.providers) {
   expect(web.models).toContainEqual(expect.objectContaining({
    provider: provider.id, model: provider.model,
@@ -843,6 +842,89 @@ it.each([undefined, 'gemini-3.1-flash-image'])('projects consistent provider, we
   }))
  }
 })
+
+it.each(['ai', 'environment', 'settings'] as const)('routes both Google models through %s without mixing their output tiers', async source => {
+ const upstream = vi.fn<NonNullable<Parameters<typeof createApp>[0]['ai']>['models']['generateContent']>(async () => ({
+  candidates: [{ content: { parts: [{ inlineData: { data: recoveredPng.toString('base64'), mimeType: 'image/png' } }] } }],
+ }))
+ const fx = fixture({ generateImage: vi.fn() }, {
+  ai: { models: { generateContent: upstream } }, imageGenerationProvider: undefined,
+ })
+ let app = fx.app
+ const requests: { model: string; imageSize: string }[] = []
+ if (source !== 'ai') {
+  // Exercise the SDK HTTP request after resolving credentials from env or saved settings.
+  const dataFile = path.join(fx.root, 'gallery-data.json')
+  const config = new ProviderConfig(dataFile, source === 'environment' ? { GEMINI_API_KEY: 'fixture' } : {})
+  if (source === 'settings') config.update({ google: { apiKey: 'fixture' } })
+  const fetch = globalThis.fetch
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+   if (!url.startsWith('https://generativelanguage.googleapis.com/')) return fetch(url, init)
+   const model = new URL(url).pathname.split('/').at(-1)!.split(':')[0]
+   const { generationConfig } = JSON.parse(String(init?.body))
+   requests.push({ model, imageSize: generationConfig.imageConfig.imageSize })
+   const body = { candidates: [{ content: { parts: [{ inlineData: { data: recoveredPng.toString('base64'), mimeType: 'image/png' } }] } }] }
+   return Promise.resolve(url.includes(':streamGenerateContent')
+    ? new Response(`data: ${JSON.stringify(body)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })
+    : Response.json(body))
+  })
+  cleanup.unshift(async () => { await app.locals.stopTaskQueue(); vi.unstubAllGlobals() })
+  app = createApp({
+   ai: { models: { generateContent: upstream } }, strategy: { mode: 'googleUnavailable' },
+   dataFile, providerConfig: config, imagesDir: path.join(fx.root, 'images'), referencesDir: path.join(fx.root, 'references'),
+   userAuthMode: 'local', localAuthSession: { user: { id: 'test', email: 'test@local' }, workspace: { id: 'test', name: 'Test' } },
+  })
+ }
+ const api = request(app)
+ const current = 'gemini-nano-banana-3'
+ const previous = 'gemini-nano-banana-2.1'
+ const { body: catalog } = await api.get('/api/v1/models').expect(200)
+ expect(catalog.defaultModel).toEqual({ provider: 'google', model: current })
+ expect(catalog.models.filter((entry: { provider: string }) => entry.provider === 'google')).toEqual([
+  expect.objectContaining({ model: current, available: true, defaultResolution: '2K', supportedResolutions: ['1K', '2K', '4K', '8K'] }),
+  expect.objectContaining({ model: previous, available: true, supportedResolutions: ['1K', '2K', '4K'] }),
+ ])
+ for (const endpoint of ['/api/generation-tasks', '/api/v1/tasks']) {
+  await api.post(endpoint).send({ ...input, key: 'invalid-8k', imageSize: '8K' })
+   .expect(400, { error: '当前模型不支持该分辨率' })
+ }
+ for (const [model, imageSize] of [[current, '8K'], [previous, '4K'], ['gemini-3.1-flash-image', '2K']]) {
+  const { body: task } = await api.post('/api/v1/tasks').send({
+   ...input, referenceFilenames: [], key: model.replace(/\./g, '-'), model, imageSize, aspectRatio: '8:1',
+  }).expect(202)
+  await vi.waitFor(async () => {
+   const { body } = await api.get(`/api/v1/tasks/${task.id}`).expect(200)
+   expect(body).toMatchObject({
+    input: { model: model === 'gemini-3.1-flash-image' ? previous : model, imageSize },
+    result: { width: 1, height: 1 },
+   })
+  })
+ }
+ expect(source === 'ai' ? upstream.mock.calls.map(([call]) => ({
+  model: call.model, imageSize: call.config?.imageConfig?.imageSize,
+ })) : requests).toEqual([
+  { model: current, imageSize: '8K' }, { model: previous, imageSize: '4K' }, { model: previous, imageSize: '2K' },
+ ])
+})
+
+it('persists and serves an 8K generated PNG and its thumbnail', async () => {
+ const png = await sharp({
+  create: { width: 8192, height: 8192, channels: 4, background: '#336699' },
+ }).png().toBuffer()
+ const fx = fixture({ generateImage: async () => ({ buffer: png, mimeType: 'image/png' }) })
+ const api = request(fx.app)
+ const { body: task } = await api.post('/api/generation-tasks').send({
+  ...input, model: 'gemini-nano-banana-3', imageSize: '8K', key: 'full-8k', referenceFilenames: [],
+ }).expect(202)
+ await vi.waitFor(async () => {
+  const { body } = await api.get(`/api/v1/tasks/${task.id}`).expect(200)
+  expect(body).toMatchObject({ result: { width: 8192, height: 8192 }, workCode: expect.any(String) })
+ }, { timeout: 5000 })
+ const { body } = await api.get(`/api/v1/tasks/${task.id}`).expect(200)
+ const original = await api.get(body.result.imageUrl).expect(200).expect('Content-Type', /image\/png/)
+ expect(original.body).toEqual(png)
+ await api.get(`${body.result.imageUrl}?thumbnail=true`).expect(200).expect('Content-Type', /image\/webp/)
+}, 10_000)
 
 it('does not advertise or accept extreme ratios for another configured Google model', async () => {
  const model = 'fixture-alternate-image-model'
@@ -892,7 +974,7 @@ it('validates extreme ratios and low resolutions identically for new web and v1 
 it('saves and restores an extreme Google default from an old Poe preference without accepting invalid defaults', async () => {
  const fx = fixture({ generateImage: async () => { throw new Error('must not generate') } })
  const api = request(fx.app)
- const defaultGeneration = { provider: 'google', model: 'gemini-nano-banana-2.1', aspectRatio: '1:8', imageSize: '1K' }
+ const defaultGeneration = { provider: 'google', model: 'gemini-nano-banana-3', aspectRatio: '1:8', imageSize: '8K' }
  await api.patch('/api/preferences').send({
   expectedVersion: 0, defaultGeneration: { ...defaultGeneration, provider: 'poe', model: 'nano-banana-2.1' },
  }).expect(200).expect(({ body }) => expect(body.defaultGeneration).toEqual(defaultGeneration))

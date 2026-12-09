@@ -137,7 +137,7 @@ it.each([
   const view = mount()
   await waitFor(() => {
     expect((screen.getByLabelText('提示词') as HTMLTextAreaElement).value).toBe('旧 Poe 草稿')
-    expect((screen.getByLabelText('模型') as HTMLSelectElement).value).toBe('google:gemini-nano-banana-2.1')
+    expect((screen.getByLabelText('模型') as HTMLSelectElement).value).toBe('google:gemini-nano-banana-3')
     expect((screen.getByLabelText('宽高比') as HTMLSelectElement).value).toBe(expectedRatio)
     expect((screen.getByLabelText('分辨率') as HTMLSelectElement).value).toBe('4K')
     expect(view.container.querySelector('img[src*="old.png"]')).not.toBeNull()

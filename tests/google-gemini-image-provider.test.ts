@@ -46,7 +46,7 @@ test('GoogleGeminiImageGenerationProvider 默认使用 GA Gemini image 模型', 
   })
 
   assert.equal(requestedModel, DEFAULT_GEMINI_IMAGE_MODEL)
-  assert.equal(requestedModel, 'gemini-nano-banana-2.1')
+  assert.equal(requestedModel, 'gemini-nano-banana-3')
 })
 
 for (const [reason,category] of [['IMAGE_SAFETY','blocked'],['NO_IMAGE','no_image'],['IMAGE_OTHER','no_image']] as const) {
@@ -119,7 +119,7 @@ test('Google per-request timeout aborts the installed SDK HTTP response body', a
   }
 })
 
-test('Google image requests time out after 240 seconds by default', async (t) => {
+test('Google image requests time out after 360 seconds by default', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let signal: AbortSignal | undefined
   const provider = new GoogleGeminiImageGenerationProvider({ models: {
@@ -130,11 +130,11 @@ test('Google image requests time out after 240 seconds by default', async (t) =>
     }),
   } })
   const pending = provider.generateImage({ prompt: 'timeout', referenceImages: [], aspectRatio: '1:1' })
-  const rejected = assert.rejects(pending, /timeout \(240000 ms\)/)
+  const rejected = assert.rejects(pending, /timeout \(360000 ms\)/)
   // Attach a rejection handler before advancing the clock.
   void rejected.catch(() => undefined)
   await Promise.resolve()
-  t.mock.timers.tick(239_999)
+  t.mock.timers.tick(359_999)
   assert.equal(signal?.aborted, false)
   t.mock.timers.tick(1)
   assert.equal(signal?.aborted, true)

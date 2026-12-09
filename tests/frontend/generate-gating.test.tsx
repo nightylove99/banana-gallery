@@ -18,6 +18,18 @@ const fetchGenerationModelsMock = vi.fn(async () => ({
   models: [
     {
       provider: 'google' as const,
+      model: 'gemini-nano-banana-3',
+      label: 'Google · Nano Banana 3',
+      defaultResolution: '2K',
+      parameterMode: 'resolution' as const,
+      available: true,
+      maxReferenceImages: 14,
+      supportedResolutions: ['1K', '2K', '4K', '8K'],
+      supportedQualities: [],
+      supportedAspectRatios: ['1:1', '16:9', '1:4', '4:1', '1:8', '8:1'],
+    },
+    {
+      provider: 'google' as const,
       model: 'gemini-nano-banana-2.1',
       label: 'Google · Nano Banana 2.1',
       parameterMode: 'resolution' as const,
@@ -352,7 +364,7 @@ it('另开历史草稿实际带入原参考图并滚回原输入框，不打开�
  await user.click(await screen.findByRole('button',{name:'另开草稿',exact:true}))
  await waitFor(()=>expect((textarea as HTMLTextAreaElement).value).toBe(job.input.prompt))
  await waitFor(()=>expect(scroll.scrollTop).toBe(0))
- expect((screen.getByLabelText('模型') as HTMLSelectElement).value).toBe('google:gemini-nano-banana-2.1')
+ expect((screen.getByLabelText('模型') as HTMLSelectElement).value).toBe('google:gemini-nano-banana-3')
  expect(screen.queryByRole('dialog')).toBeNull()
  expect(screen.getByAltText('参考图 1').getAttribute('src')).toBe('/api/assets/references/ref-one.png')
  expect(screen.getByAltText('参考图 2').getAttribute('src')).toBe('/api/assets/references/ref-two.png')

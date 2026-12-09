@@ -8,7 +8,7 @@ test('image-utils：几何比例候选包含极端画幅，不改变分辨率档
     SUPPORTED_ASPECT_RATIOS.map((ratio) => ratio.label),
     ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1'],
   )
-  assert.deepEqual(SUPPORTED_RESOLUTIONS, ['1K', '1.5K', '2K', '3K', '4K'])
+  assert.deepEqual(SUPPORTED_RESOLUTIONS, ['1K', '1.5K', '2K', '3K', '4K', '8K'])
 })
 
 test('image-utils：从真实像素识别四种极端画幅，也允许少量像素偏差', () => {
@@ -18,4 +18,11 @@ test('image-utils：从真实像素识别四种极端画幅，也允许少量像
     assert.equal(matchAspectRatio(width, height), aspectRatio)
     assert.equal(formatImageSpec(width, height), `2K ${aspectRatio}`)
   }
+})
+
+test('image-utils：按像素面积区分 4K 和 8K，包括极端画幅', () => {
+  assert.equal(formatImageSpec(4096, 4096), '4K 1:1')
+  assert.equal(formatImageSpec(11584, 1448), '4K 8:1')
+  assert.equal(formatImageSpec(8192, 8192), '8K 1:1')
+  assert.equal(formatImageSpec(2896, 23168), '8K 1:8')
 })

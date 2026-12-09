@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { channel } from 'node:diagnostics_channel'
+import { GOOGLE_NANO_BANANA_3_MODEL } from '../../src/lib/image-generation-providers.ts'
 import type { GenerationResponseEvidence } from '../../src/types.ts'
 import { ImageGenerationResponseError, parseRetryAfter, safeGenerationDetail } from './generation-failure.ts'
 import type { GenerateContentParameters, GenerateContentResponse } from '@google/genai'
@@ -13,11 +14,12 @@ import type {
 export interface AppAI {
   models: {
     generateContent: (request: GenerateContentParameters) => Promise<GenerateContentResponse>
+    generateContentStream?: (request: GenerateContentParameters) => Promise<AsyncIterable<GenerateContentResponse>>
   }
 }
 
-export const DEFAULT_GEMINI_IMAGE_MODEL = 'gemini-nano-banana-2.1'
-const DEFAULT_GOOGLE_REQUEST_TIMEOUT_MS = 240_000
+export const DEFAULT_GEMINI_IMAGE_MODEL = GOOGLE_NANO_BANANA_3_MODEL
+const DEFAULT_GOOGLE_REQUEST_TIMEOUT_MS = 360_000
 
 // The SDK's ApiError keeps the status and JSON body but discards HTTP headers.
 // Pair the native fetch response with its own generation call, without replacing
@@ -30,7 +32,7 @@ channel('undici:request:create').subscribe(message => {
   const hint = retryHints.getStore()
   if (!hint) return
   const { request } = message as { request: { method: string; path: string } }
-  if (request.method === 'POST' && /:generateContent(?:\?|$)/.test(request.path)) googleRequests.set(request, hint)
+  if (request.method === 'POST' && /:(?:generateContent|streamGenerateContent)(?:\?|$)/.test(request.path)) googleRequests.set(request, hint)
 })
 channel('undici:request:headers').subscribe(message => {
   const { request, response } = message as { request: object; response: { statusCode: number; headers: Buffer[] } }
@@ -68,6 +70,24 @@ export class GoogleGeminiImageGenerationProvider implements ImageGenerationProvi
     this.requestTimeoutMs = requestTimeoutMs
   }
 
+  private async requestImage(request: GenerateContentParameters): Promise<Partial<GenerateContentResponse>> {
+    const size = request.config?.imageConfig?.imageSize
+    if (this.model !== GOOGLE_NANO_BANANA_3_MODEL || (size !== '4K' && size !== '8K') || !this.ai.models.generateContentStream) {
+      return this.ai.models.generateContent(request)
+    }
+
+    // Google recommends streaming inline high-resolution images rather than unary responses.
+    const stream = await this.ai.models.generateContentStream(request)
+    let response: Partial<GenerateContentResponse> = {}
+    let imageResponse: GenerateContentResponse | undefined
+    for await (const chunk of stream) {
+      if (chunk.candidates?.some(candidate => candidate.content?.parts?.some(part => part.inlineData?.data))) imageResponse ??= chunk
+      // Keep terminal metadata and safety evidence even when the stream contains no image.
+      if (!imageResponse) response = { ...response, ...chunk }
+    }
+    return imageResponse ?? response
+  }
+
   async generateImage(input: GenerateImageProviderInput): Promise<GeneratedImageBytes> {
     const contents: Array<
       | { text: string }
@@ -89,10 +109,10 @@ export class GoogleGeminiImageGenerationProvider implements ImageGenerationProvi
     const timeout = setTimeout(() => controller.abort(), this.requestTimeoutMs)
     timeout.unref()
     const retryHint: GoogleRetryHint = {}
-    let response: GenerateContentResponse
+    let response: Partial<GenerateContentResponse>
     try {
       // The Node SDK forwards this signal to fetch, including consumption of the response body.
-      response = await retryHints.run(retryHint, () => this.ai.models.generateContent({
+      response = await retryHints.run(retryHint, () => this.requestImage({
         model: this.model,
         contents,
         config: {

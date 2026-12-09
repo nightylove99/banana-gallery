@@ -17,7 +17,7 @@ it('reads retired Poe preferences through both endpoints without rewriting store
  fs.writeFileSync(options.dataFile, stored)
  const {body: preferences} = await request(app).get('/api/preferences').expect(200)
  const {body: models} = await request(app).get('/api/generation/models').expect(200)
- const google = {provider:'google',model:'gemini-nano-banana-2.1'}
+ const google = {provider:'google',model:'gemini-nano-banana-3'}
  expect(preferences).toMatchObject({
   version: 3,
   defaultGeneration: {...google,aspectRatio:'1:1',imageSize:'2K'},

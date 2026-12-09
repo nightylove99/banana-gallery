@@ -422,6 +422,7 @@ describe('createApp 冒烟测试', () => {
     }
     const { app } = createTestApp({
       imageGenerationModelProviders: {
+        'google:gemini-nano-banana-3': provider,
         'google:gemini-nano-banana-2.1': provider,
       },
       imageGenerationProviderAvailability: {
@@ -439,10 +440,18 @@ describe('createApp 冒烟测试', () => {
     expect(response.status).toBe(200)
     expect(response.body.defaultModel).toEqual({
       provider: 'google',
-      model: 'gemini-nano-banana-2.1',
+      model: 'gemini-nano-banana-3',
     })
-    expect(response.body.models).toHaveLength(8)
+    expect(response.body.models).toHaveLength(9)
     expect(response.body.models).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        provider: 'google',
+        model: 'gemini-nano-banana-3',
+        label: 'Google · Nano Banana 3',
+        parameterMode: 'resolution',
+        available: true,
+        supportedResolutions: ['1K', '2K', '4K', '8K'],
+      }),
       expect.objectContaining({
         provider: 'google',
         model: 'gemini-nano-banana-2.1',

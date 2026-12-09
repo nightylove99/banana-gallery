@@ -12,7 +12,7 @@ import {
   normalizeGenerationPreferences,
 } from '../src/lib/image-generation-providers.ts'
 
-test('统一模型注册表包含八个默认产品名称与真实模型 ID', () => {
+test('统一模型注册表包含九个产品名称与真实模型 ID', () => {
   assert.deepEqual(
     IMAGE_GENERATION_MODEL_DEFINITIONS.map(({ provider, model, label }) => ({
       provider,
@@ -27,6 +27,7 @@ test('统一模型注册表包含八个默认产品名称与真实模型 ID', ()
         model: 'doubao-seedream-5-5-261028',
         label: 'Seedream · 5.5',
       },
+      { provider: 'google', model: 'gemini-nano-banana-3', label: 'Google · Nano Banana 3' },
       {
         provider: 'google',
         model: 'gemini-nano-banana-2.1',
@@ -141,7 +142,7 @@ test('模型键和历史来源文案保持稳定', () => {
   )
 })
 
-test('只有 Google Nano Banana 2.1 声明超宽与超长比例，不增加低分辨率', () => {
+test('Google Nano Banana 3 和 2.1 支持相同的极端比例，只有 3 支持 8K', () => {
   const extremeRatios = ['1:4', '4:1', '1:8', '8:1']
   const google = findImageGenerationModelDefinition('google', 'gemini-nano-banana-2.1')
   assert.ok(google)
@@ -149,10 +150,16 @@ test('只有 Google Nano Banana 2.1 声明超宽与超长比例，不增加低�
     '1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', ...extremeRatios,
   ])
   assert.deepEqual(google.supportedResolutions, ['1K', '2K', '4K'])
+  const current = findImageGenerationModelDefinition('google', 'gemini-nano-banana-3')
+  assert.ok(current)
+  assert.equal(current.defaultResolution, '2K')
+  assert.equal(current.maxReferenceImages, 14)
+  assert.deepEqual(current.supportedResolutions, ['1K', '2K', '4K', '8K'])
+  assert.deepEqual(current.supportedAspectRatios, google.supportedAspectRatios)
   for (const definition of IMAGE_GENERATION_MODEL_DEFINITIONS) {
     const provider = IMAGE_GENERATION_PROVIDER_DEFINITIONS[definition.provider]
     assert.deepEqual(provider.supportedAspectRatios, definition.supportedAspectRatios)
-    if (definition !== google) {
+    if (definition.provider !== 'google') {
       assert.ok(extremeRatios.every(ratio => !definition.supportedAspectRatios.includes(ratio)), definition.provider)
     }
   }
@@ -160,8 +167,8 @@ test('只有 Google Nano Banana 2.1 声明超宽与超长比例，不增加低�
 
 test('旧渠道回退到 Google 时保留合法的极端比例', () => {
   for (const aspectRatio of ['1:4', '4:1', '1:8', '8:1']) {
-    assert.deepEqual(normalizeGenerationDefaults({ provider: 'poe', model: 'nano-banana-2.1', aspectRatio, imageSize: '4K' }), {
-      provider: 'google', model: 'gemini-nano-banana-2.1', aspectRatio, imageSize: '4K',
+    assert.deepEqual(normalizeGenerationDefaults({ provider: 'poe', model: 'nano-banana-2.1', aspectRatio, imageSize: '8K' }), {
+      provider: 'google', model: 'gemini-nano-banana-3', aspectRatio, imageSize: '8K',
     })
   }
 })
@@ -190,6 +197,15 @@ test('弃用的 Google Nano Banana 2 会被迁移到 2.1，且不丢分辨率与
   assert.equal(migrated.defaultGeneration?.model, 'gemini-nano-banana-2.1')
   assert.equal(migrated.defaultGeneration?.imageSize, '4K')
   assert.deepEqual(migrated.favoriteModels, ['google:gemini-nano-banana-2.1'])
+})
+
+test('明确保存的 Google 2.1 默认偏好和收藏保持不变', () => {
+  const preferences = {
+    version: 3,
+    defaultGeneration: { provider: 'google' as const, model: 'gemini-nano-banana-2.1', aspectRatio: '1:8', imageSize: '4K' },
+    favoriteModels: ['google:gemini-nano-banana-2.1'],
+  }
+  assert.deepEqual(normalizeGenerationPreferences(preferences), preferences)
 })
 
 test('Seedream Lite 迁往 5.5仍会把不兼容的分辨率收敛到 2K', () => {
@@ -228,7 +244,7 @@ test('旧 Poe 默认偏好回退到 Google，收藏仅保留现存模型', () =>
     favoriteModels: ['poe:gpt-image-2', 'google:gemini-nano-banana-2.1'],
   })
   assert.deepEqual(migrated.defaultGeneration, {
-    provider: 'google', model: 'gemini-nano-banana-2.1', aspectRatio: '1:1', imageSize: '2K',
+    provider: 'google', model: 'gemini-nano-banana-3', aspectRatio: '1:1', imageSize: '2K',
   })
   assert.deepEqual(migrated.favoriteModels, ['google:gemini-nano-banana-2.1'])
 })

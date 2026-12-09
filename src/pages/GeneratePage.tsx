@@ -53,7 +53,6 @@ import { presentationForHttpActionError } from '@/lib/http-error-presentation'
 import { buildGeneratePageState, buildGenerationSnapshot, parseGenerateFromAsset } from '@/lib/generate-state'
 import { SUPPORTED_RESOLUTIONS } from '@/lib/image-utils'
 import {
-  GOOGLE_NANO_BANANA_2_1_MODEL,
   IMAGE_GENERATION_MODEL_DEFINITIONS,
   defaultModelForProvider,
   isImageGenerationProviderName,
@@ -154,7 +153,7 @@ export default function GeneratePage() {
   const [imageSize, setImageSize] = useState('2K')
   const [quality, setQuality] = useState<ImageGenerationQuality>('high')
   const [selectedModelKey, setSelectedModelKey] = useState(
-    imageGenerationModelKey('google', GOOGLE_NANO_BANANA_2_1_MODEL),
+    imageGenerationModelKey('google', defaultModelForProvider('google')),
   )
   const [defaultSettings, setDefaultSettings] = useState<import('@/types').PersonalPreferences['defaultGeneration']>()
   const [modelStatus, setModelStatus] = useState<'loading' | 'error' | 'ready'>('loading')

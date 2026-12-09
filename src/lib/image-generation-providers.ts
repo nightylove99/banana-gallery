@@ -16,6 +16,7 @@ export function migrateSeedreamResolution(size?: string) {
   return size === '1.5K' ? '1K' : size === '1K' ? '1K' : '2K'
 }
 
+export const GOOGLE_NANO_BANANA_3_MODEL = 'gemini-nano-banana-3'
 export const GOOGLE_NANO_BANANA_2_1_MODEL = 'gemini-nano-banana-2.1'
 // Gemini 3.1 Flash Image（Nano Banana 2）已于 2026-10-06 被 2.1 取代，保留旧 ID 用于兼容存量偏好与历史记录。
 const LEGACY_GOOGLE_IMAGE_MODELS = ['gemini-3.1-flash-image']
@@ -71,6 +72,8 @@ const ALL_ASPECT_RATIOS = [
 ] as const
 
 export const GOOGLE_EXTENDED_ASPECT_RATIOS = ['1:4', '4:1', '1:8', '8:1'] as const
+const GOOGLE_NANO_BANANA_2_1_RESOLUTIONS = ['1K', '2K', '4K'] as const
+const GOOGLE_NANO_BANANA_3_RESOLUTIONS = [...GOOGLE_NANO_BANANA_2_1_RESOLUTIONS, '8K'] as const
 const GOOGLE_NANO_BANANA_ASPECT_RATIOS = [...ALL_ASPECT_RATIOS, ...GOOGLE_EXTENDED_ASPECT_RATIOS] as const
 
 export function isGoogleExtendedAspectRatio(aspectRatio: string): boolean {
@@ -78,7 +81,8 @@ export function isGoogleExtendedAspectRatio(aspectRatio: string): boolean {
 }
 
 export function googleImageAspectRatios(model: string): readonly string[] {
-  return model === GOOGLE_NANO_BANANA_2_1_MODEL ? GOOGLE_NANO_BANANA_ASPECT_RATIOS : ALL_ASPECT_RATIOS
+  return model === GOOGLE_NANO_BANANA_3_MODEL || model === GOOGLE_NANO_BANANA_2_1_MODEL
+    ? GOOGLE_NANO_BANANA_ASPECT_RATIOS : ALL_ASPECT_RATIOS
 }
 
 export const OPENAI_IMAGE_DEFAULT_MODEL = 'gpt-image-1'
@@ -132,12 +136,24 @@ export const IMAGE_GENERATION_MODEL_DEFINITIONS: readonly ImageGenerationModelDe
   },
   {
     provider: 'google',
+    model: GOOGLE_NANO_BANANA_3_MODEL,
+    label: 'Google · Nano Banana 3',
+    defaultResolution: '2K',
+    parameterMode: 'resolution',
+    defaultAspectRatio: '1:1',
+    maxReferenceImages: 14,
+    supportedResolutions: GOOGLE_NANO_BANANA_3_RESOLUTIONS,
+    supportedQualities: [],
+    supportedAspectRatios: GOOGLE_NANO_BANANA_ASPECT_RATIOS,
+  },
+  {
+    provider: 'google',
     model: GOOGLE_NANO_BANANA_2_1_MODEL,
     label: 'Google · Nano Banana 2.1',
     parameterMode: 'resolution',
     defaultAspectRatio: '1:1',
     maxReferenceImages: 14,
-    supportedResolutions: ['1K', '2K', '4K'],
+    supportedResolutions: GOOGLE_NANO_BANANA_2_1_RESOLUTIONS,
     supportedQualities: [],
     supportedAspectRatios: GOOGLE_NANO_BANANA_ASPECT_RATIOS,
   },
@@ -203,7 +219,7 @@ export const IMAGE_GENERATION_PROVIDER_DEFINITIONS: Record<
     id: 'google',
     label: 'Google Gemini',
     maxReferenceImages: 14,
-    supportedResolutions: ['1K', '2K', '4K'],
+    supportedResolutions: GOOGLE_NANO_BANANA_3_RESOLUTIONS,
     supportedAspectRatios: GOOGLE_NANO_BANANA_ASPECT_RATIOS,
   },
   'krea-local': { id: 'krea-local', label: '本地 Krea', maxReferenceImages: 0, supportedResolutions: ['1K', '2K'], supportedAspectRatios: Object.keys(LOCAL_QWEN_SIZE_PRESETS['1K']) },
@@ -279,9 +295,9 @@ export function normalizeGenerationDefaults(defaults: StoredGenerationDefaults):
   if (!isImageGenerationProviderName(provider)) {
     return {
       provider: 'google',
-      model: GOOGLE_NANO_BANANA_2_1_MODEL,
+      model: GOOGLE_NANO_BANANA_3_MODEL,
       aspectRatio: GOOGLE_NANO_BANANA_ASPECT_RATIOS.some(ratio => ratio === aspectRatio) ? aspectRatio : '1:1',
-      imageSize: imageSize === '1K' || imageSize === '4K' ? imageSize : '2K',
+      imageSize: GOOGLE_NANO_BANANA_3_RESOLUTIONS.some(size => size === imageSize) ? imageSize : '2K',
     }
   }
   const migratedDefaults = { ...defaults, provider, model: resolveImageGenerationModel(provider, model) }

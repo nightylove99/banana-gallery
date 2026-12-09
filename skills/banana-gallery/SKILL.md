@@ -56,6 +56,8 @@ Without `--base-dir`, references are relative to the manifest's directory. `stat
 
 ## Receipts and reporting
 
+For high-resolution jobs, allow several minutes (for example, `wait TASK_ID --timeout 600`); a local wait timeout does not cancel the task.
+
 If batch submission gets HTTP `401`, correct the token and resume the same state file. When `workSavePending` is true, even a save error can be temporary: keep waiting on the existing task instead of submitting again.
 
 Give every new generation a stable `--key` (batch state persists its per-item keys). After a timeout or missing receipt, check `status --key ORIGINAL_KEY` first, or `status TASK_ID` if the ID is known. If the server confirms the key is absent, retry only with the **same key and identical input**. Do not work around a conflict or an uncertain result by submitting a new key. Accepted tasks can retry transient upstream failures automatically; poll the existing task rather than starting another. For an entry-point `429`, honor `Retry-After` or wait for a queue slot and keep the same key and input. A failed task with an uncertain result may still have been processed upstream; do not treat it as permission to submit again. Report each saved `#workCode`; distinguish unresolved tasks from work confirmed in the gallery. For direct HTTP reference uploads, reuse the same `Idempotency-Key` to recover a lost upload response (see the API v1 guide).

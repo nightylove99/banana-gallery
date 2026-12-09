@@ -176,6 +176,10 @@ function setupDom(options: SetupDomOptions = {}) {
             supportedAspectRatios: ['1:1', '16:9'],
           },
           {
+            ...findImageGenerationModelDefinition('google', 'gemini-nano-banana-3'),
+            available: true,
+          },
+          {
             ...findImageGenerationModelDefinition('google', 'gemini-nano-banana-2.1'),
             available: true,
           },
@@ -767,6 +771,20 @@ test('旧渠道草稿保留内容并要求手动选择，切到免费演示后�
   assert.ok(submitted)
   assert.match(String(submitted.init?.body), /竖版测试/)
   assert.equal(JSON.parse(String(submitted.init?.body)).model, 'banana-demo-v1')
+})
+
+test('Google 默认是 Nano Banana 3 和 2K，切换到 2.1 后不保留 8K', async (t) => {
+  const page = await renderGeneratePage('/generate', { defaultModel: { provider: 'google', model: 'gemini-nano-banana-3' } })
+  t.after(() => cleanupPage(page.dom, page.unmount))
+  const model = page.getByLabelText('模型') as HTMLSelectElement
+  const resolution = page.getByLabelText('分辨率') as HTMLSelectElement
+  await waitFor(() => assert.equal(model.value, 'google:gemini-nano-banana-3'))
+  assert.equal(resolution.value, '2K')
+  await page.user.selectOptions(resolution, '8K')
+  assert.equal(resolution.value, '8K')
+  await page.user.selectOptions(model, 'google:gemini-nano-banana-2.1')
+  await waitFor(() => assert.equal(resolution.value, '2K'))
+  assert.ok(!Array.from(resolution.options).some(option => option.value === '8K'))
 })
 
 test('fresh local Qwen default starts at 1K without a saved resolution preference',async(t)=>{

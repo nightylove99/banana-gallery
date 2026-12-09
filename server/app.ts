@@ -68,10 +68,12 @@ import type { ProviderConfig } from './personal/provider-config.ts'
 import { createProviderConfigRouter } from './routes/provider-config.ts'
 import { DemoImageGenerationProvider } from './ai/demo-image-provider.ts'
 import {
+  GOOGLE_NANO_BANANA_2_1_MODEL,
   IMAGE_GENERATION_MODEL_DEFINITIONS,
   IMAGE_GENERATION_PROVIDER_DEFINITIONS,
   formatImageGenerationSource,
   defaultModelForProvider,
+  findImageGenerationModelDefinition,
   googleImageAspectRatios,
   RETIRED_GENERATION_PROVIDER_MESSAGE,
   imageGenerationModelKey,
@@ -202,6 +204,7 @@ export function createApp({
     if (models.google) models.google = resolveImageGenerationModel('google', models.google)
     const modelProviders = { ...injectedImageGenerationModelProviders }
     let strategy = initialStrategy
+    let googleAI: AppAI | undefined
 
     if (config) {
       delete providers.google
@@ -209,19 +212,27 @@ export function createApp({
       for (const key of Object.keys(modelProviders)) {
         if (key.startsWith('google:') || key.startsWith('openai-compatible:')) delete modelProviders[key]
       }
-      if (config.google) {
-        providers.google = new GoogleGeminiImageGenerationProvider(createGoogleGenAI(config.google, config.credentials).ai)
-      }
+      if (config.google) googleAI = createGoogleGenAI(config.google, config.credentials).ai
       const openai = createOpenAICompatibleRuntimeProvider(config.openai)
       if (openai) providers['openai-compatible'] = openai
-      availability.google = Boolean(providers.google)
+      availability.google = Boolean(googleAI)
       availability['openai-compatible'] = Boolean(openai)
       models['openai-compatible'] = config.openai.openaiImageModel
     } else if (injectedImageGenerationProvider) {
       providers[configuredProvider] = injectedImageGenerationProvider
     } else if (!injectedImageGenerationProviders && strategy.mode !== 'googleUnavailable') {
-      providers.google = new GoogleGeminiImageGenerationProvider(ai)
+      googleAI = ai
     }
+
+    const definitions = buildGenerationModelDefinitions(models)
+      .filter(definition => enableDemoProvider || definition.provider !== 'demo')
+    for (const { provider, model } of definitions) {
+      if (provider !== 'google') continue
+      const key = imageGenerationModelKey(provider, model)
+      if (googleAI) modelProviders[key] ??= new GoogleGeminiImageGenerationProvider(googleAI, model)
+      else if (providers.google) modelProviders[key] ??= providers.google
+    }
+    if (googleAI) providers.google = modelProviders[imageGenerationModelKey('google', models.google ?? defaultModelForProvider('google'))]
 
     if (enableDemoProvider) providers.demo ??= new DemoImageGenerationProvider()
     else delete providers.demo
@@ -243,8 +254,6 @@ export function createApp({
       const model = models[provider] ?? defaultModelForProvider(provider)
       modelProviders[imageGenerationModelKey(provider, model)] ??= generationProvider
     }
-    const definitions = buildGenerationModelDefinitions(models)
-      .filter(definition => enableDemoProvider || definition.provider !== 'demo')
     return { providers, availability, models, modelProviders, defaultProvider, defaultModel, definitions, strategy, providerStatus: config?.status }
   }
 
@@ -609,10 +618,16 @@ export function createApp({
       providers: Object.values(IMAGE_GENERATION_PROVIDER_DEFINITIONS).filter(definition => enableDemoProvider || definition.id !== 'demo').map(
         (definition) => {
           const model = generation.models[definition.id] ?? defaultModelForProvider(definition.id)
+          const googleModel = definition.id === 'google'
+            ? generation.definitions.find(entry => entry.provider === 'google' && entry.model === model)
+            : undefined
           return {
             ...definition,
             model,
-            ...(definition.id === 'google' ? { supportedAspectRatios: googleImageAspectRatios(model) } : {}),
+            ...(googleModel && {
+              supportedAspectRatios: googleModel.supportedAspectRatios,
+              supportedResolutions: googleModel.supportedResolutions,
+            }),
             available: generation.availability[definition.id] ??
               Boolean(generation.providers[definition.id]),
           }
@@ -2441,7 +2456,9 @@ function buildGenerationModelDefinitions(
       parameterMode: 'resolution',
       defaultAspectRatio: supportedAspectRatios[0] ?? '1:1',
       maxReferenceImages: providerDefinition.maxReferenceImages,
-      supportedResolutions: providerDefinition.supportedResolutions,
+      supportedResolutions: provider === 'google'
+        ? findImageGenerationModelDefinition('google', GOOGLE_NANO_BANANA_2_1_MODEL)!.supportedResolutions
+        : providerDefinition.supportedResolutions,
       supportedQualities: [],
       supportedAspectRatios,
     })

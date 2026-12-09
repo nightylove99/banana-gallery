@@ -18,7 +18,7 @@ export const SUPPORTED_ASPECT_RATIOS = [
 
 export type AspectRatioLabel = (typeof SUPPORTED_ASPECT_RATIOS)[number]['label']
 
-export const SUPPORTED_RESOLUTIONS = ['1K', '1.5K', '2K', '3K', '4K'] as const
+export const SUPPORTED_RESOLUTIONS = ['1K', '1.5K', '2K', '3K', '4K', '8K'] as const
 export type Resolution = (typeof SUPPORTED_RESOLUTIONS)[number]
 
 /**
@@ -44,11 +44,12 @@ export function matchAspectRatio(width: number, height: number): AspectRatioLabe
 /**
  * 根据像素总数判断分辨率档位。
  * Gemini 2K 档总像素约 400~500 万，4K 档约 1600~1700 万，
- * 以 800 万像素为分界线。
+ * 8K 档约 6700 万。用像素面积区分档位，避免把细长的 4K 图误判为 8K。
  */
 export function classifyResolution(width: number, height: number): Resolution {
   if (width <= 0 || height <= 0) return '2K'
   const pixels = width * height
+  if (pixels > 32_000_000) return '8K'
   return pixels > 8_000_000 ? '4K' : '2K'
 }
 
