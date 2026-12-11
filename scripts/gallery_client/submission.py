@@ -531,6 +531,51 @@ class BatchRunner:
                 item.update(imagePath=job.get("imagePath"), failure=job.get("failure"))
             item["_settled"] = (item["status"] in TERMINAL_FAILURES or item["status"] == "completed")
 
+    def batch_cancel(self, state_path):
+        path = Path(state_path).expanduser().resolve()
+        state = self._state(path)
+        items = []
+        for item in state["items"]:
+            task_id = item.get("taskId")
+            if not task_id and item["phase"] in {"posting", "retry_wait"}:
+                recovered = self.client.submission.recover(item["key"], None)
+                if recovered:
+                    task_id = recovered["id"]
+            if not task_id:
+                items.append({
+                    "itemId": item["itemId"], "key": item["key"], "taskId": None,
+                    "outcome": "skipped", "status": item.get("status") or item["phase"],
+                })
+                continue
+            try:
+                job = self.client.cancel_task(task_id)
+                items.append({
+                    "itemId": item["itemId"], "key": item["key"], "taskId": task_id,
+                    "outcome": "cancelled", "status": job["status"],
+                })
+            except GalleryError as error:
+                if error.category in {"network", "timeout"} or error.status in {401, 403}:
+                    raise
+                if error.status == 409:
+                    items.append({
+                        "itemId": item["itemId"], "key": item["key"], "taskId": task_id,
+                        "outcome": "skipped", "reason": str(error), "httpStatus": 409,
+                    })
+                else:
+                    items.append({
+                        "itemId": item["itemId"], "key": item["key"], "taskId": task_id,
+                        "outcome": "error", "error": error.as_dict(),
+                    })
+        return {
+            "batchId": state["batchId"],
+            "statePath": str(path),
+            "total": len(items),
+            "cancelled": sum(row["outcome"] == "cancelled" for row in items),
+            "skipped": sum(row["outcome"] == "skipped" for row in items),
+            "errors": sum(row["outcome"] == "error" for row in items),
+            "items": items,
+        }
+
     def batch_status(self, state_path):
         path = Path(state_path).expanduser().resolve()
         state = self._state(path)

@@ -644,3 +644,59 @@ class GalleryClientTest(unittest.TestCase):
                 import signal
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(int(pid_file.read_text()), signal.SIGTERM)
+
+    def test_cancel_by_id_key_and_batch(self):
+        statuses = {"task-1": "queued", "task-2": "running", "task-3": "queued"}
+        keys = {"k1": "task-1", "k2": "task-2", "k3": "task-3"}
+
+        def api(method, path, body):
+            if method == "GET" and path.startswith("/api/generation-tasks/by-key/"):
+                key = path.rsplit("/", 1)[-1]
+                tid = keys[key]
+                return reply({"id": tid, "key": key, "status": statuses[tid], "input": {"prompt": "p"}})
+            if method == "POST" and path.endswith("/cancel"):
+                tid = path.split("/")[-2]
+                if statuses[tid] == "running":
+                    return reply({"error": "任务已经开始，当前模型不支持可靠取消；请等待结果"}, status=409)
+                statuses[tid] = "cancelled"
+                return reply({"id": tid, "status": "cancelled"})
+            return self.api(method, path, body)
+
+        with mock_server(api) as url:
+            client = self.client(url)
+            cancelled = client.cancel_task("task-1")
+            self.assertEqual(cancelled["status"], "cancelled")
+            by_key = client.cancel_task_by_key("k1")
+            self.assertEqual(by_key["status"], "cancelled")
+            with self.assertRaises(GalleryError) as raised:
+                client.cancel_task("task-2")
+            self.assertEqual(raised.exception.status, 409)
+
+            state_path = self.root / "cancel-batch.json"
+            state_path.write_text(json.dumps({
+                "schemaVersion": 1,
+                "batchId": "batch-cancel-test",
+                "apiBase": url,
+                "items": [
+                    {"itemId": "1", "key": "k2", "taskId": "task-2", "phase": "accepted",
+                     "spec": {"prompt": "p2", "references": []}},
+                    {"itemId": "2", "key": "k3", "taskId": "task-3", "phase": "accepted",
+                     "spec": {"prompt": "p3", "references": []}},
+                    {"itemId": "3", "key": "k4", "phase": "prepared",
+                     "spec": {"prompt": "p4", "references": []}},
+                ],
+            }), encoding="utf-8")
+            summary = client.batch_cancel(state_path)
+            self.assertEqual((summary["total"], summary["cancelled"], summary["skipped"], summary["errors"]),
+                             (3, 1, 2, 0))
+            self.assertEqual([item["outcome"] for item in summary["items"]],
+                             ["skipped", "cancelled", "skipped"])
+            self.assertEqual(statuses["task-3"], "cancelled")
+
+            import io
+            from gallery_client import cli
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = cli.main(["--api-base", url, "--no-start", "cancel", "--key", "k3"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())["status"], "cancelled")

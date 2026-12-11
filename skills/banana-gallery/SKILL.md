@@ -48,6 +48,7 @@ For combinations, adapt [batch-matrix.json](examples/batch-matrix.json). Its two
 ```sh
 python3 scripts/banana-gallery.py batch --manifest batch-matrix.json --base-dir "/path/to/asset-project" --state gallery-batch.json
 python3 scripts/banana-gallery.py status --batch gallery-batch.json
+python3 scripts/banana-gallery.py cancel --batch gallery-batch.json
 python3 scripts/banana-gallery.py batch --resume gallery-batch.json
 python3 scripts/banana-gallery.py wait --batch gallery-batch.json --no-download
 ```
@@ -62,4 +63,4 @@ If batch submission gets HTTP `401`, correct the token and resume the same state
 
 Give every new generation a stable `--key` (batch state persists its per-item keys). After a timeout or missing receipt, check `status --key ORIGINAL_KEY` first, or `status TASK_ID` if the ID is known. If the server confirms the key is absent, retry only with the **same key and identical input**. Do not work around a conflict or an uncertain result by submitting a new key. Accepted tasks can retry transient upstream failures automatically; poll the existing task rather than starting another. For an entry-point `429`, honor `Retry-After` or wait for a queue slot and keep the same key and input. A failed task with an uncertain result may still have been processed upstream; do not treat it as permission to submit again. Report each saved `#workCode`; distinguish unresolved tasks from work confirmed in the gallery. For direct HTTP reference uploads, reuse the same `Idempotency-Key` to recover a lost upload response (see the API v1 guide).
 
-When monitoring a known task, use its ID or key rather than repeatedly listing history. For direct HTTP integration, see [the API v1 guide](../../doc/api-v1.md) in the same checkout.
+When monitoring a known task, use its ID or key rather than repeatedly listing history. To cancel a queued task before it starts running, use `cancel TASK_ID`, `cancel --key ORIGINAL_KEY`, or `cancel --batch STATE.json` (already running or finished tasks cannot be cancelled; batch cancel cancels remaining queued items and skips items that have already started or finished). For direct HTTP integration, see [the API v1 guide](../../doc/api-v1.md) in the same checkout.

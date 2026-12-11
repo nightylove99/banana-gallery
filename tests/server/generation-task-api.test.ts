@@ -1529,3 +1529,30 @@ it('retains an unreadable interrupted receipt without blocking gallery or health
  },{timeout:3000})
  expect(generateImage).toHaveBeenCalledTimes(1)
 })
+
+it('allows Agent tokens and /api/v1 to cancel queued tasks while blocking destructive task actions', async () => {
+ const fx = fixture({generateImage:vi.fn()},{agentApiToken:'fixture-agent-secret'})
+ seedHistory(fx,[
+  storedJob('queued-v1','queued',{key:'key-queued-v1'}),
+  storedJob('queued-legacy','queued',{key:'key-queued-legacy'}),
+  storedJob('running-job','running',{key:'key-running-job'}),
+ ])
+ const api = request(fx.app)
+ const auth = {Authorization:'Bearer fixture-agent-secret'}
+ const cancelled = await api.post('/api/v1/tasks/queued-v1/cancel').set(auth).send({}).expect(200)
+ expect(cancelled.body).toMatchObject({id:'queued-v1',key:'key-queued-v1',status:'cancelled'})
+ expect(cancelled.body).not.toHaveProperty('workspaceId')
+ expect(cancelled.body).not.toHaveProperty('ownerUserId')
+ // Idempotent repeat cancel
+ const repeat = await api.post('/api/v1/tasks/queued-v1/cancel').set(auth).send({}).expect(200)
+ expect(repeat.body).toMatchObject({id:'queued-v1',status:'cancelled'})
+ // Legacy path with agent token also returns public receipt
+ const legacy = await api.post('/api/generation-tasks/queued-legacy/cancel').set(auth).send({}).expect(200)
+ expect(legacy.body).toMatchObject({id:'queued-legacy',status:'cancelled'})
+ expect(legacy.body).not.toHaveProperty('workspaceId')
+ // Running task cannot be cancelled
+ await api.post('/api/v1/tasks/running-job/cancel').set(auth).send({}).expect(409)
+ // Destructive actions remain forbidden for Agent tokens
+ await api.post('/api/generation-tasks/queued-v1/trash').set(auth).send({}).expect(403)
+ await api.delete('/api/generation-tasks/queued-v1').set(auth).send({confirm:true}).expect(403)
+})

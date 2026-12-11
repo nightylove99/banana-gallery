@@ -105,12 +105,12 @@ def build_parser():
     batch.add_argument("--base-dir", type=Path)
     batch.add_argument("--submit-timeout", type=float, default=180)
 
-    for name in ("status", "wait"):
+    for name in ("status", "wait", "cancel"):
         command = commands.add_parser(name, help=f"{name.capitalize()} one task or a whole batch")
         target = command.add_mutually_exclusive_group(required=True)
         target.add_argument("task_id", nargs="?")
         target.add_argument("--batch", type=Path, metavar="STATE")
-        if name == "status":
+        if name in {"status", "cancel"}:
             target.add_argument("--key", help="Look up a submission by its stable key")
         if name == "wait":
             command.add_argument("--timeout", type=float, default=180)
@@ -222,6 +222,10 @@ def _dispatch(client, args):
         if args.key is not None:
             return client.get_task_status_by_key(args.key)
         return client.batch_status(args.batch) if args.batch else client.get_task_status(args.task_id)
+    if command == "cancel":
+        if args.key is not None:
+            return client.cancel_task_by_key(args.key)
+        return client.batch_cancel(args.batch) if args.batch else client.cancel_task(args.task_id)
     if command == "wait":
         target = args.batch or args.task_id
         wait = client.batch_wait if args.batch else client.wait_for_task

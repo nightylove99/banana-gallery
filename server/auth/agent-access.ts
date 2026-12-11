@@ -11,6 +11,7 @@ const readRoutes = [
 ]
 const writeRoutes = [
   /^\/api\/(?:generation-tasks|references\/upload|v1\/(?:tasks|references\/upload|recipes))\/?$/i,
+  /^\/api\/(?:generation-tasks|v1\/tasks)\/[^/]+\/cancel\/?$/i,
 ]
 
 export const enforceAgentAccess: RequestHandler = (req, res, next) => {

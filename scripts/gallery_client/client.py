@@ -386,6 +386,20 @@ class GalleryClient:
         body, content_type = multipart("image", path, image_bytes(path), fields)
         return self._save_recipe_v1(body=body, content_type=content_type)
 
+    def cancel_task(self, task_id):
+        job = self.runtime.json("POST", f"{TASKS}/{segment(task_id)}/cancel", payload={})
+        return self._normalize_task_status(job)
+
+    def cancel_task_by_key(self, key):
+        job = self.get_task_status_by_key(key)
+        if job.get("deleted"):
+            raise GalleryError("invalid_input", "Submission key belongs to a deleted task",
+                               code="TASK_DELETED", status=409, taskId=job["id"])
+        return self.cancel_task(job["id"])
+
+    def batch_cancel(self, state_path):
+        return self.batch.batch_cancel(state_path)
+
     def batch_status(self, state_path):
         return self.batch.batch_status(state_path)
 

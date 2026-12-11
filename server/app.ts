@@ -2265,6 +2265,14 @@ export function createApp({
     try { await purgeGenerationTask(scope, String(req.params.id)); res.json({ok:true}) }
     catch (error) { res.status(error instanceof TaskError ? error.status : 500).json({error:error instanceof TaskError ? error.message : '清理中断，请重试'}) }
   })
+  app.post('/api/v1/tasks/:id/cancel', async (req, res) => {
+    const scope = requireSessionScope(req, res); if (!scope) return
+    res.set('Cache-Control', 'private, no-store')
+    try {
+      const job = await taskQueue.cancel(scope, String(req.params.id))
+      res.json(agentTask(job))
+    } catch (error) { res.status(error instanceof TaskError ? error.status : 500).json({ error: error instanceof TaskError ? error.message : '任务更新失败' }) }
+  })
   app.post('/api/generation-tasks/:id/:action', async (req, res) => {
     const scope = requireSessionScope(req, res); if (!scope) return
     try {
@@ -2276,7 +2284,7 @@ export function createApp({
         : action === 'trash' ? await taskQueue.trash(scope, id, true)
         : action === 'restore' ? await taskQueue.trash(scope, id, false) : null
       if (!job) throw new TaskError('无效任务操作')
-      res.json(job)
+      res.json(action === 'cancel' && publicTaskResponse(req) ? agentTask(job) : job)
     } catch (error) { res.status(error instanceof TaskError ? error.status : 500).json({ error: error instanceof TaskError ? error.message : '任务更新失败' }) }
   })
 
