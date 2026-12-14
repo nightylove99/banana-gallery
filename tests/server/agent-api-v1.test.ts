@@ -220,3 +220,50 @@ it('resolves work images and reference slots via from-work and supports compact/
   const favOnly = await api.get('/api/v1/works?favorites=true&fields=compact').set(auth).expect(200)
   expect(favOnly.body.items).toEqual([])
 })
+
+it('serves lightweight agent previews, contact sheets, and scoped v1 organization while blocking favorites/deletes', async () => {
+  const { api } = fixture('cloudflare_access')
+  const auth = { Authorization: `Bearer ${token}` }
+  const code = workCode('work')
+
+  // 1. Agent 1024px preview variant on protected asset
+  const preview = await api.get('/api/assets/images/old.png?thumbnail=true&size=agent').set(auth).expect(200)
+  expect(preview.headers['content-type']).toContain('image/webp')
+
+  // 2. Contact sheet JPEG stitched on server
+  const sheet = await api.post('/api/v1/works/contact-sheet').set(auth)
+    .send({ workCodes: [code], tileSize: 256 }).expect(200)
+  expect(sheet.headers['content-type']).toContain('image/jpeg')
+  expect(sheet.headers['x-contact-sheet-codes']).toBe(code)
+  expect(sheet.body.length).toBeGreaterThan(100)
+
+  // 3. Scoped tags & notes updates via /api/v1
+  const tagged = await api.post(`/api/v1/works/${encodeURIComponent(code)}/tags`).set(auth)
+    .send({ add: ['alpha', 'beta'] }).expect(200)
+  expect(tagged.body.tags).toEqual(['alpha', 'beta'])
+  const tagsWithCounts = await api.get('/api/v1/tags?counts=true').set(auth).expect(200)
+  expect(tagsWithCounts.body.items).toEqual([{ tag: 'alpha', count: 1 }, { tag: 'beta', count: 1 }])
+
+  const untagged = await api.post(`/api/v1/works/${encodeURIComponent(code)}/tags`).set(auth)
+    .send({ remove: ['beta'] }).expect(200)
+  expect(untagged.body.tags).toEqual(['alpha'])
+
+  const annotated = await api.post(`/api/v1/works/${encodeURIComponent(code)}/notes`).set(auth)
+    .send({ title: 'Agent Title', notes: 'Checked angle' }).expect(200)
+  expect(annotated.body).toMatchObject({ title: 'Agent Title', notes: 'Checked angle' })
+
+  // 4. Scoped groups create / list / add / remove via /api/v1
+  const group = await api.post('/api/v1/groups').set(auth)
+    .send({ name: 'Agent Picks', assetType: 'work', workCodes: [code] }).expect(201)
+  expect(group.body.imageIds).toEqual(['work'])
+  const groups = await api.get('/api/v1/groups?assetType=work').set(auth).expect(200)
+  expect(groups.body.items).toHaveLength(1)
+  const removed = await api.post(`/api/v1/groups/${encodeURIComponent(group.body.id)}/items`).set(auth)
+    .send({ remove: [code] }).expect(200)
+  expect(removed.body.imageIds).toEqual([])
+
+  // 5. Favorites and destructive routes remain strictly forbidden for Agent tokens
+  await api.patch('/api/images/work').set(auth).send({ favorited: true }).expect(403)
+  await api.delete('/api/images/work').set(auth).expect(403)
+  await api.delete(`/api/groups/${encodeURIComponent(group.body.id)}`).set(auth).expect(403)
+})

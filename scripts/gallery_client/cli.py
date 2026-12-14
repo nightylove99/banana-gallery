@@ -60,6 +60,10 @@ def _watch_submit_options(parser):
                         help="Timeout in seconds when --watch is set (0 waits until settled; default 1800)")
     parser.add_argument("--output-dir", type=Path,
                         help="With --watch, download completed image(s) into this directory")
+    parser.add_argument("--preview", action="store_true",
+                        help="With --watch and --output-dir, download 1024px lightweight WebP previews")
+    parser.add_argument("--contact-sheet", type=Path,
+                        help="With --watch, save a server-stitched JPEG contact sheet of completed work(s) here")
 
 
 def _download_options(parser):
@@ -143,15 +147,27 @@ def build_parser():
         if name == "wait":
             command.add_argument("--timeout", type=float, default=180)
             _download_options(command)
+            command.add_argument("--preview", action="store_true",
+                                 help="Download 1024px lightweight WebP preview instead of full-resolution original")
+            command.add_argument("--contact-sheet", type=Path,
+                                 help="Save a server-stitched JPEG contact sheet of completed work(s) here")
         elif name == "watch":
             command.add_argument("--timeout", type=float, default=1800,
                                  help="Timeout in seconds (0 waits until settled; default 1800)")
             command.add_argument("--output-dir", type=Path,
                                  help="Download completed image(s) into this directory; default: no download")
+            command.add_argument("--preview", action="store_true",
+                                 help="With --output-dir, download 1024px lightweight WebP preview instead of full original")
+            command.add_argument("--contact-sheet", type=Path,
+                                 help="Save a server-stitched JPEG contact sheet of completed work(s) here")
 
     inspect = commands.add_parser("inspect", help="Read one or more works and their frozen generation context")
     inspect.add_argument("codes", nargs="+", metavar="CODE")
     _download_options(inspect)
+    inspect.add_argument("--preview", action="store_true",
+                         help="Download 1024px lightweight WebP preview(s) instead of full-resolution original(s)")
+    inspect.add_argument("--contact-sheet", type=Path,
+                         help="Save a server-stitched JPEG contact sheet of the inspected work(s) here")
     works = commands.add_parser("works", help="List gallery entries newest first, ignoring pins")
     recipes = commands.add_parser("recipes", help="List gallery entries with optional complete prompts")
     for listing in (works, recipes):
@@ -178,6 +194,38 @@ def build_parser():
     save.add_argument("--title")
     save.add_argument("--tag", action="extend", nargs="+")
     save.add_argument("--source-type")
+
+    tags_cmd = commands.add_parser("tags", help="List tags across active gallery entries")
+    tags_cmd.add_argument("--counts", action="store_true", help="Include usage counts sorted descending")
+
+    tag_add = commands.add_parser("tag-add", help="Add tag(s) to one or more active works via /api/v1")
+    tag_add.add_argument("--tag", dest="tags", action="append", required=True)
+    tag_add.add_argument("--code", "--id", dest="codes", action="append", required=True, metavar="CODE")
+
+    tag_remove = commands.add_parser("tag-remove", help="Remove tag(s) from one or more active works via /api/v1")
+    tag_remove.add_argument("--tag", dest="tags", action="append", required=True)
+    tag_remove.add_argument("--code", "--id", dest="codes", action="append", required=True, metavar="CODE")
+
+    annotate = commands.add_parser("annotate", help="Update title and/or notes on an active work via /api/v1")
+    annotate.add_argument("code")
+    annotate.add_argument("--title")
+    annotate.add_argument("--notes")
+
+    groups_cmd = commands.add_parser("groups", help="List collections/groups via /api/v1")
+    groups_cmd.add_argument("--asset-type", choices=("work", "recipe"))
+
+    create_group = commands.add_parser("create-group", help="Create a collection/group via /api/v1")
+    create_group.add_argument("--name", required=True)
+    create_group.add_argument("--asset-type", choices=("work", "recipe"), default="work")
+    create_group.add_argument("--code", "--id", dest="codes", action="append", default=[], metavar="CODE")
+
+    group_add = commands.add_parser("group-add", help="Add work(s) to a collection/group via /api/v1")
+    group_add.add_argument("--group", required=True, metavar="ID_OR_NAME")
+    group_add.add_argument("--code", "--id", dest="codes", action="append", required=True, metavar="CODE")
+
+    group_remove = commands.add_parser("group-remove", help="Remove work(s) from a collection/group via /api/v1")
+    group_remove.add_argument("--group", required=True, metavar="ID_OR_NAME")
+    group_remove.add_argument("--code", "--id", dest="codes", action="append", required=True, metavar="CODE")
 
     submit = commands.add_parser("submit", help="Compatibility alias: iterate with only a new prompt")
     submit.add_argument("--from", dest="source_code", required=True)
@@ -245,8 +293,9 @@ def _prepare(args):
             parsed_replaces.append((slot, source.strip()))
         args.parsed_replace_references = parsed_replaces or None
     if args.command in {"generate", "iterate", "batch"}:
-        if getattr(args, "output_dir", None) is not None and not getattr(args, "watch", False):
-            raise invalid("--output-dir requires --watch")
+        if (getattr(args, "output_dir", None) is not None or getattr(args, "preview", False)
+                or getattr(args, "contact_sheet", None) is not None) and not getattr(args, "watch", False):
+            raise invalid("--output-dir, --preview, and --contact-sheet require --watch")
     if args.command in {"status", "wait", "watch"}:
         provided = sum((bool(args.task_ids), args.batch is not None, args.key is not None))
         if provided != 1:
@@ -261,6 +310,21 @@ def _prepare(args):
             args.manifest_value = _json_input(args.manifest, "manifest")
             if args.base_dir is None and args.manifest != "-":
                 args.base_dir = Path(args.manifest).expanduser().resolve().parent
+
+
+def _attach_contact_sheet(client, result, sheet_path):
+    if sheet_path is None:
+        return result
+    codes = []
+    if isinstance(result.get("items"), list):
+        for item in result["items"]:
+            if isinstance(item, dict) and item.get("workCode"):
+                codes.append(item["workCode"])
+    elif result.get("workCode"):
+        codes.append(result["workCode"])
+    if codes:
+        result["contactSheetPath"] = client.build_contact_sheet(codes[:16], sheet_path)
+    return result
 
 
 def _dispatch(client, args):
@@ -285,8 +349,10 @@ def _dispatch(client, args):
                                        clear_references=args.clear_references, **params)
         if getattr(args, "watch", False) and submitted.get("id") and not submitted.get("failure"):
             print(f"Submitted task: {submitted['id']} (key={args.key})", file=sys.stderr, flush=True)
-            return client.watch_task(submitted["id"], timeout=args.watch_timeout,
-                                     output_dir=args.output_dir, download=args.output_dir is not None)
+            watched = client.watch_task(submitted["id"], timeout=args.watch_timeout,
+                                        output_dir=args.output_dir, download=args.output_dir is not None,
+                                        preview=args.preview)
+            return _attach_contact_sheet(client, watched, args.contact_sheet)
         return submitted
     if command == "batch":
         if args.resume:
@@ -296,8 +362,10 @@ def _dispatch(client, args):
                                             base_dir=args.base_dir, timeout=args.submit_timeout)
         if getattr(args, "watch", False):
             print(f"Batch state: {submitted['statePath']}", file=sys.stderr, flush=True)
-            return client.batch_watch(submitted["statePath"], timeout=args.watch_timeout,
-                                      output_dir=args.output_dir, download=args.output_dir is not None)
+            watched = client.batch_watch(submitted["statePath"], timeout=args.watch_timeout,
+                                         output_dir=args.output_dir, download=args.output_dir is not None,
+                                         preview=args.preview)
+            return _attach_contact_sheet(client, watched, args.contact_sheet)
         return submitted
     if command == "status":
         if args.key is not None:
@@ -311,26 +379,62 @@ def _dispatch(client, args):
         return client.batch_cancel(args.batch) if args.batch else client.cancel_task(args.task_id)
     if command == "wait":
         if args.key is not None:
-            return client.wait_for_key(args.key, timeout=args.timeout, output_dir=args.output_dir, download=not args.no_download)
-        if args.batch:
-            return client.batch_wait(args.batch, timeout=args.timeout, output_dir=args.output_dir, download=not args.no_download)
-        if len(args.task_ids) == 1:
-            return client.wait_for_task(args.task_ids[0], timeout=args.timeout, output_dir=args.output_dir, download=not args.no_download)
-        return client.wait_for_tasks(args.task_ids, timeout=args.timeout, output_dir=args.output_dir, download=not args.no_download)
+            res = client.wait_for_key(args.key, timeout=args.timeout, output_dir=args.output_dir,
+                                      download=not args.no_download, preview=args.preview)
+        elif args.batch:
+            res = client.batch_wait(args.batch, timeout=args.timeout, output_dir=args.output_dir,
+                                    download=not args.no_download, preview=args.preview)
+        elif len(args.task_ids) == 1:
+            res = client.wait_for_task(args.task_ids[0], timeout=args.timeout, output_dir=args.output_dir,
+                                       download=not args.no_download, preview=args.preview)
+        else:
+            res = client.wait_for_tasks(args.task_ids, timeout=args.timeout, output_dir=args.output_dir,
+                                        download=not args.no_download, preview=args.preview)
+        return _attach_contact_sheet(client, res, args.contact_sheet)
     if command == "watch":
         download = args.output_dir is not None
         if args.key is not None:
-            return client.wait_for_key(args.key, timeout=args.timeout, output_dir=args.output_dir,
-                                       download=download, use_sse=True, allow_infinite=True)
-        if args.batch:
-            return client.batch_watch(args.batch, timeout=args.timeout, output_dir=args.output_dir, download=download)
-        if len(args.task_ids) == 1:
-            return client.watch_task(args.task_ids[0], timeout=args.timeout, output_dir=args.output_dir, download=download)
-        return client.watch_tasks(args.task_ids, timeout=args.timeout, output_dir=args.output_dir, download=download)
+            res = client.wait_for_key(args.key, timeout=args.timeout, output_dir=args.output_dir,
+                                      download=download, use_sse=True, allow_infinite=True, preview=args.preview)
+        elif args.batch:
+            res = client.batch_watch(args.batch, timeout=args.timeout, output_dir=args.output_dir,
+                                     download=download, preview=args.preview)
+        elif len(args.task_ids) == 1:
+            res = client.watch_task(args.task_ids[0], timeout=args.timeout, output_dir=args.output_dir,
+                                    download=download, preview=args.preview)
+        else:
+            res = client.watch_tasks(args.task_ids, timeout=args.timeout, output_dir=args.output_dir,
+                                     download=download, preview=args.preview)
+        return _attach_contact_sheet(client, res, args.contact_sheet)
     if command == "inspect":
         if len(args.codes) == 1:
-            return client.inspect_work(args.codes[0], output_dir=args.output_dir, download=not args.no_download)
-        return client.inspect_works(args.codes, output_dir=args.output_dir, download=not args.no_download)
+            res = client.inspect_work(args.codes[0], output_dir=args.output_dir,
+                                      download=not args.no_download, preview=args.preview)
+        else:
+            res = client.inspect_works(args.codes, output_dir=args.output_dir,
+                                       download=not args.no_download, preview=args.preview)
+        return _attach_contact_sheet(client, res, args.contact_sheet)
+    if command == "tags":
+        return client.list_tags(counts=args.counts)
+    if command in {"tag-add", "tag-remove"}:
+        results = [
+            client.update_work_tags(code, add=args.tags if command == "tag-add" else None,
+                                    remove=args.tags if command == "tag-remove" else None)
+            for code in args.codes
+        ]
+        return results[0] if len(results) == 1 else {"items": results}
+    if command == "annotate":
+        return client.update_work_notes(args.code, notes=args.notes, title=args.title)
+    if command == "groups":
+        return client.list_groups(asset_type=args.asset_type)
+    if command == "create-group":
+        return client.create_group(args.name, asset_type=args.asset_type, work_codes=args.codes)
+    if command in {"group-add", "group-remove"}:
+        return client.update_group_items(
+            args.group,
+            add=args.codes if command == "group-add" else None,
+            remove=args.codes if command == "group-remove" else None,
+        )
     if command in {"works", "recipes", "history"}:
         params = {field: getattr(args, field) for field in ("from_date", "to_date", "limit", "cursor")}
         if command == "history":

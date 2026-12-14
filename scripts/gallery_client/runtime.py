@@ -428,7 +428,7 @@ class Runtime:
                 time.sleep(min(.25, remaining(deadline)))
             return EnsureResult(self.api_base, True, *result)
 
-    def download_asset(self, url, output_dir=None, *, deadline=None):
+    def download_asset(self, url, output_dir=None, *, deadline=None, preview=False):
         if not isinstance(url, str):
             raise invalid("Invalid Gallery asset URL")
         match = re.fullmatch(r"/api/assets/(images|references)/([^/?#]+)", url)
@@ -439,7 +439,8 @@ class Runtime:
             name = asset_filename(unquote(encoded, errors="strict"))
         except UnicodeError as error:
             raise invalid("Invalid Gallery asset URL encoding") from error
-        path = f"/api/assets/{kind}/{quote(name, safe='')}"
+        use_preview = bool(preview and kind == "images")
+        path = f"/api/assets/{kind}/{quote(name, safe='')}" + ("?thumbnail=true&size=agent" if use_preview else "")
         with self.download_lock:
             try:
                 if output_dir is None:
@@ -452,7 +453,11 @@ class Runtime:
                 if cached and cached.is_file() and not cached.is_symlink():
                     return str(cached)
                 directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-                destination = directory / (name if kind == "images" else f"reference-{name}")
+                if use_preview:
+                    base_name = f"{Path(name).stem}-preview.webp"
+                else:
+                    base_name = name if kind == "images" else f"reference-{name}"
+                destination = directory / base_name
                 # Images and references can have colliding names in older galleries.
                 if any(other == destination and key != cache_key for key, other in self.downloads.items()):
                     digest = hashlib.sha256(path.encode()).hexdigest()[:12]
@@ -462,6 +467,25 @@ class Runtime:
                 raise GalleryError("save_failed", f"Cannot write downloaded asset: {error}") from error
             self.downloads[cache_key] = destination
             return str(destination)
+
+    def download_contact_sheet(self, work_codes, destination, *, tile_size=512, deadline=None):
+        codes = [str(c).strip() for c in work_codes if str(c).strip()]
+        if not codes:
+            raise invalid("Contact sheet requires at least one work code")
+        target = Path(destination).expanduser().resolve()
+        target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        body = json.dumps({"workCodes": codes, "tileSize": tile_size}, ensure_ascii=True, allow_nan=False).encode()
+        with self.open("POST", "/api/v1/works/contact-sheet", body=body,
+                       content_type="application/json", accept="image/jpeg", deadline=deadline) as response:
+            data = response.read()
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        return str(target)
 
     def _download(self, path, destination, deadline):
         staged = None

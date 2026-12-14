@@ -877,3 +877,62 @@ class GalleryClientTest(unittest.TestCase):
             self.assertIn("tag=t1", works_queries[-1])
             self.assertIn("fields=compact", works_queries[-1])
             self.assertIn("limit=150", works_queries[-1])
+
+    def test_phase3_preview_contact_sheet_and_v1_org_commands(self):
+        seen_paths = []
+
+        def api(method, path, body):
+            seen_paths.append((method, path))
+            if method == "GET" and path == "/api/assets/images/work.png?thumbnail=true&size=agent":
+                return (200, {"Content-Type": "image/webp"}, b"webp-preview-bytes")
+            if method == "POST" and path == "/api/v1/works/contact-sheet":
+                req = json.loads(body)
+                self.assertEqual(req["workCodes"], ["#W1", "#W2"])
+                return (200, {"Content-Type": "image/jpeg"}, b"jpeg-sheet-bytes")
+            if method == "GET" and path.startswith("/api/gallery/works/by-code/") and path.endswith("/context"):
+                code = path.split("/")[-2].replace("%23", "#")
+                return reply({"id": f"id-{code}", "workCode": code, "prompt": "p", "imageUrl": "/api/assets/images/work.png", "references": []})
+            if method == "GET" and path == "/api/v1/tags?counts=true":
+                return reply({"items": [{"tag": "city", "count": 5}]})
+            if method == "POST" and path == "/api/v1/works/%23W1/tags":
+                req = json.loads(body)
+                return reply({"id": "id-1", "workCode": "#W1", "tags": req.get("add", []), "version": 2})
+            if method == "POST" and path == "/api/v1/works/%23W1/notes":
+                req = json.loads(body)
+                return reply({"id": "id-1", "workCode": "#W1", "title": req.get("title", ""), "notes": req.get("notes", ""), "version": 3})
+            if method == "POST" and path == "/api/v1/groups":
+                req = json.loads(body)
+                return reply({"id": "grp-1", "name": req["name"], "assetType": req["assetType"], "imageIds": ["id-1"]}, 201)
+            if method == "POST" and path == "/api/v1/groups/grp-1/items":
+                return reply({"id": "grp-1", "name": "Set", "assetType": "work", "imageIds": ["id-1", "id-2"]})
+            return self.api(method, path, body)
+
+        import io
+        from gallery_client import cli
+
+        with mock_server(api) as url:
+            out_dir = self.root / "previews"
+            sheet_file = self.root / "sheet.jpg"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli.main([
+                    "--api-base", url, "--no-start", "inspect", "#W1", "#W2",
+                    "--output-dir", str(out_dir), "--preview", "--contact-sheet", str(sheet_file),
+                ])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(out.getvalue())
+            self.assertTrue(parsed["items"][0]["imagePath"].endswith("-preview.webp"))
+            self.assertEqual(Path(parsed["contactSheetPath"]).read_bytes(), b"jpeg-sheet-bytes")
+
+            for argv, check in [
+                (["tags", "--counts"], lambda r: r["items"][0]["tag"] == "city"),
+                (["tag-add", "--tag", "city", "--code", "#W1"], lambda r: r["tags"] == ["city"]),
+                (["annotate", "#W1", "--title", "T", "--notes", "N"], lambda r: r["notes"] == "N"),
+                (["create-group", "--name", "Set", "--code", "#W1"], lambda r: r["id"] == "grp-1"),
+                (["group-add", "--group", "grp-1", "--code", "#W2"], lambda r: len(r["imageIds"]) == 2),
+            ]:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = cli.main(["--api-base", url, "--no-start", *argv])
+                self.assertEqual(rc, 0, f"failed argv={argv}: {out.getvalue()}")
+                self.assertTrue(check(json.loads(out.getvalue())))

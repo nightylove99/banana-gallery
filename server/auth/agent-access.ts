@@ -7,11 +7,13 @@ const readRoutes = [
   /^\/api\/gallery\/works\/by-code\/[^/]+\/context\/?$/i,
   /^\/api\/assets\/(?:images|references)\/[^/]+\/?$/i,
   /^\/api\/(?:generation-tasks|v1\/tasks)(?:\/(?:by-key\/)?[^/]+)?\/?$/i,
-  /^\/api\/v1\/(?:models|works|recipes|works\/[^/]+\/context)\/?$/i,
+  /^\/api\/v1\/(?:models|works|recipes|tags|groups|works\/[^/]+\/context)\/?$/i,
 ]
 const writeRoutes = [
-  /^\/api\/(?:generation-tasks|references\/upload|v1\/(?:tasks|references\/upload|references\/from-work|recipes))\/?$/i,
+  /^\/api\/(?:generation-tasks|references\/upload|v1\/(?:tasks|references\/upload|references\/from-work|recipes|groups|works\/contact-sheet))\/?$/i,
   /^\/api\/(?:generation-tasks|v1\/tasks)\/[^/]+\/cancel\/?$/i,
+  /^\/api\/v1\/works\/[^/]+\/(?:tags|notes)\/?$/i,
+  /^\/api\/v1\/groups\/[^/]+\/items\/?$/i,
 ]
 
 export const enforceAgentAccess: RequestHandler = (req, res, next) => {

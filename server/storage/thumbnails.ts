@@ -6,12 +6,13 @@ import sharp from 'sharp'
 import { readSharpInput } from './sharp-input.js'
 
 type ThumbnailPriority = 'foreground' | 'background'
-export type ThumbnailSize = 'standard' | 'preview'
+export type ThumbnailSize = 'standard' | 'preview' | 'agent'
 
 const STANDARD_FORMAT_VERSION = 'thumbnails-v3-standard'
 const THUMBNAIL_FORMATS = {
  standard: { version: STANDARD_FORMAT_VERSION, width: 480, height: 720, quality: 75 },
  preview: { version: 'thumbnails-v1-preview', width: 1920, height: 1920, quality: 82 },
+ agent: { version: 'thumbnails-v1-agent', width: 1024, height: 1024, quality: 80 },
 }
 const CACHE_FILE = /^[a-f0-9]{64}\.webp$/
 const ORPHAN_GRACE_MS = 60_000

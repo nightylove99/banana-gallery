@@ -230,20 +230,23 @@ class GalleryClient:
         inputs = self._canonical_input(definition, options, prompt, resolved_refs, len(local_refs), reference_notes)
         return self.submission.submit(key, inputs, local_refs, deadline, progress)
 
-    def inspect_work(self, code, *, output_dir=None, download=False):
+    def inspect_work(self, code, *, output_dir=None, download=False, preview=False):
         context = _object(self.runtime.json("GET", f"/api/gallery/works/by-code/{segment(code)}/context"),
                           "work context", "id")
         if download:
-            context["imagePath"] = self.download_asset(context.get("imageUrl"), output_dir)
+            context["imagePath"] = self.download_asset(context.get("imageUrl"), output_dir, preview=preview)
             for reference in context.get("references", []):
                 reference["path"] = self.download_asset(reference.get("url"), output_dir)
         return context
 
-    def inspect_works(self, codes, *, output_dir=None, download=False):
-        return {"items": [self.inspect_work(code, output_dir=output_dir, download=download) for code in codes]}
+    def inspect_works(self, codes, *, output_dir=None, download=False, preview=False):
+        return {"items": [self.inspect_work(code, output_dir=output_dir, download=download, preview=preview) for code in codes]}
 
-    def download_asset(self, url, output_dir=None):
-        return self.runtime.download_asset(url, output_dir)
+    def download_asset(self, url, output_dir=None, *, preview=False):
+        return self.runtime.download_asset(url, output_dir, preview=preview)
+
+    def build_contact_sheet(self, work_codes, output_path, *, tile_size=512):
+        return self.runtime.download_contact_sheet(work_codes, output_path, tile_size=tile_size)
 
     def iterate(self, code, key, *, prompt=None, provider=None, model=None, aspect_ratio=None,
                 image_size=None, quality=None, references=None, append_references=None,
@@ -385,7 +388,8 @@ class GalleryClient:
                     continue
                 raise
 
-    def wait_for_task(self, task_id, timeout=180, output_dir=None, download=True, *, use_sse=False, allow_infinite=False):
+    def wait_for_task(self, task_id, timeout=180, output_dir=None, download=True, *,
+                      use_sse=False, allow_infinite=False, preview=False):
         segment(task_id)
         deadline = timeout_deadline(timeout, allow_infinite=allow_infinite)
         if use_sse:
@@ -398,7 +402,7 @@ class GalleryClient:
                     else:
                         job = self._task_status(task_id, deadline)
                     if self._saved(job) and download:
-                        job = self._download_task(job, output_dir, deadline)
+                        job = self._download_task(job, output_dir, deadline, preview=preview)
                     return job
             except GalleryError as error:
                 if error.category != "timeout":
@@ -416,7 +420,7 @@ class GalleryClient:
                 job = self._task_status(task_id, deadline)
                 if self._saved(job):
                     if download:
-                        job = self._download_task(job, output_dir, deadline)
+                        job = self._download_task(job, output_dir, deadline, preview=preview)
                     return job
                 if job.get("failure") or job["status"] in TERMINAL_FAILURES:
                     return job
@@ -429,7 +433,8 @@ class GalleryClient:
                 job["failure"] = classify_failure(job)
                 return job
 
-    def wait_for_tasks(self, task_ids, timeout=180, output_dir=None, download=True, *, use_sse=False, allow_infinite=False):
+    def wait_for_tasks(self, task_ids, timeout=180, output_dir=None, download=True, *,
+                       use_sse=False, allow_infinite=False, preview=False):
         for task_id in task_ids:
             segment(task_id)
         deadline = timeout_deadline(timeout, allow_infinite=allow_infinite)
@@ -448,7 +453,7 @@ class GalleryClient:
                         else:
                             job = self._normalize_task_status(raw)
                             if download and self._saved(job):
-                                job = self._download_task(job, output_dir, deadline)
+                                job = self._download_task(job, output_dir, deadline, preview=preview)
                             by_id[tid] = job
                     return self._summarize_tasks([by_id[tid] for tid in task_ids])
             except GalleryError as error:
@@ -468,7 +473,7 @@ class GalleryClient:
                         continue
                     job = self._task_status(tid, deadline)
                     if download and self._saved(job) and tid not in downloaded:
-                        job = self._download_task(job, output_dir, deadline)
+                        job = self._download_task(job, output_dir, deadline, preview=preview)
                         downloaded.add(tid)
                     by_id[tid] = job
                 summary = self._summarize_tasks([by_id[tid] for tid in task_ids])
@@ -481,25 +486,26 @@ class GalleryClient:
                     raise
                 return self._summarize_tasks([by_id[tid] for tid in task_ids], timed_out=True)
 
-    def watch_task(self, task_id, timeout=1800, output_dir=None, download=False):
+    def watch_task(self, task_id, timeout=1800, output_dir=None, download=False, *, preview=False):
         return self.wait_for_task(task_id, timeout=timeout, output_dir=output_dir, download=download,
-                                  use_sse=True, allow_infinite=True)
+                                  use_sse=True, allow_infinite=True, preview=preview)
 
-    def watch_tasks(self, task_ids, timeout=1800, output_dir=None, download=False):
+    def watch_tasks(self, task_ids, timeout=1800, output_dir=None, download=False, *, preview=False):
         return self.wait_for_tasks(task_ids, timeout=timeout, output_dir=output_dir, download=download,
-                                   use_sse=True, allow_infinite=True)
+                                   use_sse=True, allow_infinite=True, preview=preview)
 
-    def wait_for_key(self, key, timeout=180, output_dir=None, download=True, *, use_sse=False, allow_infinite=False):
+    def wait_for_key(self, key, timeout=180, output_dir=None, download=True, *,
+                     use_sse=False, allow_infinite=False, preview=False):
         job = self.get_task_status_by_key(key)
         if self._is_settled_job(job):
             if download and self._saved(job):
-                return self._download_task(job, output_dir)
+                return self._download_task(job, output_dir, preview=preview)
             return job
         return self.wait_for_task(job["id"], timeout=timeout, output_dir=output_dir, download=download,
-                                  use_sse=use_sse, allow_infinite=allow_infinite)
+                                  use_sse=use_sse, allow_infinite=allow_infinite, preview=preview)
 
-    def batch_watch(self, state_path, timeout=1800, output_dir=None, download=False):
-        return self.batch.batch_watch(state_path, timeout=timeout, output_dir=output_dir, download=download)
+    def batch_watch(self, state_path, timeout=1800, output_dir=None, download=False, *, preview=False):
+        return self.batch.batch_watch(state_path, timeout=timeout, output_dir=output_dir, download=download, preview=preview)
 
     def _task_status(self, task_id, deadline=None):
         job = self.runtime.json("GET", f"{TASKS}/{segment(task_id)}", deadline=deadline)
@@ -526,14 +532,14 @@ class GalleryClient:
         return (job["status"] == "completed" and job.get("workCode")
                 and not job.get("workSavePending") and not job.get("failure"))
 
-    def _download_task(self, job, output_dir, deadline=None):
+    def _download_task(self, job, output_dir, deadline=None, *, preview=False):
         try:
             image_url = (job.get("result") or {}).get("imageUrl")
             if not image_url:
                 context = _object(self.runtime.json("GET", f"/api/gallery/works/by-code/{segment(job['workCode'])}/context",
                                                    deadline=deadline), "work context", "imageUrl")
                 image_url = context["imageUrl"]
-            return {**job, "imagePath": self.runtime.download_asset(image_url, output_dir, deadline=deadline)}
+            return {**job, "imagePath": self.runtime.download_asset(image_url, output_dir, deadline=deadline, preview=preview)}
         except GalleryError as error:
             return {**job, "failure": error.as_dict()}
 
@@ -637,8 +643,55 @@ class GalleryClient:
     def batch_status(self, state_path):
         return self.batch.batch_status(state_path)
 
-    def batch_wait(self, state_path, timeout=180, output_dir=None, download=True):
-        return self.batch.batch_wait(state_path, timeout, output_dir, download)
+    def batch_wait(self, state_path, timeout=180, output_dir=None, download=True, *, preview=False):
+        return self.batch.batch_wait(state_path, timeout, output_dir, download, preview=preview)
+
+    def list_tags(self, *, counts=False):
+        path = "/api/v1/tags?counts=true" if counts else "/api/v1/tags"
+        return _object(self.runtime.json("GET", path), "tags", "items")
+
+    def update_work_tags(self, code, *, add=None, remove=None):
+        payload = {}
+        if add:
+            payload["add"] = list(add)
+        if remove:
+            payload["remove"] = list(remove)
+        if not payload:
+            raise invalid("At least one tag to add or remove is required")
+        return _object(self.runtime.json("POST", f"/api/v1/works/{segment(code)}/tags", payload),
+                       "work tags", "workCode")
+
+    def update_work_notes(self, code, *, notes=None, title=None):
+        payload = {}
+        if notes is not None:
+            payload["notes"] = notes
+        if title is not None:
+            payload["title"] = title
+        if not payload:
+            raise invalid("Provide --notes and/or --title")
+        return _object(self.runtime.json("POST", f"/api/v1/works/{segment(code)}/notes", payload),
+                       "work notes", "workCode")
+
+    def list_groups(self, *, asset_type=None):
+        path = "/api/v1/groups" + (f"?{urlencode({'assetType': asset_type})}" if asset_type else "")
+        return _object(self.runtime.json("GET", path), "groups", "items")
+
+    def create_group(self, name, *, asset_type="work", work_codes=None):
+        payload = {"name": name, "assetType": asset_type}
+        if work_codes:
+            payload["workCodes"] = list(work_codes)
+        return _object(self.runtime.json("POST", "/api/v1/groups", payload), "group", "id")
+
+    def update_group_items(self, group_ref, *, add=None, remove=None):
+        payload = {}
+        if add:
+            payload["add"] = list(add)
+        if remove:
+            payload["remove"] = list(remove)
+        if not payload:
+            raise invalid("At least one work code/ID to add or remove is required")
+        return _object(self.runtime.json("POST", f"/api/v1/groups/{segment(group_ref)}/items", payload),
+                       "group", "id")
 
 
 class LegacyAdapter:

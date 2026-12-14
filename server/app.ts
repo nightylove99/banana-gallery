@@ -909,7 +909,7 @@ export function createApp({
       const key = `${kind}/${filename}`
       if (req.query.size !== undefined) {
         const size = req.query.size
-        if (size !== 'preview' && size !== 'standard') return res.status(400).json({ error: '缩略图尺寸无效' })
+        if (size !== 'preview' && size !== 'standard' && size !== 'agent') return res.status(400).json({ error: '缩略图尺寸无效' })
         try {
           const version = req.query.v === undefined ? undefined : await thumbnailVersion(filePath)
           if (res.destroyed) return
@@ -2562,6 +2562,256 @@ export function createApp({
     }
 
     res.json([...tagSet].sort())
+  })
+
+  app.get('/api/v1/tags', async (req, res) => {
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    const counts = new Map<string, number>()
+    for (const image of await galleryRepository.listImages(scope)) {
+      if (!isAvailableWork(image)) continue
+      for (const tag of new Set(image.tags)) {
+        const clean = tag.trim()
+        if (clean) counts.set(clean, (counts.get(clean) ?? 0) + 1)
+      }
+    }
+    if (req.query.counts === 'true') {
+      const items = [...counts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([tag, count]) => ({ tag, count }))
+      return res.json({ items })
+    }
+    res.json({ items: [...counts.keys()].sort() })
+  })
+
+  app.get('/api/v1/groups', async (req, res) => {
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    const assetType = typeof req.query.assetType === 'string' ? req.query.assetType : undefined
+    if (assetType && assetType !== 'work' && assetType !== 'recipe') {
+      return res.status(400).json({ error: 'assetType 必须为 work 或 recipe', code: 'INVALID_ASSET_TYPE' })
+    }
+    const resources = await galleryRepository.readResources?.(scope)
+    let groups = resources?.groups ?? []
+    if (assetType) groups = groups.filter(group => group.assetType === assetType)
+    res.json({ items: groups })
+  })
+
+  app.post('/api/v1/groups', async (req, res) => {
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : ''
+    const assetType = req.body?.assetType === undefined ? 'work' : req.body.assetType
+    if (!name || name.length > 80) return res.status(400).json({ error: '收藏夹名称无效（1–80 字符）', code: 'INVALID_GROUP_NAME' })
+    if (assetType !== 'work' && assetType !== 'recipe') {
+      return res.status(400).json({ error: 'assetType 必须为 work 或 recipe', code: 'INVALID_ASSET_TYPE' })
+    }
+    const rawRefs: unknown[] = Array.isArray(req.body?.workCodes) ? req.body.workCodes
+      : Array.isArray(req.body?.imageIds) ? req.body.imageIds : []
+    if (!rawRefs.every(item => typeof item === 'string')) {
+      return res.status(400).json({ error: 'workCodes 必须为字符串数组', code: 'INVALID_WORK_CODES' })
+    }
+
+    const created = await writeCoordinator.run(async () => {
+      const images = (await galleryRepository.listImages(scope)).filter(isAvailableWork)
+      const byId = new Map(images.map(img => [img.id, img.id]))
+      const byCode = new Map(images.map(img => [workCode(img.id), img.id]))
+      const imageIds: string[] = []
+      const seen = new Set<string>()
+      for (const ref of rawRefs as string[]) {
+        const clean = ref.trim()
+        if (!clean) continue
+        const resolved = byId.get(clean) ?? byCode.get('#' + clean.replace(/^#/, '').toUpperCase())
+        if (!resolved) return { error: `找不到可用条目：${clean}`, status: 404 as const }
+        if (!seen.has(resolved)) { seen.add(resolved); imageIds.push(resolved) }
+      }
+      const resources = (await galleryRepository.readResources?.(scope)) ?? {}
+      const groups = [...(resources.groups ?? [])]
+      const now = new Date().toISOString()
+      const group = {
+        id: randomUUID(),
+        name,
+        assetType: assetType as 'work' | 'recipe',
+        imageIds,
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      }
+      groups.push(group)
+      await galleryRepository.saveResources!({ ...resources, groups }, scope)
+      return { group }
+    })
+    if ('error' in created && created.status !== undefined) return res.status(created.status).json({ error: created.error, code: 'WORK_NOT_FOUND' })
+    res.status(201).json(created.group)
+  })
+
+  app.post<{ id: string }>('/api/v1/groups/:id/items', async (req, res) => {
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    const targetRef = req.params.id.trim()
+    const addRaw: unknown[] = Array.isArray(req.body?.add) ? req.body.add : []
+    const removeRaw: unknown[] = Array.isArray(req.body?.remove) ? req.body.remove : []
+    if ((!addRaw.length && !removeRaw.length) ||
+        !addRaw.every(v => typeof v === 'string') || !removeRaw.every(v => typeof v === 'string')) {
+      return res.status(400).json({ error: '请提供有效的 add 或 remove 条目数组', code: 'INVALID_GROUP_ITEMS' })
+    }
+
+    const updated = await writeCoordinator.run(async () => {
+      const resources = (await galleryRepository.readResources?.(scope)) ?? {}
+      const groups = [...(resources.groups ?? [])]
+      let index = groups.findIndex(g => g.id === targetRef)
+      if (index < 0) {
+        const nameMatches = groups.map((g, i) => ({ g, i })).filter(({ g }) => g.name === targetRef)
+        if (nameMatches.length === 1) index = nameMatches[0].i
+        else if (nameMatches.length > 1) return { error: `存在多个同名收藏夹「${targetRef}」，请使用 ID`, status: 409 as const, code: 'GROUP_AMBIGUOUS' }
+      }
+      if (index < 0) return { error: `找不到收藏夹：${targetRef}`, status: 404 as const, code: 'GROUP_NOT_FOUND' }
+
+      const images = (await galleryRepository.listImages(scope)).filter(isAvailableWork)
+      const byId = new Map(images.map(img => [img.id, img.id]))
+      const byCode = new Map(images.map(img => [workCode(img.id), img.id]))
+      const resolveRef = (ref: string) => {
+        const clean = ref.trim()
+        return byId.get(clean) ?? byCode.get('#' + clean.replace(/^#/, '').toUpperCase())
+      }
+      const addIds: string[] = []
+      for (const ref of addRaw as string[]) {
+        const resolved = resolveRef(ref)
+        if (!resolved) return { error: `找不到可用条目：${ref}`, status: 404 as const, code: 'WORK_NOT_FOUND' }
+        addIds.push(resolved)
+      }
+      const removeIds = new Set<string>()
+      for (const ref of removeRaw as string[]) {
+        const resolved = resolveRef(ref)
+        removeIds.add(resolved ?? ref.trim())
+      }
+
+      const current = groups[index]
+      const merged = [...new Set([...(current.imageIds ?? []), ...addIds])].filter(id => !removeIds.has(id))
+      const next = { ...current, imageIds: merged, version: (current.version ?? 0) + 1, updatedAt: new Date().toISOString() }
+      groups[index] = next
+      await galleryRepository.saveResources!({ ...resources, groups }, scope)
+      return { group: next }
+    })
+    if ('error' in updated && updated.status !== undefined) return res.status(updated.status).json({ error: updated.error, code: updated.code })
+    res.json(updated.group)
+  })
+
+  app.post<{ code: string }>('/api/v1/works/:code/tags', async (req, res) => {
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    const addRaw: unknown[] = Array.isArray(req.body?.add) ? req.body.add : []
+    const removeRaw: unknown[] = Array.isArray(req.body?.remove) ? req.body.remove : []
+    if ((!addRaw.length && !removeRaw.length) ||
+        !addRaw.every(v => typeof v === 'string') || !removeRaw.every(v => typeof v === 'string')) {
+      return res.status(400).json({ error: '请提供有效的 add 或 remove 标签数组', code: 'INVALID_TAGS' })
+    }
+    const code = '#' + req.params.code.replace(/^#/, '').toUpperCase()
+    const outcome = await writeCoordinator.run(async () => {
+      const images = await galleryRepository.listImages(scope)
+      const matches = images.filter(img => isAvailableWork(img) && workCode(img.id) === code)
+      if (!matches.length) return { error: '找不到该图片编号', status: 404 as const, code: 'WORK_NOT_FOUND' }
+      if (matches.length > 1) return { error: '该图片编号对应多个图库条目', status: 409 as const, code: 'WORK_AMBIGUOUS' }
+      const target = matches[0]
+      const removeSet = new Set((removeRaw as string[]).map(t => t.trim()).filter(Boolean))
+      const nextTags = [...new Set([
+        ...target.tags.filter(t => !removeSet.has(t)),
+        ...(addRaw as string[]).map(t => t.trim()).filter(t => t && !removeSet.has(t)),
+      ])]
+      const next = { ...target, tags: nextTags, version: (target.version ?? 0) + 1, updatedAt: new Date().toISOString() }
+      const idx = images.indexOf(target)
+      const updatedImages = [...images]
+      updatedImages[idx] = next
+      await galleryRepository.saveImages(updatedImages, scope)
+      return { id: next.id, workCode: code, tags: next.tags, version: next.version }
+    })
+    if ('error' in outcome && outcome.status !== undefined) return res.status(outcome.status).json({ error: outcome.error, code: outcome.code })
+    res.json(outcome)
+  })
+
+  app.post<{ code: string }>('/api/v1/works/:code/notes', async (req, res) => {
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    const hasNotes = typeof req.body?.notes === 'string'
+    const hasTitle = typeof req.body?.title === 'string'
+    if (!hasNotes && !hasTitle) {
+      return res.status(400).json({ error: '请提供 notes 或 title 字符串', code: 'INVALID_NOTES' })
+    }
+    const code = '#' + req.params.code.replace(/^#/, '').toUpperCase()
+    const outcome = await writeCoordinator.run(async () => {
+      const images = await galleryRepository.listImages(scope)
+      const matches = images.filter(img => isAvailableWork(img) && workCode(img.id) === code)
+      if (!matches.length) return { error: '找不到该图片编号', status: 404 as const, code: 'WORK_NOT_FOUND' }
+      if (matches.length > 1) return { error: '该图片编号对应多个图库条目', status: 409 as const, code: 'WORK_AMBIGUOUS' }
+      const target = matches[0]
+      const next: GalleryImage = {
+        ...target,
+        ...(hasNotes ? { notes: req.body.notes } : {}),
+        ...(hasTitle ? { title: req.body.title } : {}),
+        version: (target.version ?? 0) + 1,
+        updatedAt: new Date().toISOString(),
+      }
+      const idx = images.indexOf(target)
+      const updatedImages = [...images]
+      updatedImages[idx] = next
+      await galleryRepository.saveImages(updatedImages, scope)
+      return { id: next.id, workCode: code, title: next.title ?? '', notes: next.notes ?? '', version: next.version }
+    })
+    if ('error' in outcome && outcome.status !== undefined) return res.status(outcome.status).json({ error: outcome.error, code: outcome.code })
+    res.json(outcome)
+  })
+
+  app.post('/api/v1/works/contact-sheet', async (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    const rawCodes: unknown = req.body?.workCodes
+    if (!Array.isArray(rawCodes) || !rawCodes.length || rawCodes.length > 16 || !rawCodes.every(c => typeof c === 'string' && c.trim())) {
+      return res.status(400).json({ error: '请提供 1–16 个作品编号', code: 'INVALID_WORK_CODES' })
+    }
+    const tileSize = req.body?.tileSize === undefined ? 512 : Number(req.body.tileSize)
+    if (!Number.isInteger(tileSize) || tileSize < 256 || tileSize > 768) {
+      return res.status(400).json({ error: 'tileSize 须为 256–768 的整数', code: 'INVALID_TILE_SIZE' })
+    }
+    const works = (await galleryRepository.listImages(scope)).filter(isAvailableWork)
+    const byCode = new Map(works.map(w => [workCode(w.id), w]))
+    const resolved: Array<{ code: string; filePath: string }> = []
+    for (const raw of rawCodes as string[]) {
+      const code = '#' + raw.trim().replace(/^#/, '').toUpperCase()
+      const img = byCode.get(code)
+      const filename = img && sanitizeAssetFilename(img.filename)
+      const filePath = filename ? assetStorage.getImagePath(filename) : ''
+      if (!img || !filePath || !fs.existsSync(filePath)) {
+        return res.status(404).json({ error: `找不到作品或原图：${code}`, code: 'WORK_NOT_FOUND' })
+      }
+      resolved.push({ code, filePath })
+    }
+    const { default: sharp } = await import('sharp')
+    const { readSharpInput } = await import('./storage/sharp-input.js')
+    const cols = Math.ceil(Math.sqrt(resolved.length))
+    const rows = Math.ceil(resolved.length / cols)
+    const composites = await Promise.all(resolved.map(async ({ filePath }, index) => {
+      const input = await sharp(await readSharpInput(filePath), { limitInputPixels: 100_000_000 })
+        .rotate()
+        .resize({ width: tileSize, height: tileSize, fit: 'contain', background: { r: 24, g: 24, b: 27, alpha: 1 } })
+        .png()
+        .toBuffer()
+      return {
+        input,
+        left: (index % cols) * tileSize,
+        top: Math.floor(index / cols) * tileSize,
+      }
+    }))
+    const sheet = await sharp({
+      create: { width: cols * tileSize, height: rows * tileSize, channels: 3, background: { r: 24, g: 24, b: 27 } },
+    })
+      .composite(composites)
+      .jpeg({ quality: 82 })
+      .toBuffer()
+    res.setHeader('Content-Type', 'image/jpeg')
+    res.setHeader('X-Contact-Sheet-Codes', resolved.map(item => item.code).join(','))
+    res.send(sheet)
   })
 
   app.use('/api/v1', (_req, res) => res.status(404).json({ error: 'API endpoint not found', code: 'NOT_FOUND' }))

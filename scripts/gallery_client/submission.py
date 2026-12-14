@@ -550,7 +550,7 @@ class BatchRunner:
                 "completed": completed, "failed": failed, "pending": len(items) - completed - failed,
                 "timedOut": timed_out, "items": items}
 
-    def _observe(self, state, *, deadline=None, download=False, output_dir=None):
+    def _observe(self, state, *, deadline=None, download=False, output_dir=None, preview=False):
         for item in state["items"]:
             if item.get("_settled"):
                 continue
@@ -571,7 +571,7 @@ class BatchRunner:
             item.update(status="saving" if pending else job["status"], workCode=job.get("workCode"),
                         failure=job.get("failure"))
             if download and self.client._saved(job):
-                job = self.client._download_task(job, output_dir, deadline)
+                job = self.client._download_task(job, output_dir, deadline, preview=preview)
                 item.update(imagePath=job.get("imagePath"), failure=job.get("failure"))
             item["_settled"] = (item["status"] in TERMINAL_FAILURES or item["status"] == "completed")
 
@@ -626,13 +626,14 @@ class BatchRunner:
         self._observe(state)
         return self._summary(path, state)
 
-    def batch_wait(self, state_path, timeout=180, output_dir=None, download=True, *, use_sse=False, allow_infinite=False):
+    def batch_wait(self, state_path, timeout=180, output_dir=None, download=True, *,
+                   use_sse=False, allow_infinite=False, preview=False):
         path = Path(state_path).expanduser().resolve()
         state = self._state(path)
         deadline = timeout_deadline(timeout, allow_infinite=allow_infinite)
         while True:
             try:
-                self._observe(state, deadline=deadline, download=download, output_dir=output_dir)
+                self._observe(state, deadline=deadline, download=download, output_dir=output_dir, preview=preview)
                 summary = self._summary(path, state)
                 if not summary["pending"]:
                     return summary
@@ -642,7 +643,7 @@ class BatchRunner:
                 if use_sse and pending_ids and not has_unaccepted:
                     watched = self.client._watch_ids_sse(pending_ids, deadline=deadline)
                     if watched is not None:
-                        self._observe(state, deadline=deadline, download=download, output_dir=output_dir)
+                        self._observe(state, deadline=deadline, download=download, output_dir=output_dir, preview=preview)
                         summary = self._summary(path, state)
                         if not summary["pending"]:
                             return summary
@@ -658,6 +659,6 @@ class BatchRunner:
                     return self._summary(path, state, timed_out=True)
                 raise
 
-    def batch_watch(self, state_path, timeout=1800, output_dir=None, download=False):
+    def batch_watch(self, state_path, timeout=1800, output_dir=None, download=False, *, preview=False):
         return self.batch_wait(state_path, timeout=timeout, output_dir=output_dir, download=download,
-                               use_sse=True, allow_infinite=True)
+                               use_sse=True, allow_infinite=True, preview=preview)
