@@ -763,6 +763,7 @@ export function createApp({
           const key = `${kind}/${entry.name}`
           validKeys.add(thumbnailCache.keyFor(source, version, key))
           validKeys.add(thumbnailCache.keyFor(source, version, key, 'preview'))
+          validKeys.add(thumbnailCache.keyFor(source, version, key, 'agent'))
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
         }
@@ -1032,11 +1033,24 @@ export function createApp({
     if (!scope) return
 
     const groupParam = typeof req.query.group === 'string' ? req.query.group.trim() : ''
+    const resolveGroupFilter = (groups?: ReadOnlyGalleryResources['groups']) => {
+      if (!groupParam) return { group: undefined, ambiguous: false }
+      const byId = groups?.find(group => group.id === groupParam)
+      if (byId) return { group: byId, ambiguous: false }
+      const byNameMatches = (groups ?? []).filter(group => group.name === groupParam)
+      if (byNameMatches.length > 1) return { group: undefined, ambiguous: true }
+      return { group: byNameMatches[0], ambiguous: false }
+    }
+    if (groupParam) {
+      const snapshotForGroup = jsonRepository?.readOnlyGallerySnapshot()
+      const groupsForCheck = snapshotForGroup ? snapshotForGroup.resources.groups : (await galleryRepository.readResources?.(scope))?.groups
+      if (resolveGroupFilter(groupsForCheck).ambiguous) {
+        return res.status(409).json({ error: `存在多个同名收藏夹「${groupParam}」，请改用收藏夹 ID`, code: 'GROUP_AMBIGUOUS' })
+      }
+    }
     const activeImages = (images: readonly GalleryImage[], groups?: ReadOnlyGalleryResources['groups']) => {
       if (!groupParam) return images.filter(isAvailableWork)
-      const byId = groups?.find(group => group.id === groupParam)
-      const byNameMatches = !byId ? (groups ?? []).filter(group => group.name === groupParam) : []
-      const group = byId ?? (byNameMatches.length === 1 ? byNameMatches[0] : undefined)
+      const { group } = resolveGroupFilter(groups)
       const ids = new Set(group?.imageIds)
       return images.filter(image => isAvailableWork(image) && ids.has(image.id))
     }
@@ -1795,19 +1809,27 @@ export function createApp({
     if (!fs.existsSync(sourcePath)) return res.status(404).json({ error: '作品原图不存在', code: 'IMAGE_UNAVAILABLE' })
 
     const ext = path.extname(imageFilename).toLowerCase() || '.png'
-    const destFilename = `ref_${randomUUID()}${ext}`
+    const h = createHash('sha256').update(`${scope.workspaceId}:${imageFilename}`).digest('hex')
+    const deterministicUuid = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`
+    const destFilename = `ref_${deterministicUuid}${ext}`
     const destPath = assetStorage.getReferencePath(destFilename)
+    let created = false
     let published = false
     try {
       await fs.promises.mkdir(path.dirname(destPath), { recursive: true })
-      await fs.promises.copyFile(sourcePath, destPath)
-      await assetStorage.finalizeReferences([destFilename])
+      if (!fs.existsSync(destPath)) {
+        await fs.promises.copyFile(sourcePath, destPath)
+        created = true
+        await assetStorage.finalizeReferences([destFilename])
+      }
       await writeCoordinator.run(async () => {
-        referenceUploadReceipts.record(scope, undefined, [destFilename])
+        if (!referenceUploadReceipts.canClaim(scope, destFilename)) {
+          referenceUploadReceipts.record(scope, undefined, [destFilename])
+        }
         published = true
       })
     } catch (error) {
-      if (!published) await Promise.resolve(assetStorage.deleteReferences([destFilename])).catch(() => {})
+      if (created && !published) await Promise.resolve(assetStorage.deleteReferences([destFilename])).catch(() => {})
       throw error
     }
     await collectExpiredReferenceUploads()
@@ -2086,13 +2108,17 @@ export function createApp({
       if (workspaceId === scope.workspaceId) triggerCheck()
     })
     heartbeat = setInterval(() => {
-      if (!closed && !res.writableEnded) res.write(': keepalive\n\n')
+      if (!closed && !res.writableEnded) {
+        res.write(': keepalive\n\n')
+        triggerCheck()
+      }
     }, 15_000)
     heartbeat.unref?.()
 
     try {
       await emitState('snapshot')
     } catch {
+      sendEvent('error', { error: 'Failed to read task state' })
       cleanup()
       if (!res.writableEnded) res.end()
     }
@@ -2737,6 +2763,14 @@ export function createApp({
     if (!hasNotes && !hasTitle) {
       return res.status(400).json({ error: '请提供 notes 或 title 字符串', code: 'INVALID_NOTES' })
     }
+    const cleanTitle = hasTitle ? (req.body.title as string).trim() : undefined
+    const cleanNotes = hasNotes ? (req.body.notes as string).trim() : undefined
+    if (cleanTitle !== undefined && cleanTitle.length > 200) {
+      return res.status(400).json({ error: '标题长度不能超过 200 字符', code: 'INVALID_NOTES' })
+    }
+    if (cleanNotes !== undefined && cleanNotes.length > 10000) {
+      return res.status(400).json({ error: '备注长度不能超过 10000 字符', code: 'INVALID_NOTES' })
+    }
     const code = '#' + req.params.code.replace(/^#/, '').toUpperCase()
     const outcome = await writeCoordinator.run(async () => {
       const images = await galleryRepository.listImages(scope)
@@ -2746,8 +2780,8 @@ export function createApp({
       const target = matches[0]
       const next: GalleryImage = {
         ...target,
-        ...(hasNotes ? { notes: req.body.notes } : {}),
-        ...(hasTitle ? { title: req.body.title } : {}),
+        ...(cleanNotes !== undefined ? { notes: cleanNotes } : {}),
+        ...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
         version: (target.version ?? 0) + 1,
         updatedAt: new Date().toISOString(),
       }
@@ -2761,7 +2795,7 @@ export function createApp({
     res.json(outcome)
   })
 
-  app.post('/api/v1/works/contact-sheet', async (req, res) => {
+  app.post('/api/v1/works/contact-sheet', uploadRateLimiter, async (req, res) => {
     res.setHeader('Cache-Control', 'private, no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     const scope = requireSessionScope(req, res)
@@ -2791,18 +2825,24 @@ export function createApp({
     const { readSharpInput } = await import('./storage/sharp-input.js')
     const cols = Math.ceil(Math.sqrt(resolved.length))
     const rows = Math.ceil(resolved.length / cols)
-    const composites = await Promise.all(resolved.map(async ({ filePath }, index) => {
-      const input = await sharp(await readSharpInput(filePath), { limitInputPixels: 100_000_000 })
-        .rotate()
-        .resize({ width: tileSize, height: tileSize, fit: 'contain', background: { r: 24, g: 24, b: 27, alpha: 1 } })
-        .png()
-        .toBuffer()
-      return {
-        input,
-        left: (index % cols) * tileSize,
-        top: Math.floor(index / cols) * tileSize,
-      }
-    }))
+    const composites: Array<{ input: Buffer; left: number; top: number }> = []
+    for (let start = 0; start < resolved.length; start += 4) {
+      const chunk = resolved.slice(start, start + 4)
+      const rendered = await Promise.all(chunk.map(async ({ filePath }, offset) => {
+        const index = start + offset
+        const input = await sharp(await readSharpInput(filePath), { limitInputPixels: 100_000_000 })
+          .rotate()
+          .resize({ width: tileSize, height: tileSize, fit: 'contain', background: { r: 24, g: 24, b: 27, alpha: 1 } })
+          .png()
+          .toBuffer()
+        return {
+          input,
+          left: (index % cols) * tileSize,
+          top: Math.floor(index / cols) * tileSize,
+        }
+      }))
+      composites.push(...rendered)
+    }
     const sheet = await sharp({
       create: { width: cols * tileSize, height: rows * tileSize, channels: 3, background: { r: 24, g: 24, b: 27 } },
     })

@@ -359,16 +359,28 @@ class GalleryClient:
 
     def _watch_ids_sse(self, task_ids, *, deadline=None):
         """Stream SSE task updates until all task_ids settle; return list of receipts or None to fall back to polling."""
+        if not task_ids or len(task_ids) > 100:
+            return None
         query = urlencode({"ids": ",".join(task_ids)})
         path = f"/api/v1/tasks/events?{query}"
         latest = None
+        empty_streams = 0
         while True:
             try:
+                saw_event = False
                 for event_name, payload in self.runtime.stream_sse(path, deadline=deadline):
+                    saw_event = True
+                    empty_streams = 0
+                    if event_name == "error":
+                        return None
                     if isinstance(payload, dict) and isinstance(payload.get("tasks"), list):
                         latest = payload["tasks"]
                         if event_name == "done" or payload.get("settled") is True:
                             return latest
+                if not saw_event:
+                    empty_streams += 1
+                    if empty_streams >= 2:
+                        return None
                 # Stream ended cleanly before done (e.g. proxy idle close); reconnect if time remains.
                 if deadline is not None:
                     remaining(deadline)

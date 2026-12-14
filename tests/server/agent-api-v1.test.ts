@@ -181,11 +181,14 @@ it('resolves work images and reference slots via from-work and supports compact/
   const auth = { Authorization: `Bearer ${token}` }
   const code = workCode('work')
 
-  // 1. Resolve active work's generated image as a claimable reference
+  // 1. Resolve active work's generated image as a claimable reference (idempotent!)
   const fromImage = await api.post('/api/v1/references/from-work').set(auth)
     .send({ workCode: code, source: 'image' }).expect(200)
-  expect(fromImage.body.filename).toMatch(/^ref_[a-z0-9-]+\.png$/)
+  expect(fromImage.body.filename).toMatch(/^ref_[a-f0-9-]{36}\.png$/)
   expect(fromImage.body.workCode).toBe(code)
+  const fromImageAgain = await api.post('/api/v1/references/from-work').set(auth)
+    .send({ workCode: code, source: 'image' }).expect(200)
+  expect(fromImageAgain.body.filename).toBe(fromImage.body.filename)
 
   // Submit a task using the resolved server reference filename directly (no re-upload)
   const taskFromWork = await api.post('/api/v1/tasks').set(auth).send({
@@ -251,6 +254,8 @@ it('serves lightweight agent previews, contact sheets, and scoped v1 organizatio
   const annotated = await api.post(`/api/v1/works/${encodeURIComponent(code)}/notes`).set(auth)
     .send({ title: 'Agent Title', notes: 'Checked angle' }).expect(200)
   expect(annotated.body).toMatchObject({ title: 'Agent Title', notes: 'Checked angle' })
+  await api.post(`/api/v1/works/${encodeURIComponent(code)}/notes`).set(auth)
+    .send({ title: 'x'.repeat(201) }).expect(400)
 
   // 4. Scoped groups create / list / add / remove via /api/v1
   const group = await api.post('/api/v1/groups').set(auth)

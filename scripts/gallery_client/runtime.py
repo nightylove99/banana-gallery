@@ -461,7 +461,7 @@ class Runtime:
                 # Images and references can have colliding names in older galleries.
                 if any(other == destination and key != cache_key for key, other in self.downloads.items()):
                     digest = hashlib.sha256(path.encode()).hexdigest()[:12]
-                    destination = directory / f"{digest}-{name}"
+                    destination = directory / f"{digest}-{base_name}"
                 destination = self._download(path, destination, deadline)
             except OSError as error:
                 raise GalleryError("save_failed", f"Cannot write downloaded asset: {error}") from error
