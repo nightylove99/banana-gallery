@@ -109,9 +109,11 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def timeout_deadline(seconds):
+def timeout_deadline(seconds, *, allow_infinite=False):
+    if allow_infinite and seconds == 0 and not isinstance(seconds, bool):
+        return None
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
-        raise invalid("Timeout must be a positive, finite number")
+        raise invalid("Timeout must be a positive, finite number" if not allow_infinite else "Timeout must be 0 or a positive, finite number")
     return time.monotonic() + seconds
 
 
@@ -259,17 +261,18 @@ class Runtime:
         return self._state_dir
 
     @contextmanager
-    def open(self, method, path, *, body=None, content_type=None, deadline=None):
+    def open(self, method, path, *, body=None, content_type=None, accept="application/json", deadline=None, socket_timeout=15.0):
         if not path.startswith("/api/") or "\\" in path:
             raise invalid("Invalid Gallery API path")
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": accept}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if content_type:
             headers["Content-Type"] = content_type
         request = Request(self.api_base + path, data=body, method=method, headers=headers)
         try:
-            response = self.opener.open(request, timeout=min(15.0, remaining(deadline)))
+            wait_s = socket_timeout if deadline is None else min(socket_timeout, remaining(deadline))
+            response = self.opener.open(request, timeout=wait_s)
         except HTTPError as error:
             with error:
                 try:
@@ -320,6 +323,50 @@ class Runtime:
             if not isinstance(value, (dict, list)):
                 raise GalleryError("network", "Endpoint did not return a Gallery JSON object or array")
             return value
+
+    def stream_sse(self, path, *, deadline=None):
+        # 30s read timeout covers 15s server heartbeats with headroom while still honoring deadline.
+        with self.open("GET", path, accept="text/event-stream", deadline=deadline, socket_timeout=30.0) as response:
+            event_name = "message"
+            data_lines = []
+            while True:
+                if deadline is not None:
+                    remaining(deadline)
+                try:
+                    raw = response.readline()
+                except (OSError, HTTPException) as error:
+                    failure = self._transport_error(error)
+                    failure.errno = None
+                    raise failure from error
+                if not raw:
+                    if data_lines:
+                        try:
+                            payload = json.loads("\n".join(data_lines))
+                        except ValueError:
+                            payload = None
+                        if payload is not None:
+                            yield event_name, payload
+                    break
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    if data_lines:
+                        try:
+                            payload = json.loads("\n".join(data_lines))
+                        except ValueError as error:
+                            raise GalleryError("network", "Endpoint did not return valid SSE JSON") from error
+                        yield event_name, payload
+                    event_name = "message"
+                    data_lines = []
+                    continue
+                if line.startswith(":"):
+                    continue
+                field, sep, value = line.partition(":")
+                if sep and value.startswith(" "):
+                    value = value[1:]
+                if field == "event":
+                    event_name = value or "message"
+                elif field == "data":
+                    data_lines.append(value)
 
     def probe(self, deadline):
         session = self.json("GET", "/api/session", deadline=deadline)

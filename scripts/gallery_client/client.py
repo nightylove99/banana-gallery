@@ -204,6 +204,9 @@ class GalleryClient:
                 reference["path"] = self.download_asset(reference.get("url"), output_dir)
         return context
 
+    def inspect_works(self, codes, *, output_dir=None, download=False):
+        return {"items": [self.inspect_work(code, output_dir=output_dir, download=download) for code in codes]}
+
     def download_asset(self, url, output_dir=None):
         return self.runtime.download_asset(url, output_dir)
 
@@ -252,10 +255,179 @@ class GalleryClient:
     def get_task_status(self, task_id):
         return self._task_status(task_id)
 
+    def get_tasks_status(self, task_ids):
+        items = [self._task_status(task_id) for task_id in task_ids]
+        return self._summarize_tasks(items)
+
     def get_task_status_by_key(self, key):
         validate_key(key)
         job = self.runtime.json("GET", f"{TASKS}/by-key/{segment(key)}")
         return self._normalize_task_status(job)
+
+    @classmethod
+    def _summarize_tasks(cls, items, *, timed_out=False):
+        completed = sum(1 for item in items if cls._saved(item))
+        failed = sum(1 for item in items if not cls._saved(item) and (
+            item.get("status") in TERMINAL_FAILURES or bool(item.get("failure"))
+        ))
+        return {
+            "total": len(items),
+            "completed": completed,
+            "failed": failed,
+            "pending": len(items) - completed - failed,
+            "timedOut": timed_out,
+            "items": items,
+        }
+
+    def _is_settled_job(self, job):
+        return bool(self._saved(job) or job.get("failure") or job.get("status") in TERMINAL_FAILURES)
+
+    def _watch_ids_sse(self, task_ids, *, deadline=None):
+        """Stream SSE task updates until all task_ids settle; return list of receipts or None to fall back to polling."""
+        query = urlencode({"ids": ",".join(task_ids)})
+        path = f"/api/v1/tasks/events?{query}"
+        latest = None
+        while True:
+            try:
+                for event_name, payload in self.runtime.stream_sse(path, deadline=deadline):
+                    if isinstance(payload, dict) and isinstance(payload.get("tasks"), list):
+                        latest = payload["tasks"]
+                        if event_name == "done" or payload.get("settled") is True:
+                            return latest
+                # Stream ended cleanly before done (e.g. proxy idle close); reconnect if time remains.
+                if deadline is not None:
+                    remaining(deadline)
+                time.sleep(min(1.0, remaining(deadline)) if deadline is not None else 1.0)
+            except GalleryError as error:
+                if error.status == 404:
+                    return None
+                if error.category == "timeout":
+                    if deadline is not None and (deadline - time.monotonic()) <= 0:
+                        raise
+                    # Socket read timeout before overall deadline: reconnect.
+                    continue
+                if error.category == "network":
+                    if deadline is not None:
+                        remaining(deadline)
+                    time.sleep(min(2.0, remaining(deadline)) if deadline is not None else 2.0)
+                    continue
+                raise
+
+    def wait_for_task(self, task_id, timeout=180, output_dir=None, download=True, *, use_sse=False, allow_infinite=False):
+        segment(task_id)
+        deadline = timeout_deadline(timeout, allow_infinite=allow_infinite)
+        if use_sse:
+            try:
+                watched = self._watch_ids_sse([task_id], deadline=deadline)
+                if watched is not None:
+                    raw = watched[0] if watched else None
+                    if raw and not raw.get("missing"):
+                        job = self._normalize_task_status(raw)
+                    else:
+                        job = self._task_status(task_id, deadline)
+                    if self._saved(job) and download:
+                        job = self._download_task(job, output_dir, deadline)
+                    return job
+            except GalleryError as error:
+                if error.category != "timeout":
+                    raise
+                try:
+                    job = self._task_status(task_id)
+                except GalleryError:
+                    job = {"id": task_id, "status": "pending"}
+                job["timedOut"] = True
+                job["failure"] = classify_failure(job)
+                return job
+        job = {"id": task_id, "status": "pending"}
+        while True:
+            try:
+                job = self._task_status(task_id, deadline)
+                if self._saved(job):
+                    if download:
+                        job = self._download_task(job, output_dir, deadline)
+                    return job
+                if job.get("failure") or job["status"] in TERMINAL_FAILURES:
+                    return job
+                sleep_s = self.poll_interval if deadline is None else min(self.poll_interval, remaining(deadline))
+                time.sleep(sleep_s)
+            except GalleryError as error:
+                if error.category != "timeout":
+                    raise
+                job["timedOut"] = True
+                job["failure"] = classify_failure(job)
+                return job
+
+    def wait_for_tasks(self, task_ids, timeout=180, output_dir=None, download=True, *, use_sse=False, allow_infinite=False):
+        for task_id in task_ids:
+            segment(task_id)
+        deadline = timeout_deadline(timeout, allow_infinite=allow_infinite)
+        by_id = {task_id: {"id": task_id, "status": "pending"} for task_id in task_ids}
+        downloaded = set()
+        if use_sse:
+            try:
+                watched = self._watch_ids_sse(task_ids, deadline=deadline)
+                if watched is not None:
+                    for raw in watched:
+                        tid = raw.get("id")
+                        if not tid:
+                            continue
+                        if raw.get("missing"):
+                            by_id[tid] = {"id": tid, "status": "failed", "failure": {"category": "invalid_input", "message": "Task not found"}}
+                        else:
+                            job = self._normalize_task_status(raw)
+                            if download and self._saved(job):
+                                job = self._download_task(job, output_dir, deadline)
+                            by_id[tid] = job
+                    return self._summarize_tasks([by_id[tid] for tid in task_ids])
+            except GalleryError as error:
+                if error.category != "timeout":
+                    raise
+                for tid in task_ids:
+                    if not self._is_settled_job(by_id[tid]):
+                        try:
+                            by_id[tid] = self._task_status(tid)
+                        except GalleryError:
+                            pass
+                return self._summarize_tasks([by_id[tid] for tid in task_ids], timed_out=True)
+        while True:
+            try:
+                for tid in task_ids:
+                    if self._is_settled_job(by_id[tid]):
+                        continue
+                    job = self._task_status(tid, deadline)
+                    if download and self._saved(job) and tid not in downloaded:
+                        job = self._download_task(job, output_dir, deadline)
+                        downloaded.add(tid)
+                    by_id[tid] = job
+                summary = self._summarize_tasks([by_id[tid] for tid in task_ids])
+                if not summary["pending"]:
+                    return summary
+                sleep_s = self.poll_interval if deadline is None else min(self.poll_interval, remaining(deadline))
+                time.sleep(sleep_s)
+            except GalleryError as error:
+                if error.category != "timeout":
+                    raise
+                return self._summarize_tasks([by_id[tid] for tid in task_ids], timed_out=True)
+
+    def watch_task(self, task_id, timeout=1800, output_dir=None, download=False):
+        return self.wait_for_task(task_id, timeout=timeout, output_dir=output_dir, download=download,
+                                  use_sse=True, allow_infinite=True)
+
+    def watch_tasks(self, task_ids, timeout=1800, output_dir=None, download=False):
+        return self.wait_for_tasks(task_ids, timeout=timeout, output_dir=output_dir, download=download,
+                                   use_sse=True, allow_infinite=True)
+
+    def wait_for_key(self, key, timeout=180, output_dir=None, download=True, *, use_sse=False, allow_infinite=False):
+        job = self.get_task_status_by_key(key)
+        if self._is_settled_job(job):
+            if download and self._saved(job):
+                return self._download_task(job, output_dir)
+            return job
+        return self.wait_for_task(job["id"], timeout=timeout, output_dir=output_dir, download=download,
+                                  use_sse=use_sse, allow_infinite=allow_infinite)
+
+    def batch_watch(self, state_path, timeout=1800, output_dir=None, download=False):
+        return self.batch.batch_watch(state_path, timeout=timeout, output_dir=output_dir, download=download)
 
     def _task_status(self, task_id, deadline=None):
         job = self.runtime.json("GET", f"{TASKS}/{segment(task_id)}", deadline=deadline)
@@ -292,27 +464,6 @@ class GalleryClient:
             return {**job, "imagePath": self.runtime.download_asset(image_url, output_dir, deadline=deadline)}
         except GalleryError as error:
             return {**job, "failure": error.as_dict()}
-
-    def wait_for_task(self, task_id, timeout=180, output_dir=None, download=True):
-        segment(task_id)
-        deadline = timeout_deadline(timeout)
-        job = {"id": task_id, "status": "pending"}
-        while True:
-            try:
-                job = self._task_status(task_id, deadline)
-                if self._saved(job):
-                    if download:
-                        job = self._download_task(job, output_dir, deadline)
-                    return job
-                if job.get("failure") or job["status"] in TERMINAL_FAILURES:
-                    return job
-                time.sleep(min(self.poll_interval, remaining(deadline)))
-            except GalleryError as error:
-                if error.category != "timeout":
-                    raise
-                job["timedOut"] = True
-                job["failure"] = classify_failure(job)
-                return job
 
     def _list_gallery(self, query, from_date, to_date, limit, cursor, full_prompt):
         _validate_day(from_date)

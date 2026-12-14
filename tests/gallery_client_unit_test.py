@@ -700,3 +700,100 @@ class GalleryClientTest(unittest.TestCase):
                 code = cli.main(["--api-base", url, "--no-start", "cancel", "--key", "k3"])
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(out.getvalue())["status"], "cancelled")
+
+    def test_phase1_watch_sse_fallback_multi_ids_batch_prompt_file_and_inline_notes(self):
+        from gallery_client.submission import expand_manifest
+        prompt_file = self.root / "scene-a.txt"
+        prompt_file.write_text("Scene A prompt from file\r\n", encoding="utf-8")
+
+        # 1. Batch promptFile + explicit unknown fields error message
+        items = expand_manifest(
+            {"schemaVersion": 1, "items": [{"id": "a", "promptFile": "scene-a.txt"}]},
+            self.root, "batch-pf",
+        )
+        self.assertEqual(items[0]["spec"]["prompt"], "Scene A prompt from file\n")
+        with self.assertRaises(GalleryError) as bad:
+            expand_manifest(
+                {"schemaVersion": 1, "items": [{"id": "a", "prompt": "hi", "bogusField": 1}]},
+                self.root, "batch-bad",
+            )
+        self.assertIn("bogusField", str(bad.exception))
+        self.assertIn("allowed:", str(bad.exception))
+
+        # 2. SSE watch, polling fallback on 404, multi-ID status/wait/inspect, generate --watch & --reference-note
+        sse_calls = []
+        posted_bodies = []
+
+        def api(method, path, body):
+            if method == "GET" and path.startswith("/api/v1/tasks/events"):
+                sse_calls.append(path)
+                payload = json.dumps({
+                    "tasks": [
+                        {"id": "task-1", "status": "completed", "workCode": "#W1", "result": {"imageUrl": "/api/assets/images/w1.png"}},
+                        {"id": "task-2", "status": "completed", "workCode": "#W2", "result": {"imageUrl": "/api/assets/images/w2.png"}},
+                    ],
+                    "settled": True,
+                })
+                raw = f": keepalive\n\nevent: snapshot\ndata: {payload}\n\nevent: done\ndata: {payload}\n\n".encode()
+                return (200, {"Content-Type": "text/event-stream"}, raw)
+            if method == "POST" and path == "/api/generation-tasks":
+                posted_bodies.append(json.loads(body))
+                return reply({"id": "task-1", "key": json.loads(body)["key"], "status": "queued"}, 202)
+            if method == "GET" and path == "/api/generation-tasks/task-2":
+                return reply({"id": "task-2", "status": "completed", "workCode": "#W2", "result": {"imageUrl": "/api/assets/images/w2.png"}})
+            if method == "GET" and path == "/api/generation-tasks/by-key/watch-k1":
+                if not posted_bodies:
+                    return reply({"error": "not found", "code": "TASK_KEY_NOT_FOUND"}, 404)
+                return reply({"id": "task-1", "key": "watch-k1", "status": "queued", "input": posted_bodies[-1]})
+            if method == "GET" and path.startswith("/api/gallery/works/by-code/") and path.endswith("/context"):
+                code = path.split("/")[-2]
+                return reply({"id": f"id-{code}", "workCode": code, "prompt": f"p-{code}", "imageUrl": "/api/assets/images/w.png", "references": []})
+            return self.api(method, path, body)
+
+        import io
+        from gallery_client import cli
+
+        with mock_server(api) as url:
+            client = self.client(url)
+            watched = client.watch_tasks(["task-1", "task-2"], timeout=10, download=False)
+            self.assertEqual((watched["total"], watched["completed"], watched["pending"]), (2, 2, 0))
+            self.assertTrue(sse_calls)
+
+            multi_status = client.get_tasks_status(["task-1", "task-2"])
+            self.assertEqual(multi_status["completed"], 2)
+
+            multi_inspect = client.inspect_works(["#A1", "#B2"], download=False)
+            self.assertEqual(len(multi_inspect["items"]), 2)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main([
+                    "--api-base", url, "--no-start", "generate",
+                    "--key", "watch-k1", "--prompt", "hello", "--reference", str(self.ref),
+                    "--reference-note", "slot 1 note", "--watch", "--watch-timeout", "10",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out.getvalue())["workCode"], "#W1")
+            self.assertEqual(posted_bodies[-1]["referenceNotes"], ["slot 1 note"])
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli.main(["--api-base", url, "--no-start", "wait", "--key", "watch-k1", "--no-download"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out.getvalue())["id"], "task-1")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli.main(["--api-base", url, "--no-start", "inspect", "#A1", "#B2", "--no-download"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(json.loads(out.getvalue())["items"]), 2)
+
+        # 3. Fallback to polling when SSE endpoint returns 404 (older server)
+        def old_api(method, path, body):
+            if method == "GET" and path.startswith("/api/v1/tasks/events"):
+                return reply({"error": "not found"}, 404)
+            return self.api(method, path, body)
+
+        with mock_server(old_api) as url:
+            done = self.client(url).watch_task("task-1", timeout=5, download=False)
+            self.assertEqual(done["status"], "completed")

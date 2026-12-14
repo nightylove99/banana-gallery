@@ -150,3 +150,28 @@ it('serves public v1 works, recipes, references and shared task receipts', async
     }
   }
 })
+
+it('reports queue context and streams task completion over SSE for agent tokens', async () => {
+  const { api } = fixture('cloudflare_access')
+  const auth = { Authorization: `Bearer ${token}` }
+
+  await api.get('/api/v1/tasks/events').set(auth).expect(400)
+    .expect(({ body }) => expect(body.code).toBe('INVALID_TASK_IDS'))
+
+  const receipt = await api.get('/api/v1/tasks/old-task').set(auth).expect(200)
+  expect(receipt.body.queueSummary).toEqual({ running: 0, queued: 0 })
+
+  const settledStream = await api.get('/api/v1/tasks/events?ids=old-task').set(auth).expect(200)
+  expect(settledStream.headers['content-type']).toContain('text/event-stream')
+  expect(settledStream.text).toContain('event: snapshot')
+  expect(settledStream.text).toContain('event: done')
+  expect(settledStream.text).toContain('"id":"old-task"')
+
+  const submitted = await api.post('/api/v1/tasks').set(auth).send({
+    key: 'sse-live-01', provider: 'google', model: 'gemini-nano-banana-2.1', prompt: 'sse live test',
+  }).expect(202)
+  const liveStream = await api.get(`/api/v1/tasks/events?ids=${encodeURIComponent(submitted.body.id)}`).set(auth).expect(200)
+  expect(liveStream.text).toContain('event: done')
+  expect(liveStream.text).toContain('"status":"completed"')
+  expect(liveStream.text).toContain('"workCode":"#')
+})

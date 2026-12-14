@@ -31,9 +31,9 @@ Use the `id` returned by `generate` as `TASK_ID`. Demo stores a local placeholde
 
 ## Prompt iteration
 
-1. Write the prompt as a UTF-8 file in the prompt project. Submit with `generate --key PROJECT-SCENE-v1 --prompt-file prompt.txt --provider PROVIDER --model MODEL`. Wait for the task and record its `workCode`.
-2. Use `works --query "#WORKCODE"` to locate any saved entry, including older recipes. `inspect "#WORKCODE" --no-download` returns the current prompt, notes and references, separately from the original generation snapshot. Omit `--no-download` to download the image and current references. Quote the code to preserve the `#` in shell commands.
-3. Submit an intentional new iteration with `iterate --from "#WORKCODE" --key PROJECT-SCENE-v2 --prompt-file revised.txt`. This reuses the frozen model and ordered references unless overridden. If no unambiguous frozen input exists, use `generate` with explicit inputs instead. Generation results enter the gallery automatically. Use the legacy `save-recipe --from "#WORKCODE" --title "Reusable entry"` only when you intentionally want a new copy, or `save-recipe --image IMAGE --prompt-file prompt.txt` to upload directly.
+1. Write the prompt as a UTF-8 file (or pass `--prompt-file -` via stdin) and submit. Prefer `generate --key PROJECT-SCENE-v1 --prompt-file prompt.txt --provider PROVIDER --model MODEL --watch` in a background shell command so submission and SSE completion watching happen in one turn (use repeatable `--reference-note "slot note"` instead of creating a separate notes JSON file). When running in an agent that wakes up on background command exit, end your turn right after launching `--watch` / `watch` and let completion wake you up with the `#workCode`.
+2. Use `works --query "#WORKCODE"` to locate any saved entry, including older recipes. `inspect "#CODE1" "#CODE2" --no-download` supports one or multiple work codes in a single call and returns each work's current prompt, notes and references separately from the original generation snapshot. Omit `--no-download` to download the image and current references. Quote codes to preserve `#` in shell commands.
+3. Submit an intentional new iteration with `iterate --from "#WORKCODE" --key PROJECT-SCENE-v2 --prompt-file revised.txt --watch`. This reuses the frozen model and ordered references unless overridden. If no unambiguous frozen input exists, use `generate` with explicit inputs instead. Generation results enter the gallery automatically. Use the legacy `save-recipe --from "#WORKCODE" --title "Reusable entry"` only when you intentionally want a new copy, or `save-recipe --image IMAGE --prompt-file prompt.txt` to upload directly.
 
 `inspect` and `wait` downloads do not overwrite existing files; use the actual `imagePath` or `references[].path` returned by the CLI, since filenames may gain a numeric suffix.
 
@@ -43,21 +43,21 @@ Select only the image files needed from the external project. Paths are on the *
 
 Use decodable raster files with the correct format for their extension; the server verifies the uploaded bytes and returns the filenames to use for subsequent requests.
 
-For combinations, adapt [batch-matrix.json](examples/batch-matrix.json). Its two prompts × two reference groups submit **four tasks**, not two. Confirm the count, model, and expected cost before running a batch. Use a state path that survives the session:
+For multiple heterogeneous scenes or prompts (the common creative-exploration case), prefer a flat `items` manifest (each item may use `prompt` or `promptFile`, optional `references`, `referenceNotes`, `aspectRatio`, `imageSize`). For Cartesian combinations (`prompts × referenceGroups`), adapt [batch-matrix.json](examples/batch-matrix.json) (two prompts × two reference groups submit **four tasks**, not two). Confirm the count, model, and expected cost before running a batch. Use a state path that survives the session:
 
 ```sh
-python3 scripts/banana-gallery.py batch --manifest batch-matrix.json --base-dir "/path/to/asset-project" --state gallery-batch.json
+python3 scripts/banana-gallery.py batch --manifest batch-items.json --base-dir "/path/to/asset-project" --state gallery-batch.json --watch
 python3 scripts/banana-gallery.py status --batch gallery-batch.json
 python3 scripts/banana-gallery.py cancel --batch gallery-batch.json
 python3 scripts/banana-gallery.py batch --resume gallery-batch.json
-python3 scripts/banana-gallery.py wait --batch gallery-batch.json --no-download
+python3 scripts/banana-gallery.py watch --batch gallery-batch.json
 ```
 
 Without `--base-dir`, references are relative to the manifest's directory. `status` and `wait` only observe; `--resume` continues unconfirmed items with their original keys. Do not start a fresh batch to recover a lost response. Change the example paths and provider/model to match the selected files and available catalogue; demo cannot run this reference matrix.
 
 ## Receipts and reporting
 
-For high-resolution jobs, allow several minutes (for example, `wait TASK_ID --timeout 600`); a local wait timeout does not cancel the task.
+For high-resolution or queued jobs, prefer `watch` (SSE-backed, default 30 min timeout, `--timeout 0` waits until settled, defaults to no download) over short `wait` loops; `status`, `wait`, and `watch` all accept multiple task IDs (`watch ID1 ID2 ...`), `--key`, or `--batch STATE`. Task receipts include `queueSummary` (`running` / `queued`) and `queuePosition` while queued, so you do not need to poll `history` to check queue congestion. A local timeout does not cancel the task.
 
 If batch submission gets HTTP `401`, correct the token and resume the same state file. When `workSavePending` is true, even a save error can be temporary: keep waiting on the existing task instead of submitting again.
 

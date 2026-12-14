@@ -47,8 +47,19 @@ def _model_options(parser):
     parser.add_argument("--aspect-ratio")
     parser.add_argument("--image-size")
     parser.add_argument("--quality")
+    parser.add_argument("--reference-note", dest="reference_note", action="append", default=None,
+                        help="Per-reference slot note (repeatable in reference order)")
     parser.add_argument("--reference-notes-file", metavar="PATH|-",
                         help="UTF-8 JSON array, one string per reference slot")
+
+
+def _watch_submit_options(parser):
+    parser.add_argument("--watch", action="store_true",
+                        help="Submit and keep watching via SSE until settled (ideal for background tasks)")
+    parser.add_argument("--watch-timeout", type=float, default=1800,
+                        help="Timeout in seconds when --watch is set (0 waits until settled; default 1800)")
+    parser.add_argument("--output-dir", type=Path,
+                        help="With --watch, download completed image(s) into this directory")
 
 
 def _download_options(parser):
@@ -85,6 +96,7 @@ def build_parser():
     _prompt_options(generate, required=True)
     _model_options(generate)
     generate.add_argument("--reference", action="extend", nargs="+", type=Path)
+    _watch_submit_options(generate)
 
     iterate = commands.add_parser("iterate", help="Submit a new task from a work's frozen input")
     iterate.add_argument("--from", dest="source_code", required=True)
@@ -95,29 +107,44 @@ def build_parser():
     references.add_argument("--reference", action="extend", nargs="+", type=Path)
     references.add_argument("--append-reference", action="extend", nargs="+", type=Path)
     references.add_argument("--clear-references", action="store_true")
+    _watch_submit_options(iterate)
 
     batch = commands.add_parser("batch", help="Submit a manifest or resume a batch state")
     batch_input = batch.add_mutually_exclusive_group(required=True)
     batch_input.add_argument("--manifest", metavar="PATH|-",
-                             help="JSON schemaVersion 1: items or matrix (prompts × referenceGroups)")
+                             help="JSON schemaVersion 1: items (recommended) or matrix (prompts x referenceGroups)")
     batch_input.add_argument("--resume", type=Path, metavar="STATE")
     batch.add_argument("--state", type=Path)
     batch.add_argument("--base-dir", type=Path)
     batch.add_argument("--submit-timeout", type=float, default=180)
+    _watch_submit_options(batch)
 
-    for name in ("status", "wait", "cancel"):
-        command = commands.add_parser(name, help=f"{name.capitalize()} one task or a whole batch")
-        target = command.add_mutually_exclusive_group(required=True)
-        target.add_argument("task_id", nargs="?")
-        target.add_argument("--batch", type=Path, metavar="STATE")
-        if name in {"status", "cancel"}:
+    for name in ("status", "wait", "watch", "cancel"):
+        if name == "watch":
+            help_text = "Watch one or more tasks or a batch via SSE until settled (defaults to no download)"
+        else:
+            help_text = f"{name.capitalize()} one or more tasks or a whole batch"
+        command = commands.add_parser(name, help=help_text)
+        if name == "cancel":
+            target = command.add_mutually_exclusive_group(required=True)
+            target.add_argument("task_id", nargs="?")
+            target.add_argument("--batch", type=Path, metavar="STATE")
             target.add_argument("--key", help="Look up a submission by its stable key")
+        else:
+            command.add_argument("task_ids", nargs="*", metavar="TASK_ID")
+            command.add_argument("--batch", type=Path, metavar="STATE")
+            command.add_argument("--key", help="Look up a submission by its stable key")
         if name == "wait":
             command.add_argument("--timeout", type=float, default=180)
             _download_options(command)
+        elif name == "watch":
+            command.add_argument("--timeout", type=float, default=1800,
+                                 help="Timeout in seconds (0 waits until settled; default 1800)")
+            command.add_argument("--output-dir", type=Path,
+                                 help="Download completed image(s) into this directory; default: no download")
 
-    inspect = commands.add_parser("inspect", help="Read a work and its frozen generation context")
-    inspect.add_argument("code")
+    inspect = commands.add_parser("inspect", help="Read one or more works and their frozen generation context")
+    inspect.add_argument("codes", nargs="+", metavar="CODE")
     _download_options(inspect)
     works = commands.add_parser("works", help="List gallery entries newest first, ignoring pins")
     recipes = commands.add_parser("recipes", help="List gallery entries with optional complete prompts")
@@ -177,6 +204,9 @@ def _prepare(args):
     if args.command in {"generate", "iterate", "save-recipe", "submit"}:
         direct_prompt = getattr(args, "prompt", None)
         notes_file = getattr(args, "reference_notes_file", None)
+        inline_notes = getattr(args, "reference_note", None)
+        if notes_file is not None and inline_notes is not None:
+            raise invalid("Cannot combine --reference-note and --reference-notes-file")
         if args.prompt_file == "-" and notes_file == "-":
             raise invalid("Only one of prompt and reference notes can read stdin")
         if args.command == "save-recipe":
@@ -184,9 +214,22 @@ def _prepare(args):
             if (args.image is not None) != provided:
                 raise invalid("--image requires a prompt; --from does not accept one")
         args.prompt = _text(args.prompt_file) if args.prompt_file is not None else direct_prompt
-        args.reference_notes = _json_input(notes_file, "reference notes") if notes_file is not None else None
+        if inline_notes is not None:
+            args.reference_notes = list(inline_notes)
+        else:
+            args.reference_notes = _json_input(notes_file, "reference notes") if notes_file is not None else None
         if notes_file is not None and not isinstance(args.reference_notes, list):
             raise invalid("Reference notes file must contain a JSON array")
+    if args.command in {"generate", "iterate", "batch"}:
+        if getattr(args, "output_dir", None) is not None and not getattr(args, "watch", False):
+            raise invalid("--output-dir requires --watch")
+    if args.command in {"status", "wait", "watch"}:
+        provided = sum((bool(args.task_ids), args.batch is not None, args.key is not None))
+        if provided != 1:
+            raise invalid(f"{args.command} requires exactly one of TASK_ID(s), --batch, or --key")
+        args.task_id = args.task_ids[0] if len(args.task_ids) == 1 else None
+    if args.command == "inspect":
+        args.code = args.codes[0] if len(args.codes) == 1 else None
     if args.command == "batch":
         if args.resume is not None and (args.state is not None or args.base_dir is not None):
             raise invalid("--state and --base-dir are only valid with --manifest")
@@ -209,29 +252,59 @@ def _dispatch(client, args):
                   ("provider", "model", "aspect_ratio", "image_size", "quality", "reference_notes")}
         params["references"] = args.reference
         if command == "generate":
-            return client.generate(args.key, args.prompt, **params)
-        return client.iterate(args.source_code, args.key, prompt=args.prompt,
-                              append_references=args.append_reference,
-                              clear_references=args.clear_references, **params)
+            submitted = client.generate(args.key, args.prompt, **params)
+        else:
+            submitted = client.iterate(args.source_code, args.key, prompt=args.prompt,
+                                       append_references=args.append_reference,
+                                       clear_references=args.clear_references, **params)
+        if getattr(args, "watch", False) and submitted.get("id") and not submitted.get("failure"):
+            print(f"Submitted task: {submitted['id']} (key={args.key})", file=sys.stderr, flush=True)
+            return client.watch_task(submitted["id"], timeout=args.watch_timeout,
+                                     output_dir=args.output_dir, download=args.output_dir is not None)
+        return submitted
     if command == "batch":
         if args.resume:
-            return client.batch.resume(args.resume, timeout=args.submit_timeout)
-        return client.batch.submit(args.manifest_value, state_path=args.state,
-                                   base_dir=args.base_dir, timeout=args.submit_timeout)
+            submitted = client.batch.resume(args.resume, timeout=args.submit_timeout)
+        else:
+            submitted = client.batch.submit(args.manifest_value, state_path=args.state,
+                                            base_dir=args.base_dir, timeout=args.submit_timeout)
+        if getattr(args, "watch", False):
+            print(f"Batch state: {submitted['statePath']}", file=sys.stderr, flush=True)
+            return client.batch_watch(submitted["statePath"], timeout=args.watch_timeout,
+                                      output_dir=args.output_dir, download=args.output_dir is not None)
+        return submitted
     if command == "status":
         if args.key is not None:
             return client.get_task_status_by_key(args.key)
-        return client.batch_status(args.batch) if args.batch else client.get_task_status(args.task_id)
+        if args.batch:
+            return client.batch_status(args.batch)
+        return client.get_task_status(args.task_ids[0]) if len(args.task_ids) == 1 else client.get_tasks_status(args.task_ids)
     if command == "cancel":
         if args.key is not None:
             return client.cancel_task_by_key(args.key)
         return client.batch_cancel(args.batch) if args.batch else client.cancel_task(args.task_id)
     if command == "wait":
-        target = args.batch or args.task_id
-        wait = client.batch_wait if args.batch else client.wait_for_task
-        return wait(target, timeout=args.timeout, output_dir=args.output_dir, download=not args.no_download)
+        if args.key is not None:
+            return client.wait_for_key(args.key, timeout=args.timeout, output_dir=args.output_dir, download=not args.no_download)
+        if args.batch:
+            return client.batch_wait(args.batch, timeout=args.timeout, output_dir=args.output_dir, download=not args.no_download)
+        if len(args.task_ids) == 1:
+            return client.wait_for_task(args.task_ids[0], timeout=args.timeout, output_dir=args.output_dir, download=not args.no_download)
+        return client.wait_for_tasks(args.task_ids, timeout=args.timeout, output_dir=args.output_dir, download=not args.no_download)
+    if command == "watch":
+        download = args.output_dir is not None
+        if args.key is not None:
+            return client.wait_for_key(args.key, timeout=args.timeout, output_dir=args.output_dir,
+                                       download=download, use_sse=True, allow_infinite=True)
+        if args.batch:
+            return client.batch_watch(args.batch, timeout=args.timeout, output_dir=args.output_dir, download=download)
+        if len(args.task_ids) == 1:
+            return client.watch_task(args.task_ids[0], timeout=args.timeout, output_dir=args.output_dir, download=download)
+        return client.watch_tasks(args.task_ids, timeout=args.timeout, output_dir=args.output_dir, download=download)
     if command == "inspect":
-        return client.inspect_work(args.code, output_dir=args.output_dir, download=not args.no_download)
+        if len(args.codes) == 1:
+            return client.inspect_work(args.codes[0], output_dir=args.output_dir, download=not args.no_download)
+        return client.inspect_works(args.codes, output_dir=args.output_dir, download=not args.no_download)
     if command in {"works", "recipes", "history"}:
         params = {field: getattr(args, field) for field in ("from_date", "to_date", "limit", "cursor")}
         if command == "history":
@@ -251,7 +324,7 @@ def _dispatch(client, args):
 
 
 def _exit(command, result):
-    if command not in {"generate", "iterate", "batch", "status", "wait"}:
+    if command not in {"generate", "iterate", "batch", "status", "wait", "watch"}:
         return 0
     failures = [row["failure"]["category"] for row in result.get("items", []) if row.get("failure")]
     if result.get("failure"):
@@ -295,7 +368,7 @@ def main(argv=None, *, default_generate_params=None, default_source_type=None):
         client = GalleryClient(args.api_base, gallery_root=args.gallery_root, no_start=args.no_start, token=args.token,
                                default_generate_params=default_generate_params, default_source_type=default_source_type)
         result = _dispatch(client, args)
-        if args.command == "batch":
+        if args.command == "batch" and not getattr(args, "watch", False):
             print(redact(f"Batch state: {result['statePath']}"), file=sys.stderr)
         code = _exit(args.command, result)
     except GalleryError as error:

@@ -1858,6 +1858,22 @@ export function createApp({
     return index
   }
 
+  function taskQueueContext(jobs: readonly Readonly<GenerationTask>[] | undefined, workspaceId: string, job: GenerationTask) {
+    let running = 0
+    const queued: Readonly<GenerationTask>[] = []
+    for (const item of jobs ?? []) {
+      if (item.scope.workspaceId !== workspaceId || item.deletedAt || item.purgePending) continue
+      if (item.status === 'running') running++
+      else if (item.status === 'queued') queued.push(item)
+    }
+    queued.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id.localeCompare(b.id))
+    const positionIndex = job.status === 'queued' ? queued.findIndex(item => item.id === job.id) : -1
+    return {
+      ...(positionIndex >= 0 ? { queuePosition: positionIndex + 1 } : {}),
+      queueSummary: { running, queued: queued.length },
+    }
+  }
+
   async function readGenerationTask(scope: GenerationTaskScope, selector: { id: string } | { key: string }) {
     const snapshot = jsonRepository?.readOnlySnapshot()
     const jobs = snapshot ? snapshot.resources.generationTasks : await taskQueue.list(scope)
@@ -1866,15 +1882,16 @@ export function createApp({
     const code = job.result && (snapshot
       ? readGenerationWorkMapping(snapshot).codeFor(job)
       : generationWorkCodes(await galleryRepository.listImages(scope))(job))
-    return { job, code }
+    return { job, code, queue: taskQueueContext(jobs, scope.workspaceId, job) }
   }
 
   const publicTaskResponse = (req: express.Request) => req.authKind === 'agent' || isAgentApiV1(req)
 
-  function agentTask(job: GenerationTask, code?: string) {
+  function agentTask(job: GenerationTask, code?: string, queue?: ReturnType<typeof taskQueueContext>) {
     const summary = generationTaskSummary(job, code)
     return {
       ...summary,
+      ...(queue ?? {}),
       failure: agentGenerationFailure(job.failure),
       input: publicGenerationInput(job.input),
       deleted: job.deletedAt || job.purgePending ? true : undefined,
@@ -1887,14 +1904,141 @@ export function createApp({
     }
   }
 
+  app.get(['/api/generation-tasks/events', '/api/v1/tasks/events'], async (req, res) => {
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    const rawIds: string[] = []
+    for (const field of [req.query.ids, req.query.id]) {
+      if (typeof field === 'string') rawIds.push(...field.split(','))
+      else if (Array.isArray(field)) {
+        for (const item of field) if (typeof item === 'string') rawIds.push(...item.split(','))
+      }
+    }
+    const ids = [...new Set(rawIds.map(id => id.trim()).filter(Boolean))]
+    if (!ids.length || ids.length > 100) {
+      return res.status(400).json({ error: '请提供 1–100 个要监听的任务 ID', code: 'INVALID_TASK_IDS' })
+    }
+
+    const readReceipts = async () => {
+      const snapshot = jsonRepository?.readOnlySnapshot()
+      const jobs = snapshot ? snapshot.resources.generationTasks : await taskQueue.list(scope)
+      const cooldowns = await taskQueue.providerCooldowns(scope)
+      const codeFor = snapshot
+        ? readGenerationWorkMapping(snapshot).codeFor
+        : generationWorkCodes(await galleryRepository.listImages(scope))
+      return ids.map(id => {
+        const job = findGenerationTask(jobs, scope.workspaceId, { id })
+        if (!job) return { id, status: 'not_found' as const, missing: true }
+        const code = job.result ? codeFor(job) : undefined
+        const queue = taskQueueContext(jobs, scope.workspaceId, job)
+        const providerCooldownUntil = !job.retryNowRequested && isImageGenerationProviderName(job.input.provider)
+          ? cooldowns[job.input.provider] : undefined
+        return { ...agentTask(job, code, queue), providerCooldownUntil }
+      })
+    }
+
+    const isSettledReceipt = (receipt: Record<string, unknown>) => {
+      if (receipt.missing) return true
+      const status = receipt.status
+      if (status === 'failed' || status === 'cancelled' || status === 'uncertain') return true
+      return status === 'completed' && !receipt.workSavePending
+    }
+
+    res.status(200)
+    res.set({
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'private, no-store, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    })
+    res.flushHeaders?.()
+
+    let closed = false
+    let checking = false
+    let checkAgain = false
+    const fingerprints = new Map<string, string>()
+
+    const sendEvent = (event: string, payload: unknown) => {
+      if (closed || res.writableEnded) return
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
+    }
+
+    let unsubscribe: (() => void) | undefined
+    let heartbeat: ReturnType<typeof setInterval> | undefined
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      unsubscribe?.()
+      unsubscribe = undefined
+      if (heartbeat) { clearInterval(heartbeat); heartbeat = undefined }
+    }
+    req.on('close', cleanup)
+    res.on('close', cleanup)
+
+    const emitState = async (eventName: 'snapshot' | 'update') => {
+      if (closed) return
+      const receipts = await readReceipts()
+      if (closed) return
+      let changed = eventName === 'snapshot'
+      for (const receipt of receipts) {
+        const fp = JSON.stringify(receipt)
+        if (fingerprints.get(receipt.id) !== fp) {
+          fingerprints.set(receipt.id, fp)
+          changed = true
+        }
+      }
+      const settled = receipts.every(receipt => isSettledReceipt(receipt as Record<string, unknown>))
+      if (changed) sendEvent(eventName, { tasks: receipts, settled })
+      if (settled) {
+        sendEvent('done', { tasks: receipts, settled: true })
+        cleanup()
+        if (!res.writableEnded) res.end()
+      }
+    }
+
+    const triggerCheck = () => {
+      if (closed) return
+      if (checking) { checkAgain = true; return }
+      checking = true
+      void (async () => {
+        try {
+          do {
+            checkAgain = false
+            await emitState('update')
+          } while (checkAgain && !closed)
+        } catch {
+          cleanup()
+          if (!res.writableEnded) res.end()
+        } finally {
+          checking = false
+        }
+      })()
+    }
+
+    unsubscribe = taskQueue.onTasksChanged(workspaceId => {
+      if (workspaceId === scope.workspaceId) triggerCheck()
+    })
+    heartbeat = setInterval(() => {
+      if (!closed && !res.writableEnded) res.write(': keepalive\n\n')
+    }, 15_000)
+    heartbeat.unref?.()
+
+    try {
+      await emitState('snapshot')
+    } catch {
+      cleanup()
+      if (!res.writableEnded) res.end()
+    }
+  })
+
   app.get<{ key: string }>(['/api/generation-tasks/by-key/:key', '/api/v1/tasks/by-key/:key'], async (req, res) => {
     const scope = requireSessionScope(req, res)
     if (!scope) return
     res.set('Cache-Control', 'private, no-store')
     const entry = await readGenerationTask(scope, { key: req.params.key })
     if (!entry) return res.status(404).json({ error: '未找到该提交标识对应的任务', code: 'TASK_KEY_NOT_FOUND' })
-    const { job, code } = entry
-    if (publicTaskResponse(req)) return res.json(agentTask(job, code))
+    const { job, code, queue } = entry
+    if (publicTaskResponse(req)) return res.json(agentTask(job, code, queue))
     res.json({
       id: job.id,
       key: job.key,
@@ -1913,14 +2057,15 @@ export function createApp({
     res.set('Cache-Control', 'private, no-store')
     const entry = await readGenerationTask(scope, { id: req.params.id })
     if (!entry) return res.status(404).json({ error: '任务不存在或已移入回收站' })
-    const { job, code } = entry
+    const { job, code, queue } = entry
     const result = job.result
     const cooldowns = await taskQueue.providerCooldowns(scope)
     const providerCooldownUntil = !job.retryNowRequested && isImageGenerationProviderName(job.input.provider) ? cooldowns[job.input.provider] : undefined
-    if (publicTaskResponse(req)) return res.json({ ...agentTask(job, code), providerCooldownUntil })
+    if (publicTaskResponse(req)) return res.json({ ...agentTask(job, code, queue), providerCooldownUntil })
     res.json({
       id: job.id,
       status: job.status,
+      ...queue,
       error: job.error,
       maxRetries: job.maxRetries,
       nextRetryAt: job.nextRetryAt,

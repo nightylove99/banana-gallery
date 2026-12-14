@@ -399,10 +399,27 @@ def expand_manifest(manifest, base_dir, batch_id):
         refs = spec.pop("references", [])
         if not isinstance(refs, list) or any(not isinstance(p, str) or not p for p in refs):
             raise invalid(f"Batch item {item_id}: references must be an array of paths")
-        if set(spec) - (set(INPUT_OPTIONS) | {"prompt"}):
-            raise invalid(f"Batch item {item_id} has unknown fields")
+        prompt_file = spec.pop("promptFile", None)
+        if prompt_file is not None:
+            if "prompt" in entry:
+                raise invalid(f"Batch item {item_id} cannot specify both prompt and promptFile")
+            if not isinstance(prompt_file, str) or not prompt_file.strip():
+                raise invalid(f"Batch item {item_id}: promptFile must be a nonempty path string")
+            prompt_path = (base_dir / Path(prompt_file).expanduser()).resolve()
+            try:
+                spec["prompt"] = prompt_path.read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            except (OSError, UnicodeError) as error:
+                raise invalid(f"Batch item {item_id}: cannot read promptFile {prompt_file}: {error}") from error
+        allowed_fields = set(INPUT_OPTIONS) | {"prompt"}
+        unknown_fields = sorted(set(spec) - allowed_fields)
+        if unknown_fields:
+            allowed_display = ", ".join(sorted(allowed_fields | {"promptFile", "references", "id", "itemId", "key"}))
+            raise invalid(
+                f"Batch item {item_id} has unknown fields: {', '.join(unknown_fields)} "
+                f"(allowed: {allowed_display})"
+            )
         if not isinstance(spec.get("prompt"), str):
-            raise invalid(f"Batch item {item_id} requires a prompt string")
+            raise invalid(f"Batch item {item_id} requires a prompt string or promptFile")
         spec["references"] = [str((base_dir / Path(p).expanduser()).resolve()) for p in refs]
         keys.add(key)
         ids.add(item_id)
@@ -582,17 +599,29 @@ class BatchRunner:
         self._observe(state)
         return self._summary(path, state)
 
-    def batch_wait(self, state_path, timeout=180, output_dir=None, download=True):
+    def batch_wait(self, state_path, timeout=180, output_dir=None, download=True, *, use_sse=False, allow_infinite=False):
         path = Path(state_path).expanduser().resolve()
         state = self._state(path)
-        deadline = timeout_deadline(timeout)
+        deadline = timeout_deadline(timeout, allow_infinite=allow_infinite)
         while True:
             try:
                 self._observe(state, deadline=deadline, download=download, output_dir=output_dir)
                 summary = self._summary(path, state)
                 if not summary["pending"]:
                     return summary
-                time.sleep(min(self.client.poll_interval, remaining(deadline)))
+                pending_ids = [item["taskId"] for item in state["items"]
+                               if not item.get("_settled") and item.get("taskId")]
+                has_unaccepted = any(not item.get("_settled") and not item.get("taskId") for item in state["items"])
+                if use_sse and pending_ids and not has_unaccepted:
+                    watched = self.client._watch_ids_sse(pending_ids, deadline=deadline)
+                    if watched is not None:
+                        self._observe(state, deadline=deadline, download=download, output_dir=output_dir)
+                        summary = self._summary(path, state)
+                        if not summary["pending"]:
+                            return summary
+                        continue
+                sleep_s = self.client.poll_interval if deadline is None else min(self.client.poll_interval, remaining(deadline))
+                time.sleep(sleep_s)
                 # A separate process may have resumed submission while we were waiting.
                 latest = self._state(path)
                 state["items"] = [old if old.get("taskId") else new
@@ -601,3 +630,7 @@ class BatchRunner:
                 if error.category == "timeout":
                     return self._summary(path, state, timed_out=True)
                 raise
+
+    def batch_watch(self, state_path, timeout=1800, output_dir=None, download=False):
+        return self.batch_wait(state_path, timeout=timeout, output_dir=output_dir, download=download,
+                               use_sse=True, allow_infinite=True)

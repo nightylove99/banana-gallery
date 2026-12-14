@@ -119,8 +119,18 @@ export class GenerationTaskQueue {
   private blockedReceipts = new Set<string>()
   private providerStateVersions = new Map<Provider, number>()
   private storageBlocked = false
+  private changeListeners = new Set<(workspaceId: string) => void>()
   lastError: string | null = null
   constructor(options: Options) { this.options = options }
+  onTasksChanged(listener: (workspaceId: string) => void): () => void {
+    this.changeListeners.add(listener)
+    return () => { this.changeListeners.delete(listener) }
+  }
+  private emitTasksChanged(workspaceId: string) {
+    for (const listener of [...this.changeListeners]) {
+      try { listener(workspaceId) } catch { /* ignore listener errors */ }
+    }
+  }
   private async read(scope: GalleryScope): Promise<GalleryResources> {
     if (!this.options.repository.readResources) throw new TaskError('当前存储不支持生成历史', 503)
     try { return await this.options.repository.readResources(scope) }
@@ -132,6 +142,7 @@ export class GenerationTaskQueue {
   private async save(scope: GalleryScope, resources: GalleryResources) {
     if (!this.options.repository.saveResources) throw new TaskError('当前存储不支持生成历史', 503)
     await this.options.repository.saveResources(resources, scope)
+    this.emitTasksChanged(scope.workspaceId)
   }
   private ownerAlive(job: GenerationTask) {
     if (job.runnerPid === process.pid) return !!job.runnerId && liveRunners.has(job.runnerId)
