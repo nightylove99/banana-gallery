@@ -175,3 +175,48 @@ it('reports queue context and streams task completion over SSE for agent tokens'
   expect(liveStream.text).toContain('"status":"completed"')
   expect(liveStream.text).toContain('"workCode":"#')
 })
+
+it('resolves work images and reference slots via from-work and supports compact/filtered works queries', async () => {
+  const { api } = fixture('cloudflare_access')
+  const auth = { Authorization: `Bearer ${token}` }
+  const code = workCode('work')
+
+  // 1. Resolve active work's generated image as a claimable reference
+  const fromImage = await api.post('/api/v1/references/from-work').set(auth)
+    .send({ workCode: code, source: 'image' }).expect(200)
+  expect(fromImage.body.filename).toMatch(/^ref_[a-z0-9-]+\.png$/)
+  expect(fromImage.body.workCode).toBe(code)
+
+  // Submit a task using the resolved server reference filename directly (no re-upload)
+  const taskFromWork = await api.post('/api/v1/tasks').set(auth).send({
+    key: 'from-work-ref-01', provider: 'google', model: 'gemini-nano-banana-2.1',
+    prompt: 'reuse work image', referenceFilenames: [fromImage.body.filename],
+  }).expect(202)
+  const settled = await api.get(`/api/v1/tasks/events?ids=${encodeURIComponent(taskFromWork.body.id)}`).set(auth).expect(200)
+  expect(settled.text).toContain('"status":"completed"')
+  const savedCodeMatch = settled.text.match(/"workCode":"(#[A-Z0-9]+)"/)
+  expect(savedCodeMatch).toBeTruthy()
+  const newCode = savedCodeMatch![1]
+
+  // 2. Resolve reference slot 1 from the newly saved work
+  const fromRefSlot = await api.post('/api/v1/references/from-work').set(auth)
+    .send({ workCode: newCode, source: 'reference', referenceIndex: 1 }).expect(200)
+  expect(fromRefSlot.body.filename).toBe(fromImage.body.filename)
+
+  // Out-of-range slot and unknown code return 400 / 404
+  await api.post('/api/v1/references/from-work').set(auth)
+    .send({ workCode: code, source: 'reference', referenceIndex: 1 }).expect(400)
+  await api.post('/api/v1/references/from-work').set(auth)
+    .send({ workCode: '#NONEXISTENT', source: 'image' }).expect(404)
+
+  // 3. Compact works digest and filters
+  const compact = await api.get('/api/v1/works?fields=compact&limit=200').set(auth).expect(200)
+  expect(compact.body.items.length).toBeGreaterThanOrEqual(2)
+  expect(compact.body.items[0]).toHaveProperty('workCode')
+  expect(compact.body.items[0]).toHaveProperty('favorited')
+  expect(compact.body.items[0]).not.toHaveProperty('promptExcerpt')
+  expect(compact.body.items[0]).not.toHaveProperty('prompt')
+
+  const favOnly = await api.get('/api/v1/works?favorites=true&fields=compact').set(auth).expect(200)
+  expect(favOnly.body.items).toEqual([])
+})

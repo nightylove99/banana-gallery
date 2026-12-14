@@ -2,6 +2,19 @@ import type { GalleryImage } from '../../src/types'
 import { assetSource, assetTitle } from '../../src/lib/gallery-query'
 import { workCode } from './work-code'
 
+export function galleryImageCompact(image: GalleryImage) {
+  return {
+    workCode: workCode(image.id),
+    title: assetTitle(image),
+    createdAt: image.createdAt,
+    favorited: !!image.favorited,
+    tags: image.tags,
+    model: image.generation?.model,
+    aspectRatio: image.generation?.aspectRatio,
+    assetType: image.assetType,
+  }
+}
+
 export function galleryImageSummary(image: GalleryImage) {
   const { id, assetType, createdAt, updatedAt, tags, width, height, pinned, favorited } = image
   // Slice by Unicode code point without splitting surrogate pairs.

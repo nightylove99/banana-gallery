@@ -95,7 +95,8 @@ def build_parser():
     generate.add_argument("--key", required=True)
     _prompt_options(generate, required=True)
     _model_options(generate)
-    generate.add_argument("--reference", action="extend", nargs="+", type=Path)
+    generate.add_argument("--reference", action="extend", nargs="+",
+                          help="Local image path, work:#CODE (generated image), or ref:#CODE:N (Nth reference)")
     _watch_submit_options(generate)
 
     iterate = commands.add_parser("iterate", help="Submit a new task from a work's frozen input")
@@ -103,10 +104,15 @@ def build_parser():
     iterate.add_argument("--key", required=True)
     _prompt_options(iterate)
     _model_options(iterate)
-    references = iterate.add_mutually_exclusive_group()
-    references.add_argument("--reference", action="extend", nargs="+", type=Path)
-    references.add_argument("--append-reference", action="extend", nargs="+", type=Path)
-    references.add_argument("--clear-references", action="store_true")
+    iterate.add_argument("--reference", action="extend", nargs="+",
+                         help="Replace all references with local path(s) or work:#CODE / ref:#CODE:N handles")
+    iterate.add_argument("--append-reference", action="extend", nargs="+",
+                         help="Append local path(s) or work:#CODE / ref:#CODE:N handles")
+    iterate.add_argument("--replace-reference", action="append", metavar="SLOT=SOURCE",
+                         help="Replace 1-based reference slot with local path or work:#CODE / ref:#CODE:N")
+    iterate.add_argument("--remove-reference", action="append", type=int, metavar="SLOT",
+                         help="Remove 1-based reference slot")
+    iterate.add_argument("--clear-references", action="store_true")
     _watch_submit_options(iterate)
 
     batch = commands.add_parser("batch", help="Submit a manifest or resume a batch state")
@@ -151,7 +157,13 @@ def build_parser():
     for listing in (works, recipes):
         _listing_options(listing)
         listing.add_argument("--query")
-    recipes.add_argument("--full-prompt", action="store_true")
+        listing.add_argument("--favorites", action="store_true", help="Only return favorited entries")
+        listing.add_argument("--tag", action="append", help="Filter by tag (repeatable)")
+        listing.add_argument("--group", help="Filter by collection/group ID or unique name")
+        listing.add_argument("--model", help="Filter by model (provider:model)")
+        listing.add_argument("--full-prompt", action="store_true")
+        listing.add_argument("--compact", action="store_true",
+                             help="Compact digest (workCode, title, date, favorited, tags, model, aspectRatio)")
 
     history = commands.add_parser("history", help="List compact task history")
     _listing_options(history)
@@ -220,6 +232,18 @@ def _prepare(args):
             args.reference_notes = _json_input(notes_file, "reference notes") if notes_file is not None else None
         if notes_file is not None and not isinstance(args.reference_notes, list):
             raise invalid("Reference notes file must contain a JSON array")
+    if args.command == "iterate":
+        parsed_replaces = []
+        for entry in (getattr(args, "replace_reference", None) or []):
+            slot_text, sep, source = entry.partition("=")
+            if not sep or not source.strip():
+                raise invalid(f"Invalid --replace-reference format (expected SLOT=SOURCE): {entry}")
+            try:
+                slot = int(slot_text.strip())
+            except ValueError as error:
+                raise invalid(f"Invalid slot index in --replace-reference: {entry}") from error
+            parsed_replaces.append((slot, source.strip()))
+        args.parsed_replace_references = parsed_replaces or None
     if args.command in {"generate", "iterate", "batch"}:
         if getattr(args, "output_dir", None) is not None and not getattr(args, "watch", False):
             raise invalid("--output-dir requires --watch")
@@ -256,6 +280,8 @@ def _dispatch(client, args):
         else:
             submitted = client.iterate(args.source_code, args.key, prompt=args.prompt,
                                        append_references=args.append_reference,
+                                       replace_references=args.parsed_replace_references,
+                                       remove_references=args.remove_reference,
                                        clear_references=args.clear_references, **params)
         if getattr(args, "watch", False) and submitted.get("id") and not submitted.get("failure"):
             print(f"Submitted task: {submitted['id']} (key={args.key})", file=sys.stderr, flush=True)
@@ -310,8 +336,12 @@ def _dispatch(client, args):
         if command == "history":
             return client.list_history(status=args.status, provider=args.provider, **params)
         if command == "recipes":
-            return client.list_recipes(query=args.query, full_prompt=args.full_prompt, **params)
-        return client.list_works(query=args.query, **params)
+            return client.list_recipes(query=args.query, full_prompt=args.full_prompt,
+                                       favorites=args.favorites, tags=args.tag, group=args.group,
+                                       model=args.model, compact=args.compact, **params)
+        return client.list_works(query=args.query, full_prompt=args.full_prompt,
+                                 favorites=args.favorites, tags=args.tag, group=args.group,
+                                 model=args.model, compact=args.compact, **params)
     if command == "save-recipe":
         updates = {"title": args.title, "tags": args.tag, "source_type": args.source_type}
         if args.image is not None:

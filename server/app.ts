@@ -25,7 +25,7 @@ import {
   type GenerationBulkPreview,
 } from '../src/lib/generation-task-bulk'
 import { createGenerationTaskPage, findGenerationTask, GenerationWorkIndex, limitGenerationHistory, generationTaskSummary, publicGenerationFailure } from './generation/task-query'
-import { galleryImageSummary } from './gallery/image-summary'
+import { galleryImageCompact, galleryImageSummary } from './gallery/image-summary'
 import { resourceFiles } from './gallery/resource-files'
 import { createOrganizationRouter } from './routes/organization'
 import { ThumbnailCache, thumbnailVersion, type ThumbnailSize } from './storage/thumbnails'
@@ -1031,33 +1031,38 @@ export function createApp({
     const scope = requireSessionScope(req, res)
     if (!scope) return
 
-    const groupId = typeof req.query.group === 'string' ? req.query.group : ''
+    const groupParam = typeof req.query.group === 'string' ? req.query.group.trim() : ''
     const activeImages = (images: readonly GalleryImage[], groups?: ReadOnlyGalleryResources['groups']) => {
-      if (!groupId) return images.filter(isAvailableWork)
-      const group = groups?.find(group => group.id === groupId)
+      if (!groupParam) return images.filter(isAvailableWork)
+      const byId = groups?.find(group => group.id === groupParam)
+      const byNameMatches = !byId ? (groups ?? []).filter(group => group.name === groupParam) : []
+      const group = byId ?? (byNameMatches.length === 1 ? byNameMatches[0] : undefined)
       const ids = new Set(group?.imageIds)
       return images.filter(image => isAvailableWork(image) && ids.has(image.id))
     }
     const listActiveImages = async () => activeImages(await galleryRepository.listImages(scope),
-      groupId ? (await galleryRepository.readResources?.(scope))?.groups : undefined)
+      groupParam ? (await galleryRepository.readResources?.(scope))?.groups : undefined)
     const params = new URL(req.originalUrl, 'http://local').searchParams
     const v1 = isAgentApiV1(req)
     if (v1 && !params.has('pinFirst')) params.set('pinFirst', '0')
     if (!v1) params.delete('assetType')
-    const project = v1
-      ? (items: GalleryImage[]) => items.map(image => ({
-          ...galleryImageSummary(image),
-          ...(params.get('fields') === 'full' ? { prompt: image.prompt } : {}),
-        }))
-      : params.get('fields') === 'summary'
-        ? (items: GalleryImage[]) => items.map(galleryImageSummary)
-        : withThumbnailVersions
+    const fieldsParam = params.get('fields')
+    const project = fieldsParam === 'compact'
+      ? (items: GalleryImage[]) => items.map(galleryImageCompact)
+      : v1
+        ? (items: GalleryImage[]) => items.map(image => ({
+            ...galleryImageSummary(image),
+            ...(fieldsParam === 'full' ? { prompt: image.prompt } : {}),
+          }))
+        : fieldsParam === 'summary'
+          ? (items: GalleryImage[]) => items.map(galleryImageSummary)
+          : withThumbnailVersions
     if (v1 || req.query.limit !== undefined || req.query.cursor !== undefined) {
       const snapshot = jsonRepository?.readOnlyGallerySnapshot()
       const fallbackImages = snapshot ? [] : await listActiveImages()
       try {
         const page = snapshot
-          ? galleryPages.page(snapshot.galleryRevision, JSON.stringify([scope.workspaceId, groupId]),
+          ? galleryPages.page(snapshot.galleryRevision, JSON.stringify([scope.workspaceId, groupParam]),
             () => activeImages(snapshot.images, snapshot.resources.groups), params)
           : createGalleryPage(fallbackImages, params)
         return res.json({ ...page, items: await project(page.items) })
@@ -1745,6 +1750,68 @@ export function createApp({
     await collectExpiredReferenceUploads()
     if (!filenames) return res.status(400).json({ error: 'No files' })
     res.json({ filenames })
+  })
+
+  app.post('/api/v1/references/from-work', uploadRateLimiter, async (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store')
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    const rawCode = typeof req.body?.workCode === 'string' ? req.body.workCode.trim() : ''
+    const source = req.body?.source === undefined ? 'image' : req.body.source
+    if (!rawCode || (source !== 'image' && source !== 'reference')) {
+      return res.status(400).json({ error: '请提供有效的 workCode 和 source（image 或 reference）', code: 'INVALID_REFERENCE_SOURCE' })
+    }
+    const code = '#' + rawCode.replace(/^#/, '').toUpperCase()
+    const works = (await galleryRepository.listImages(scope)).filter(isAvailableWork)
+    const matches = works.filter(image => workCode(image.id) === code)
+    if (!matches.length) return res.status(404).json({ error: '找不到该图片编号', code: 'WORK_NOT_FOUND' })
+    if (matches.length > 1) return res.status(409).json({ error: '该图片编号对应多个图库条目', code: 'WORK_AMBIGUOUS' })
+    const image = matches[0]
+
+    if (source === 'reference') {
+      const refIndex = Number(req.body?.referenceIndex)
+      if (!Number.isInteger(refIndex) || refIndex < 1 || refIndex > image.referenceImages.length) {
+        return res.status(400).json({
+          error: `参考图序号无效（该作品共有 ${image.referenceImages.length} 张参考图）`,
+          code: 'INVALID_REFERENCE_INDEX',
+        })
+      }
+      const refFilename = image.referenceImages[refIndex - 1]
+      if (!sanitizeAssetFilename(refFilename) || !fs.existsSync(assetStorage.getReferencePath(refFilename))) {
+        return res.status(404).json({ error: '参考图文件不存在', code: 'REFERENCE_UNAVAILABLE' })
+      }
+      return res.json({
+        filename: refFilename,
+        workCode: code,
+        source: 'reference',
+        referenceIndex: refIndex,
+        ...(image.referenceNotes?.[refIndex - 1] !== undefined ? { note: image.referenceNotes[refIndex - 1] } : {}),
+      })
+    }
+
+    const imageFilename = sanitizeAssetFilename(image.filename)
+    if (!imageFilename) return res.status(404).json({ error: '作品原图不存在', code: 'IMAGE_UNAVAILABLE' })
+    const sourcePath = assetStorage.getImagePath(imageFilename)
+    if (!fs.existsSync(sourcePath)) return res.status(404).json({ error: '作品原图不存在', code: 'IMAGE_UNAVAILABLE' })
+
+    const ext = path.extname(imageFilename).toLowerCase() || '.png'
+    const destFilename = `ref_${randomUUID()}${ext}`
+    const destPath = assetStorage.getReferencePath(destFilename)
+    let published = false
+    try {
+      await fs.promises.mkdir(path.dirname(destPath), { recursive: true })
+      await fs.promises.copyFile(sourcePath, destPath)
+      await assetStorage.finalizeReferences([destFilename])
+      await writeCoordinator.run(async () => {
+        referenceUploadReceipts.record(scope, undefined, [destFilename])
+        published = true
+      })
+    } catch (error) {
+      if (!published) await Promise.resolve(assetStorage.deleteReferences([destFilename])).catch(() => {})
+      throw error
+    }
+    await collectExpiredReferenceUploads()
+    return res.json({ filename: destFilename, workCode: code, source: 'image' })
   })
 
   const receipts = generationTaskReceipts(dataFile, assetStorage)

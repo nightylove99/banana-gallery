@@ -32,6 +32,30 @@ def validate_key(key):
     return key
 
 
+def parse_reference_handle(value):
+    raw = str(value).strip()
+    lower = raw.lower()
+    if lower.startswith("work:"):
+        code = raw[5:].strip()
+        if not code:
+            raise invalid(f"Invalid work reference handle: {value}")
+        return ("work", code, None)
+    if lower.startswith("ref:"):
+        rest = raw[4:].strip()
+        code, sep, idx_text = rest.rpartition(":")
+        code = code.strip()
+        if not sep or not code:
+            raise invalid(f"Invalid reference slot handle (expected ref:#CODE:N): {value}")
+        try:
+            idx = int(idx_text.strip())
+        except ValueError as error:
+            raise invalid(f"Invalid reference slot index in {value}") from error
+        if idx < 1:
+            raise invalid(f"Reference slot index must be >= 1 in {value}")
+        return ("ref", code, idx)
+    return None
+
+
 def image_path(value):
     try:
         path = Path(value).expanduser().resolve()
@@ -420,7 +444,10 @@ def expand_manifest(manifest, base_dir, batch_id):
             )
         if not isinstance(spec.get("prompt"), str):
             raise invalid(f"Batch item {item_id} requires a prompt string or promptFile")
-        spec["references"] = [str((base_dir / Path(p).expanduser()).resolve()) for p in refs]
+        spec["references"] = [
+            p if parse_reference_handle(p) is not None else str((base_dir / Path(p).expanduser()).resolve())
+            for p in refs
+        ]
         keys.add(key)
         ids.add(item_id)
         items.append({"itemId": item_id, "key": key, "spec": spec, "phase": "prepared"})

@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date
 import json
 import os
+from pathlib import Path
 import re
 import time
 from urllib.parse import urlencode
@@ -13,7 +14,8 @@ from .runtime import (
     classify_failure, default_state_dir, invalid, remaining, segment, timeout_deadline,
 )
 from .submission import (
-    TASKS, BatchRunner, Submission, image_bytes, image_path as local_image_path, multipart, validate_key,
+    TASKS, BatchRunner, Submission, image_bytes, image_path as local_image_path, multipart,
+    parse_reference_handle, validate_key,
 )
 
 DEFAULT_API_BASE = "http://127.0.0.1:3333"
@@ -36,8 +38,8 @@ def _references(values):
     if values is None:
         return []
     if not isinstance(values, (list, tuple)):
-        raise invalid("References must be a sequence of local image paths")
-    return list(values)
+        raise invalid("References must be a sequence of local image paths or work:/ref: handles")
+    return [str(value) if parse_reference_handle(value) is not None else Path(value) for value in values]
 
 
 def _object(value, label, *required):
@@ -165,6 +167,38 @@ class GalleryClient:
                               image_size=image_size, quality=quality, references=references,
                               reference_notes=reference_notes, deadline=timeout_deadline(timeout))
 
+    def _resolve_reference_handle(self, handle, deadline):
+        kind, code, idx = handle
+        payload = {"workCode": code, "source": "image" if kind == "work" else "reference"}
+        if idx is not None:
+            payload["referenceIndex"] = idx
+        result = _object(self.runtime.json("POST", "/api/v1/references/from-work", payload, deadline=deadline),
+                         "reference handle", "filename")
+        return asset_filename(result["filename"])
+
+    def _prepare_mixed_references(self, specs, deadline):
+        """Return (resolved_server_filenames, local_paths_to_upload) preserving exact slot order."""
+        if not specs:
+            return [], []
+        if not any(parse_reference_handle(spec) is not None for spec in specs):
+            return [], [Path(spec) for spec in specs]
+        resolved = [None] * len(specs)
+        local_slots = []
+        local_paths = []
+        for idx, spec in enumerate(specs):
+            handle = parse_reference_handle(spec)
+            if handle is not None:
+                resolved[idx] = self._resolve_reference_handle(handle, deadline)
+            else:
+                local_slots.append(idx)
+                local_paths.append(Path(spec))
+        if local_paths:
+            prepared = self.submission._prepare_files(local_paths)
+            uploaded = self.submission._upload(prepared, deadline)
+            for slot_idx, entry in zip(local_slots, uploaded):
+                resolved[slot_idx] = entry["name"] if isinstance(entry, dict) else entry
+        return resolved, []
+
     def _generate(self, key, prompt, *, deadline, provider=None, model=None, aspect_ratio=None,
                   image_size=None, quality=None, references=None, reference_notes=None,
                   progress=lambda _: None):
@@ -192,8 +226,9 @@ class GalleryClient:
                 options.pop("imageSize", None)
             if definition["parameterMode"] == "resolution" and "quality" not in explicit and "quality" not in injected:
                 options.pop("quality", None)
-        inputs = self._canonical_input(definition, options, prompt, [], len(refs), reference_notes)
-        return self.submission.submit(key, inputs, refs, deadline, progress)
+        resolved_refs, local_refs = self._prepare_mixed_references(refs, deadline)
+        inputs = self._canonical_input(definition, options, prompt, resolved_refs, len(local_refs), reference_notes)
+        return self.submission.submit(key, inputs, local_refs, deadline, progress)
 
     def inspect_work(self, code, *, output_dir=None, download=False):
         context = _object(self.runtime.json("GET", f"/api/gallery/works/by-code/{segment(code)}/context"),
@@ -212,10 +247,12 @@ class GalleryClient:
 
     def iterate(self, code, key, *, prompt=None, provider=None, model=None, aspect_ratio=None,
                 image_size=None, quality=None, references=None, append_references=None,
+                replace_references=None, remove_references=None,
                 clear_references=False, reference_notes=None, timeout=180):
         validate_key(key)
-        if sum((references is not None, append_references is not None, bool(clear_references))) > 1:
-            raise invalid("Replacement, append, and clear reference modes are mutually exclusive")
+        slot_edits = bool(replace_references) or bool(remove_references)
+        if sum((references is not None, bool(clear_references), append_references is not None or slot_edits)) > 1:
+            raise invalid("Replacement (--reference), --clear-references, and incremental (--append/--replace/--remove) reference modes are mutually exclusive")
         deadline = timeout_deadline(timeout)
         context = _object(self.runtime.json("GET", f"/api/gallery/works/by-code/{segment(code)}/context",
                                            deadline=deadline), "work context", "id")
@@ -229,12 +266,47 @@ class GalleryClient:
             original["model"] if provider is None or provider == original["provider"] else None)
         definition = self._choose_model(catalog, selected_provider, selected_model)
         explicit = _options(provider, model, aspect_ratio, image_size, quality)
-        local = _references(references if references is not None else append_references)
+
         replacing = references is not None or clear_references
         inherited = [] if replacing else [asset_filename(name) for name in original.get("referenceFilenames", [])]
+        orig_notes = list(original["referenceNotes"]) if (not replacing and original.get("referenceNotes") is not None) else None
+        if orig_notes is not None and len(orig_notes) < len(inherited):
+            orig_notes.extend([""] * (len(inherited) - len(orig_notes)))
+
+        if slot_edits:
+            replaced_slots = set()
+            for slot, source in (replace_references or []):
+                if not isinstance(slot, int) or slot < 1 or slot > len(inherited):
+                    raise invalid(f"--replace-reference slot {slot} out of range (1..{len(inherited)})")
+                if slot in replaced_slots:
+                    raise invalid(f"Duplicate --replace-reference for slot {slot}")
+                replaced_slots.add(slot)
+                resolved_one, local_one = self._prepare_mixed_references(_references([source]), deadline)
+                if local_one:
+                    prepared = self.submission._prepare_files(local_one)
+                    uploaded_one = self.submission._upload(prepared, deadline)
+                    resolved_one = [entry["name"] if isinstance(entry, dict) else entry for entry in uploaded_one]
+                inherited[slot - 1] = resolved_one[0]
+                if orig_notes is not None:
+                    orig_notes[slot - 1] = ""
+            remove_set = set()
+            for slot in (remove_references or []):
+                if not isinstance(slot, int) or slot < 1 or slot > len(inherited):
+                    raise invalid(f"--remove-reference slot {slot} out of range (1..{len(inherited)})")
+                if slot in replaced_slots:
+                    raise invalid(f"Cannot both replace and remove reference slot {slot}")
+                remove_set.add(slot)
+            for slot in sorted(remove_set, reverse=True):
+                inherited.pop(slot - 1)
+                if orig_notes is not None:
+                    orig_notes.pop(slot - 1)
+
+        raw_extra = _references(references if references is not None else append_references)
+        resolved_extra, local = self._prepare_mixed_references(raw_extra, deadline)
+        inherited = [*inherited, *resolved_extra]
         notes = reference_notes
-        if notes is None and not replacing and original.get("referenceNotes") is not None:
-            notes = [*original["referenceNotes"], *([""] * len(local))]
+        if notes is None and orig_notes is not None:
+            notes = [*orig_notes, *([""] * (len(resolved_extra) + len(local)))]
         options = {field: original[field] for field in MODEL_OPTIONS if field in original}
         count = len(local) + len(inherited)
         if (count and definition.get("referenceAspectRatioMode") == "source"
@@ -465,30 +537,41 @@ class GalleryClient:
         except GalleryError as error:
             return {**job, "failure": error.as_dict()}
 
-    def _list_gallery(self, query, from_date, to_date, limit, cursor, full_prompt):
+    def _list_gallery(self, query, from_date, to_date, limit, cursor, full_prompt, *,
+                      favorites=False, tags=None, group=None, model=None, compact=False):
+        if full_prompt and compact:
+            raise invalid("Cannot combine --full-prompt and --compact")
         _validate_day(from_date)
         _validate_day(to_date)
+        fields = "compact" if compact else (None if full_prompt else "summary")
         params = {"pinFirst": "0", "sort": "newest", "limit": limit,
                   "q": query, "from": from_date, "to": to_date, "cursor": cursor,
-                  "fields": None if full_prompt else "summary"}
-        return self._page(IMAGES, params)
+                  "favorites": "true" if favorites else None,
+                  "tag": list(tags) if tags else None,
+                  "group": group,
+                  "model": model,
+                  "fields": fields}
+        return self._page(IMAGES, params, max_limit=200)
 
-    def _page(self, path, params):
+    def _page(self, path, params, *, max_limit=100):
         limit = params["limit"]
-        if type(limit) is not int or not 1 <= limit <= 100:
-            raise invalid("Page limit must be an integer from 1 to 100")
+        if type(limit) is not int or not 1 <= limit <= max_limit:
+            raise invalid(f"Page limit must be an integer from 1 to {max_limit}")
         query = urlencode({field: value for field, value in params.items() if value is not None}, doseq=True)
         page = _object(self.runtime.json("GET", f"{path}?{query}"), "collection")
         if not isinstance(page.get("items"), list):
             raise GalleryError("network", "Gallery collection did not return a page")
         return page
 
-    def list_works(self, *, query=None, from_date=None, to_date=None, limit=20, cursor=None):
-        return self._list_gallery(query, from_date, to_date, limit, cursor, False)
+    def list_works(self, *, query=None, from_date=None, to_date=None, limit=20, cursor=None,
+                   full_prompt=False, favorites=False, tags=None, group=None, model=None, compact=False):
+        return self._list_gallery(query, from_date, to_date, limit, cursor, full_prompt,
+                                  favorites=favorites, tags=tags, group=group, model=model, compact=compact)
 
     def list_recipes(self, *, query=None, from_date=None, to_date=None, limit=20, cursor=None,
-                     full_prompt=False):
-        return self._list_gallery(query, from_date, to_date, limit, cursor, full_prompt)
+                     full_prompt=False, favorites=False, tags=None, group=None, model=None, compact=False):
+        return self._list_gallery(query, from_date, to_date, limit, cursor, full_prompt,
+                                  favorites=favorites, tags=tags, group=group, model=model, compact=compact)
 
     def list_history(self, *, status=None, provider=None, from_date=None, to_date=None,
                      limit=20, cursor=None):

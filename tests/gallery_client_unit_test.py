@@ -797,3 +797,83 @@ class GalleryClientTest(unittest.TestCase):
         with mock_server(old_api) as url:
             done = self.client(url).watch_task("task-1", timeout=5, download=False)
             self.assertEqual(done["status"], "completed")
+
+    def test_phase2_reference_handles_slot_iterate_and_works_filters(self):
+        from gallery_client.submission import expand_manifest
+        # Manifest preserves work:/ref: handles without mangling into filesystem paths
+        manifest_items = expand_manifest(
+            {"schemaVersion": 1, "items": [{"id": "mix", "prompt": "p", "references": ["work:#W1", "ref:#W2:3"]}]},
+            self.root, "batch-handles",
+        )
+        self.assertEqual(manifest_items[0]["spec"]["references"], ["work:#W1", "ref:#W2:3"])
+
+        posted = []
+        works_queries = []
+
+        def api(method, path, body):
+            if method == "POST" and path == "/api/v1/references/from-work":
+                req = json.loads(body)
+                if req["source"] == "image":
+                    return reply({"filename": f"ref_from_{req['workCode'].lstrip('#')}.png"})
+                return reply({"filename": f"ref_slot_{req['workCode'].lstrip('#')}_{req['referenceIndex']}.png"})
+            if method == "POST" and path == "/api/generation-tasks":
+                posted.append(json.loads(body))
+                return reply({"id": "task-mix", "key": json.loads(body)["key"], "status": "queued"}, 202)
+            if method == "GET" and path.startswith("/api/generation-tasks/by-key/"):
+                return reply({"error": "not found", "code": "TASK_KEY_NOT_FOUND"}, 404)
+            if method == "GET" and path == "/api/gallery/works/by-code/%23SRC/context":
+                return reply({
+                    "id": "src-id", "workCode": "#SRC", "prompt": "orig",
+                    "imageUrl": "/api/assets/images/src.png",
+                    "references": [],
+                    "generationTask": {
+                        "id": "src-task",
+                        "input": {
+                            "provider": "google", "model": "model-a", "prompt": "orig",
+                            "aspectRatio": "1:1", "imageSize": "2K",
+                            "referenceFilenames": ["ref_old1.png", "ref_old2.png", "ref_old3.png"],
+                            "referenceNotes": ["face", "outfit", "shoes"],
+                        },
+                    },
+                })
+            if method == "GET" and path.startswith("/api/images?"):
+                works_queries.append(path)
+                return reply({"items": [{"workCode": "#W1", "title": "Fav", "favorited": True, "tags": ["t1"]}], "total": 1, "nextCursor": None})
+            return self.api(method, path, body)
+
+        import io
+        from gallery_client import cli
+
+        with mock_server(api) as url:
+            client = self.client(url)
+            # 1. Mixed local + work:/ref: handles preserve exact slot order
+            client.generate("mix-01", "hello", references=[str(self.ref), "ref:#SRC:3", "work:#W9"])
+            self.assertEqual(posted[-1]["referenceFilenames"], [
+                "uploaded-1.png", "ref_slot_SRC_3.png", "ref_from_W9.png",
+            ])
+
+            # 2. Slot-level iterate: replace slot 1 with work:#W9, remove slot 2, keep slot 3
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli.main([
+                    "--api-base", url, "--no-start", "iterate",
+                    "--from", "#SRC", "--key", "iter-slot-01",
+                    "--replace-reference", "1=work:#W9",
+                    "--remove-reference", "2",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(posted[-1]["referenceFilenames"], ["ref_from_W9.png", "ref_old3.png"])
+            self.assertEqual(posted[-1]["referenceNotes"], ["", "shoes"])
+
+            # 3. Works filters + compact digest
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli.main([
+                    "--api-base", url, "--no-start", "works",
+                    "--favorites", "--tag", "t1", "--group", "精选", "--compact", "--limit", "150",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("favorites=true", works_queries[-1])
+            self.assertIn("tag=t1", works_queries[-1])
+            self.assertIn("fields=compact", works_queries[-1])
+            self.assertIn("limit=150", works_queries[-1])
