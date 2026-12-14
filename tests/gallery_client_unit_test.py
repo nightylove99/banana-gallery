@@ -878,13 +878,11 @@ class GalleryClientTest(unittest.TestCase):
             self.assertIn("fields=compact", works_queries[-1])
             self.assertIn("limit=150", works_queries[-1])
 
-    def test_phase3_preview_contact_sheet_and_v1_org_commands(self):
+    def test_phase3_contact_sheet_and_v1_org_commands(self):
         seen_paths = []
 
         def api(method, path, body):
             seen_paths.append((method, path))
-            if method == "GET" and path == "/api/assets/images/work.png?thumbnail=true&size=agent":
-                return (200, {"Content-Type": "image/webp"}, b"webp-preview-bytes")
             if method == "POST" and path == "/api/v1/works/contact-sheet":
                 req = json.loads(body)
                 self.assertEqual(req["workCodes"], ["#W1", "#W2"])
@@ -911,17 +909,17 @@ class GalleryClientTest(unittest.TestCase):
         from gallery_client import cli
 
         with mock_server(api) as url:
-            out_dir = self.root / "previews"
+            out_dir = self.root / "originals"
             sheet_file = self.root / "sheet.jpg"
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = cli.main([
                     "--api-base", url, "--no-start", "inspect", "#W1", "#W2",
-                    "--output-dir", str(out_dir), "--preview", "--contact-sheet", str(sheet_file),
+                    "--output-dir", str(out_dir), "--contact-sheet", str(sheet_file),
                 ])
             self.assertEqual(rc, 0)
             parsed = json.loads(out.getvalue())
-            self.assertTrue(parsed["items"][0]["imagePath"].endswith("-preview.webp"))
+            self.assertTrue(parsed["items"][0]["imagePath"].endswith(".png"))
             self.assertEqual(Path(parsed["contactSheetPath"]).read_bytes(), b"jpeg-sheet-bytes")
 
             for argv, check in [

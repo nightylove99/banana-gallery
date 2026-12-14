@@ -763,7 +763,6 @@ export function createApp({
           const key = `${kind}/${entry.name}`
           validKeys.add(thumbnailCache.keyFor(source, version, key))
           validKeys.add(thumbnailCache.keyFor(source, version, key, 'preview'))
-          validKeys.add(thumbnailCache.keyFor(source, version, key, 'agent'))
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
         }
@@ -910,7 +909,7 @@ export function createApp({
       const key = `${kind}/${filename}`
       if (req.query.size !== undefined) {
         const size = req.query.size
-        if (size !== 'preview' && size !== 'standard' && size !== 'agent') return res.status(400).json({ error: '缩略图尺寸无效' })
+        if (size !== 'preview' && size !== 'standard') return res.status(400).json({ error: '缩略图尺寸无效' })
         try {
           const version = req.query.v === undefined ? undefined : await thumbnailVersion(filePath)
           if (res.destroyed) return

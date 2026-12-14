@@ -60,8 +60,6 @@ def _watch_submit_options(parser):
                         help="Timeout in seconds when --watch is set (0 waits until settled; default 1800)")
     parser.add_argument("--output-dir", type=Path,
                         help="With --watch, download completed image(s) into this directory")
-    parser.add_argument("--preview", action="store_true",
-                        help="With --watch and --output-dir, download 1024px lightweight WebP previews")
     parser.add_argument("--contact-sheet", type=Path,
                         help="With --watch, save a server-stitched JPEG contact sheet of completed work(s) here")
 
@@ -147,8 +145,6 @@ def build_parser():
         if name == "wait":
             command.add_argument("--timeout", type=float, default=180)
             _download_options(command)
-            command.add_argument("--preview", action="store_true",
-                                 help="Download 1024px lightweight WebP preview instead of full-resolution original")
             command.add_argument("--contact-sheet", type=Path,
                                  help="Save a server-stitched JPEG contact sheet of completed work(s) here")
         elif name == "watch":
@@ -156,16 +152,12 @@ def build_parser():
                                  help="Timeout in seconds (0 waits until settled; default 1800)")
             command.add_argument("--output-dir", type=Path,
                                  help="Download completed image(s) into this directory; default: no download")
-            command.add_argument("--preview", action="store_true",
-                                 help="With --output-dir, download 1024px lightweight WebP preview instead of full original")
             command.add_argument("--contact-sheet", type=Path,
                                  help="Save a server-stitched JPEG contact sheet of completed work(s) here")
 
     inspect = commands.add_parser("inspect", help="Read one or more works and their frozen generation context")
     inspect.add_argument("codes", nargs="+", metavar="CODE")
     _download_options(inspect)
-    inspect.add_argument("--preview", action="store_true",
-                         help="Download 1024px lightweight WebP preview(s) instead of full-resolution original(s)")
     inspect.add_argument("--contact-sheet", type=Path,
                          help="Save a server-stitched JPEG contact sheet of the inspected work(s) here")
     works = commands.add_parser("works", help="List gallery entries newest first, ignoring pins")
@@ -293,9 +285,9 @@ def _prepare(args):
             parsed_replaces.append((slot, source.strip()))
         args.parsed_replace_references = parsed_replaces or None
     if args.command in {"generate", "iterate", "batch"}:
-        if (getattr(args, "output_dir", None) is not None or getattr(args, "preview", False)
+        if (getattr(args, "output_dir", None) is not None
                 or getattr(args, "contact_sheet", None) is not None) and not getattr(args, "watch", False):
-            raise invalid("--output-dir, --preview, and --contact-sheet require --watch")
+            raise invalid("--output-dir and --contact-sheet require --watch")
     if args.command in {"status", "wait", "watch"}:
         provided = sum((bool(args.task_ids), args.batch is not None, args.key is not None))
         if provided != 1:
@@ -350,8 +342,7 @@ def _dispatch(client, args):
         if getattr(args, "watch", False) and submitted.get("id") and not submitted.get("failure"):
             print(f"Submitted task: {submitted['id']} (key={args.key})", file=sys.stderr, flush=True)
             watched = client.watch_task(submitted["id"], timeout=args.watch_timeout,
-                                        output_dir=args.output_dir, download=args.output_dir is not None,
-                                        preview=args.preview)
+                                        output_dir=args.output_dir, download=args.output_dir is not None)
             return _attach_contact_sheet(client, watched, args.contact_sheet)
         return submitted
     if command == "batch":
@@ -363,8 +354,7 @@ def _dispatch(client, args):
         if getattr(args, "watch", False):
             print(f"Batch state: {submitted['statePath']}", file=sys.stderr, flush=True)
             watched = client.batch_watch(submitted["statePath"], timeout=args.watch_timeout,
-                                         output_dir=args.output_dir, download=args.output_dir is not None,
-                                         preview=args.preview)
+                                         output_dir=args.output_dir, download=args.output_dir is not None)
             return _attach_contact_sheet(client, watched, args.contact_sheet)
         return submitted
     if command == "status":
@@ -380,39 +370,39 @@ def _dispatch(client, args):
     if command == "wait":
         if args.key is not None:
             res = client.wait_for_key(args.key, timeout=args.timeout, output_dir=args.output_dir,
-                                      download=not args.no_download, preview=args.preview)
+                                      download=not args.no_download)
         elif args.batch:
             res = client.batch_wait(args.batch, timeout=args.timeout, output_dir=args.output_dir,
-                                    download=not args.no_download, preview=args.preview)
+                                    download=not args.no_download)
         elif len(args.task_ids) == 1:
             res = client.wait_for_task(args.task_ids[0], timeout=args.timeout, output_dir=args.output_dir,
-                                       download=not args.no_download, preview=args.preview)
+                                       download=not args.no_download)
         else:
             res = client.wait_for_tasks(args.task_ids, timeout=args.timeout, output_dir=args.output_dir,
-                                        download=not args.no_download, preview=args.preview)
+                                        download=not args.no_download)
         return _attach_contact_sheet(client, res, args.contact_sheet)
     if command == "watch":
         download = args.output_dir is not None
         if args.key is not None:
             res = client.wait_for_key(args.key, timeout=args.timeout, output_dir=args.output_dir,
-                                      download=download, use_sse=True, allow_infinite=True, preview=args.preview)
+                                      download=download, use_sse=True, allow_infinite=True)
         elif args.batch:
             res = client.batch_watch(args.batch, timeout=args.timeout, output_dir=args.output_dir,
-                                     download=download, preview=args.preview)
+                                     download=download)
         elif len(args.task_ids) == 1:
             res = client.watch_task(args.task_ids[0], timeout=args.timeout, output_dir=args.output_dir,
-                                    download=download, preview=args.preview)
+                                    download=download)
         else:
             res = client.watch_tasks(args.task_ids, timeout=args.timeout, output_dir=args.output_dir,
-                                     download=download, preview=args.preview)
+                                     download=download)
         return _attach_contact_sheet(client, res, args.contact_sheet)
     if command == "inspect":
         if len(args.codes) == 1:
             res = client.inspect_work(args.codes[0], output_dir=args.output_dir,
-                                      download=not args.no_download, preview=args.preview)
+                                      download=not args.no_download)
         else:
             res = client.inspect_works(args.codes, output_dir=args.output_dir,
-                                       download=not args.no_download, preview=args.preview)
+                                       download=not args.no_download)
         return _attach_contact_sheet(client, res, args.contact_sheet)
     if command == "tags":
         return client.list_tags(counts=args.counts)

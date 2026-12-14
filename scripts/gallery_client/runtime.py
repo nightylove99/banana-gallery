@@ -428,7 +428,7 @@ class Runtime:
                 time.sleep(min(.25, remaining(deadline)))
             return EnsureResult(self.api_base, True, *result)
 
-    def download_asset(self, url, output_dir=None, *, deadline=None, preview=False):
+    def download_asset(self, url, output_dir=None, *, deadline=None):
         if not isinstance(url, str):
             raise invalid("Invalid Gallery asset URL")
         match = re.fullmatch(r"/api/assets/(images|references)/([^/?#]+)", url)
@@ -439,8 +439,7 @@ class Runtime:
             name = asset_filename(unquote(encoded, errors="strict"))
         except UnicodeError as error:
             raise invalid("Invalid Gallery asset URL encoding") from error
-        use_preview = bool(preview and kind == "images")
-        path = f"/api/assets/{kind}/{quote(name, safe='')}" + ("?thumbnail=true&size=agent" if use_preview else "")
+        path = f"/api/assets/{kind}/{quote(name, safe='')}"
         with self.download_lock:
             try:
                 if output_dir is None:
@@ -453,10 +452,7 @@ class Runtime:
                 if cached and cached.is_file() and not cached.is_symlink():
                     return str(cached)
                 directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-                if use_preview:
-                    base_name = f"{Path(name).stem}-preview.webp"
-                else:
-                    base_name = name if kind == "images" else f"reference-{name}"
+                base_name = name if kind == "images" else f"reference-{name}"
                 destination = directory / base_name
                 # Images and references can have colliding names in older galleries.
                 if any(other == destination and key != cache_key for key, other in self.downloads.items()):

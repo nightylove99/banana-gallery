@@ -224,16 +224,12 @@ it('resolves work images and reference slots via from-work and supports compact/
   expect(favOnly.body.items).toEqual([])
 })
 
-it('serves lightweight agent previews, contact sheets, and scoped v1 organization while blocking favorites/deletes', async () => {
+it('serves contact sheets and scoped v1 organization while blocking favorites/deletes', async () => {
   const { api } = fixture('cloudflare_access')
   const auth = { Authorization: `Bearer ${token}` }
   const code = workCode('work')
 
-  // 1. Agent 1024px preview variant on protected asset
-  const preview = await api.get('/api/assets/images/old.png?thumbnail=true&size=agent').set(auth).expect(200)
-  expect(preview.headers['content-type']).toContain('image/webp')
-
-  // 2. Contact sheet JPEG stitched on server
+  // 1. Contact sheet JPEG stitched on server
   const sheet = await api.post('/api/v1/works/contact-sheet').set(auth)
     .send({ workCodes: [code], tileSize: 256 }).expect(200)
   expect(sheet.headers['content-type']).toContain('image/jpeg')
