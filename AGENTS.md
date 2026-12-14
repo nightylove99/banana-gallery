@@ -25,6 +25,7 @@ It targets **single-user self-hosting** (`AUTH_MODE=local` on loopback by defaul
 - **`main` is always shippable**: Every commit on `main` must pass the full verification suite below so friends pulling `main` always get a working app.
 - **Small fixes / targeted tweaks** (finishable and verifiable in one session) may land directly on `main`.
 - **Large refactors, multi-day features, or uncertain UX changes**: Before editing, proactively propose creating an isolated branch (e.g., `feat/...`) so the maintainer can dogfood it locally for a day or two before merging to `main`. Never push unverified or half-finished large changes directly to `origin/main`.
+- **Isolated worktree for non-trivial code changes**: Multi-file features, refactors, or parallel edits should run via `codex-router --mode worktree` in an isolated Git worktree rather than editing the primary working tree directly; after merging and verifying on the target branch, remove the temporary worktree cleanly.
 - **Agent commits and pushes**: Agents may create local commits only after verifying the changes and must never run `git push` without explicit maintainer confirmation.
 - **Release notes reminder**: When merging a meaningful change or batch of fixes to `main`, proactively draft a concise 3–5 line plain-language changelog (explicitly noting whether `.env` changes or Skill re-sync are needed) and remind the maintainer to tag / publish a GitHub Release.
 
@@ -49,3 +50,8 @@ npm run build
 - App features/fixes update `package.json` and `package-lock.json`.
 - Browser extension changes update `extension/gemini-to-banana/manifest.json`.
 - Keep `skills/banana-gallery/SKILL.md` and `doc/api-v1.md` in sync whenever CLI or `/api/v1` behavior changes.
+
+## Rejected Decisions (Do Not Re-introduce)
+
+- **No degraded `--preview` image tier for Agent QC**: Visual QC must always inspect original images; do not re-add lightweight/downscaled preview flags (`--preview`) for agent inspection (explicitly removed in `b69cfc5`).
+- **No multi-user SaaS, external SQL DB, or S3 storage**: Keep single-user local JSON + disk storage unless the real single-user threshold (~20,000 works or ~100 MB index write latency) is exceeded with a lossless migration tool.
