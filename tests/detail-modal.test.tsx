@@ -16,9 +16,9 @@ function setGlobalValue(name: PropertyKey, value: unknown) {
   })
 }
 
-function setupDom() {
+function setupDom(url = 'http://127.0.0.1:4173/') {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
-    url: 'http://127.0.0.1:4173/',
+    url,
   })
 
   setGlobalValue('window', dom.window)
@@ -86,13 +86,14 @@ const demoImage: GalleryImage = {
 async function renderDetailModal(
   image: GalleryImage = demoImage,
   options: {
+    url?: string
     primaryActions?: React.ReactNode
     onDelete?: (id: string) => Promise<void>
     nextImage?: GalleryImage
     onUpdatePrompt?: (id: string, prompt: string) => Promise<void> | void
   } = {},
 ) {
-  const dom = setupDom()
+  const dom = setupDom(options.url)
   let closeCount = 0
   const { DetailModal } = await import('../src/components/DetailModal.tsx')
 
@@ -175,10 +176,14 @@ test('DetailModal 点击主图时打开作品大图', async (t) => {
   assert.equal(page.closeCountRef(), 0)
 })
 
-test('DetailModal 默认显示预览图，按需查看原图，切换作品后恢复预览', async (t) => {
+test('DetailModal 公网访问时显示预览图，按需查看原图，切换作品后恢复预览', async (t) => {
   const image = { ...demoImage, thumbnailVersion: 'v+1' }
   const nextImage = { ...image, id: 'img-2', filename: 'next.jpg' }
-  const { dom, user, view } = await renderDetailModal(image, { nextImage, primaryActions: <button>专用操作</button> })
+  const { dom, user, view } = await renderDetailModal(image, {
+    url: 'https://gallery.example.com/',
+    nextImage,
+    primaryActions: <button>专用操作</button>,
+  })
   t.after(() => { view.unmount(); dom.window.close() })
   const { document } = dom.window
   const body = within(document.body)
@@ -196,6 +201,21 @@ test('DetailModal 默认显示预览图，按需查看原图，切换作品后�
   await user.click(body.getByRole('button', { name: '下一张' }))
   assert.equal(mainImage()?.getAttribute('src'), '/api/assets/images/next.jpg' + preview)
 })
+
+for (const url of ['http://localhost:4173/', 'http://192.168.1.10:4173/']) {
+  test(`DetailModal 从 ${url} 访问时详情和放大都显示原图`, async (t) => {
+    const { dom, user, view } = await renderDetailModal({ ...demoImage, thumbnailVersion: 'v1' }, { url })
+    t.after(() => { view.unmount(); dom.window.close() })
+    const body = within(dom.window.document.body)
+    const openZoom = body.getByRole('button', { name: '查看大图' })
+    const original = '/api/assets/images/demo.jpg'
+
+    assert.equal(openZoom.querySelector('img')?.getAttribute('src'), original)
+    assert.equal(body.queryByRole('button', { name: '查看原图' }), null)
+    await user.click(openZoom)
+    assert.equal(body.getByAltText('作品大图').getAttribute('src'), original)
+  })
+}
 
 test('DetailModal 从图库下载地址下载', async (t) => {
   const { dom, user, view } = await renderDetailModal({ ...demoImage, thumbnailVersion: 'v1' })

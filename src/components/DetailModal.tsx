@@ -21,6 +21,7 @@ import { alternateDetailAction, iconAction, mainDetailAction, relatedDetailActio
 import { formatImageGenerationSource } from '@/lib/image-generation-providers'
 import { assetTitle, assetNotes, assetSource, gallerySourceLabel } from '@/lib/gallery-query'
 import { getThumbnailLoader } from '@/lib/thumbnail-loader'
+import { isLocalOrLanOrigin } from '@/lib/network-access'
 import type { GalleryImage } from '@/types'
 
 type ZoomImage = {
@@ -199,7 +200,7 @@ export function DetailModal({
   navigateRef.current = direction => { const action = direction === 'previous' ? onPrevious : onNext; if (action) requestAction(action) }
 
   const imgSrc = imageAssetUrl(image.filename)
-  const detailSrc = image.thumbnailVersion
+  const detailSrc = image.thumbnailVersion && !isLocalOrLanOrigin()
     ? `${imgSrc}?thumbnail=true&size=preview&v=${encodeURIComponent(image.thumbnailVersion)}`
     : imgSrc
   const isLongPrompt = image.prompt.length > 200

@@ -1,6 +1,6 @@
 {
   "name": "banana-gallery",
-  "version": "0.75.1",
+  "version": "0.75.2",
   "description": "Local-first AI image gallery and prompt iteration workbench with built-in Agent CLI and Skill",
   "repository": {
     "type": "git",
@@ -25,7 +25,7 @@
     "typecheck": "tsc -b --pretty false",
     "test": "npm run test:node && npm run test:contracts && npm run test:smoke:vitest && npm run test:integration",
     "test:gallery-client": "node scripts/python-runtime.mjs -m unittest discover -s tests -p \"gallery_client_*_test.py\"",
-    "test:node": "tsx --tsconfig tsconfig.app.json --test tests/env-loading.test.ts tests/cloudflare-access-auth.test.ts tests/gallery-script.test.ts tests/api-logout.test.ts tests/genai-auth.test.ts tests/provider-config.test.ts tests/google-gemini-image-provider.test.ts tests/image-generation-models.test.ts tests/seedream-image-provider.test.ts tests/seedream-runtime.test.ts tests/qwen-image-provider.test.ts tests/kling-image-provider.test.ts tests/dashscope-runtime.test.ts tests/openai-compatible-image-provider.test.ts tests/demo-image-provider.test.ts tests/image-utils.test.ts tests/gallery-normalize.test.ts tests/disk-asset-integrity.test.ts tests/gemini-extension-extractor.test.ts tests/generate-page.test.tsx tests/reference-image-input.test.ts tests/detail-modal.test.tsx tests/gallery-view.test.ts tests/generate-state.test.ts tests/use-gallery.test.tsx tests/runtime-paths.test.ts tests/windows-distribution.test.mjs tests/local-krea-contract.test.ts tests/local-qwen-contract.test.ts tests/comfyui-image-provider.test.ts tests/comfyui-runtime.test.ts tests/update-script.test.mjs tests/update-check.test.ts",
+    "test:node": "tsx --tsconfig tsconfig.app.json --test tests/env-loading.test.ts tests/cloudflare-access-auth.test.ts tests/gallery-script.test.ts tests/api-logout.test.ts tests/genai-auth.test.ts tests/provider-config.test.ts tests/google-gemini-image-provider.test.ts tests/image-generation-models.test.ts tests/seedream-image-provider.test.ts tests/seedream-runtime.test.ts tests/qwen-image-provider.test.ts tests/kling-image-provider.test.ts tests/dashscope-runtime.test.ts tests/openai-compatible-image-provider.test.ts tests/demo-image-provider.test.ts tests/image-utils.test.ts tests/gallery-normalize.test.ts tests/disk-asset-integrity.test.ts tests/gemini-extension-extractor.test.ts tests/generate-page.test.tsx tests/reference-image-input.test.ts tests/detail-modal.test.tsx tests/network-access.test.ts tests/gallery-view.test.ts tests/generate-state.test.ts tests/use-gallery.test.tsx tests/runtime-paths.test.ts tests/windows-distribution.test.mjs tests/local-krea-contract.test.ts tests/local-qwen-contract.test.ts tests/comfyui-image-provider.test.ts tests/comfyui-runtime.test.ts tests/update-script.test.mjs tests/update-check.test.ts",
     "test:contracts": "tsc -p tsconfig.contracts.json",
     "test:smoke:vitest": "vitest run --config vitest.config.ts",
     "test:integration": "vitest run --config vitest.integration.config.ts",
