@@ -327,7 +327,7 @@ it('失败标签批量回收先预览，取消默认获得焦点，提交只发�
  await user.click(bulk)
  const confirmation=within(await screen.findByRole('dialog',{name:'确认移入历史回收站'}))
  expect(confirmation.getByText(/「失败」标签.*1 条/)).toBeTruthy()
- expect(confirmation.getByText(/图库里的作品和配方不删除/)).toBeTruthy()
+ expect(confirmation.getByText(/图库里的条目不删除/)).toBeTruthy()
  expect(document.activeElement).toBe(confirmation.getByRole('button',{name:'取消'}))
  expect(fetch).toHaveBeenCalledWith(previewPath,expect.objectContaining({body:JSON.stringify({operation:'trash',tab:'failed',search:''})}))
  await user.keyboard('{Enter}')

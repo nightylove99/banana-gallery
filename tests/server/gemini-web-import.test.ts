@@ -106,14 +106,13 @@ describe('Gemini web extension import API', () => {
     }
   })
 
-  it('导入作品并按顺序保存参考图', async () => {
+  it('省略旧分类时导入图库并按顺序保存参考图', async () => {
     const { app } = createLocalApp()
 
     const response = await request(app)
       .post('/api/external/gemini-web/import')
       .field('metadata', JSON.stringify({
         prompt: 'a banana gallery from Gemini',
-        assetType: 'work',
         tags: ['gemini-web', 'saved'],
         sourceUrl: 'https://gemini.google.com/app/test',
         capturedAt: '2026-06-20T01:02:03.000Z',
@@ -138,7 +137,7 @@ describe('Gemini web extension import API', () => {
     expect(response.body.referenceImages[1]).toMatch(/^ref_/)
   })
 
-  it('可以导入配方', async () => {
+  it('兼容旧版扩展显式传入 recipe', async () => {
     const { app } = createLocalApp()
 
     const response = await request(app)

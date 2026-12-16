@@ -9,7 +9,7 @@ It targets **single-user self-hosting** (`AUTH_MODE=local` on loopback by defaul
 ## Hard Guardrails
 
 - **Loopback safety**: `AUTH_MODE=local` must remain strictly loopback-only (`127.0.0.1` / `::1` / `localhost`). Never relax TLS verification or log credentials.
-- **Scoped Agent access**: `BANANA_GALLERY_API_TOKEN` grants read/query, reference upload, generation task submission/polling, and recipe saving only — never destructive delete/trash, backup management, or server-side local path import.
+- **Scoped Agent access**: `BANANA_GALLERY_API_TOKEN` grants read/query, reference upload, generation task submission/polling, gallery entry import/copy, and non-destructive metadata updates — never destructive delete/trash, backup management, or server-side local path import.
 - **Real user data protection**: `gallery-data.json`, `generation-tasks.json`, `.provider-config.json`, `.vertex-service-account.json`, `public/images/`, `public/references/`, and `.env` must never be committed or bundled into `dist/`. Tests must always use isolated temporary directories.
 - **Cross-platform compatibility**: Keep `npm run build && npm start`, `npm run doctor`, `npm run update`, and `scripts/banana-gallery.py` working cleanly on Windows, macOS, and Linux.
 - **Storage boundary**: Keep pure local `gallery-data.json` + disk assets. Do **not** migrate to SQLite/PostgreSQL or introduce native-compilation database dependencies unless a single-user library genuinely exceeds ~20,000 works or ~100 MB index write latency and includes a lossless migration tool.

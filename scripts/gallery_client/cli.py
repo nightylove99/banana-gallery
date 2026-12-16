@@ -79,7 +79,10 @@ def _listing_options(parser):
 
 def build_parser():
     parser = Parser(description=__doc__,
-                    epilog="Exit codes: 0 success, 2 invalid input, 3 connection failure, "
+                    epilog="Gallery workflow: browse with works; use annotate, tag-add, and group-add "
+                           "to organize existing entries. Use import for local images, or copy only "
+                           "when you need a separate entry. "
+                           "Exit codes: 0 success, 2 invalid input, 3 connection failure, "
                            "4 timeout, 5 rejected/failed task, 6 uncertain outcome or save failure.")
     parser.add_argument("--api-base", help=f"Defaults to BANANA_GALLERY_URL or {DEFAULT_API_BASE}")
     parser.add_argument("--token", help="Bearer token; prefer BANANA_GALLERY_TOKEN to avoid shell history")
@@ -161,7 +164,7 @@ def build_parser():
     inspect.add_argument("--contact-sheet", type=Path,
                          help="Save a server-stitched JPEG contact sheet of the inspected work(s) here")
     works = commands.add_parser("works", help="List gallery entries newest first, ignoring pins")
-    recipes = commands.add_parser("recipes", help="List gallery entries with optional complete prompts")
+    recipes = commands.add_parser("recipes", help="Compatibility alias for works")
     for listing in (works, recipes):
         _listing_options(listing)
         listing.add_argument("--query")
@@ -178,14 +181,22 @@ def build_parser():
     history.add_argument("--status", action="extend", nargs="+")
     history.add_argument("--provider")
 
-    save = commands.add_parser("save-recipe", help="Save a new gallery entry from an existing entry or a local image")
+    import_cmd = commands.add_parser("import", help="Import a local image and prompt into the gallery")
+    import_cmd.add_argument("--image", type=Path, required=True)
+    _prompt_options(import_cmd, required=True)
+
+    copy_cmd = commands.add_parser("copy", help="Create an independent copy of an active gallery entry")
+    copy_cmd.add_argument("--from", dest="source_code", required=True, metavar="CODE")
+
+    save = commands.add_parser("save-recipe", help="Compatibility command; use import or copy for new workflows")
     source = save.add_mutually_exclusive_group(required=True)
     source.add_argument("--from", dest="source_code")
     source.add_argument("--image", type=Path)
     _prompt_options(save)
-    save.add_argument("--title")
-    save.add_argument("--tag", action="extend", nargs="+")
-    save.add_argument("--source-type")
+    for command in (import_cmd, copy_cmd, save):
+        command.add_argument("--title")
+        command.add_argument("--tag", action="extend", nargs="+")
+        command.add_argument("--source-type")
 
     tags_cmd = commands.add_parser("tags", help="List tags across active gallery entries")
     tags_cmd.add_argument("--counts", action="store_true", help="Include usage counts sorted descending")
@@ -204,11 +215,11 @@ def build_parser():
     annotate.add_argument("--notes")
 
     groups_cmd = commands.add_parser("groups", help="List collections/groups via /api/v1")
-    groups_cmd.add_argument("--asset-type", choices=("work", "recipe"))
+    groups_cmd.add_argument("--asset-type", choices=("work", "recipe"), help=argparse.SUPPRESS)
 
     create_group = commands.add_parser("create-group", help="Create a collection/group via /api/v1")
     create_group.add_argument("--name", required=True)
-    create_group.add_argument("--asset-type", choices=("work", "recipe"), default="work")
+    create_group.add_argument("--asset-type", choices=("work", "recipe"), default="work", help=argparse.SUPPRESS)
     create_group.add_argument("--code", "--id", dest="codes", action="append", default=[], metavar="CODE")
 
     group_add = commands.add_parser("group-add", help="Add work(s) to a collection/group via /api/v1")
@@ -253,7 +264,7 @@ def _invalid_json_constant(value):
 
 
 def _prepare(args):
-    if args.command in {"generate", "iterate", "save-recipe", "submit"}:
+    if args.command in {"generate", "iterate", "import", "save-recipe", "submit"}:
         direct_prompt = getattr(args, "prompt", None)
         notes_file = getattr(args, "reference_notes_file", None)
         inline_notes = getattr(args, "reference_note", None)
@@ -436,8 +447,12 @@ def _dispatch(client, args):
         return client.list_works(query=args.query, full_prompt=args.full_prompt,
                                  favorites=args.favorites, tags=args.tag, group=args.group,
                                  model=args.model, compact=args.compact, **params)
-    if command == "save-recipe":
+    if command in {"import", "copy", "save-recipe"}:
         updates = {"title": args.title, "tags": args.tag, "source_type": args.source_type}
+        if command == "import":
+            return client.import_work(args.image, args.prompt, **updates)
+        if command == "copy":
+            return client.copy_work(args.source_code, **updates)
         if args.image is not None:
             return client.save_recipe_from_image(args.image, args.prompt, **updates)
         return client.save_recipe_from_work(args.source_code, **updates)

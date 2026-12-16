@@ -659,10 +659,10 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
       {previewIsPurge?<>
        {bulkPreview.retryPurgeCount>0&&<p>其中 {bulkPreview.retryPurgeCount} 条为重试清理。</p>}
        {bulkPreview.skippedCount>0&&<p>另有 {bulkPreview.skippedCount} 条匹配记录不在本次删除范围内。</p>}
-       <p>回收站里的记录已在生成页隐藏，图库里的作品和配方不受影响。</p>
+       <p>回收站里的记录已在生成页隐藏，图库里的条目不受影响。</p>
        <p>这些历史和没有其它引用的结果、参考图将被永久删除，其它记录及共享文件保留。此操作不可撤销。</p>
       </>:<>
-       <p>对应卡片将从生成页的「生成记录」隐藏；图库里的作品和配方不删除，可在历史回收站恢复。</p>
+       <p>对应卡片将从生成页的「生成记录」隐藏；图库里的条目不删除，可在历史回收站恢复。</p>
        {bulkPreview.skippedCount>0&&<p>保留 {bulkPreview.skippedCount} 条待处理任务。</p>}
       </>}
      </div>

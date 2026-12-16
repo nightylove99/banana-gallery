@@ -57,9 +57,9 @@ export function MarkdownImportPanel({ onImported }: MarkdownImportPanelProps) {
           <FolderOpen size={18} />
         </div>
         <div className="space-y-1">
-          <h2 className="text-sm font-semibold text-white">导入配方</h2>
+          <h2 className="text-sm font-semibold text-white">导入 Markdown 到图库</h2>
           <p className="text-sm text-zinc-500">
-            将 Obsidian Markdown 中“提示词 + 对应图片”的条目批量导入为配方，并记住最近使用的路径，方便重复导入。
+            将 Obsidian Markdown 中“提示词 + 对应图片”的条目批量导入为图库条目，并记住最近使用的路径，方便重复导入。
           </p>
         </div>
       </div>
@@ -94,9 +94,9 @@ export function MarkdownImportPanel({ onImported }: MarkdownImportPanelProps) {
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-3 py-3 text-xs text-zinc-500 space-y-1">
           <p>
             格式说明：每段 <code className="text-zinc-300">```提示词```</code> 后紧跟{' '}
-            <code className="text-zinc-300">![[图片名.jpg]]</code> 的条目会被导入到配方库。
+            <code className="text-zinc-300">![[图片名.jpg]]</code> 的条目会被导入图库。
           </p>
-          <p>已导入过的条目会自动跳过，不会重复写入配方库。</p>
+          <p>已导入过的条目会自动跳过，不会重复写入图库。</p>
           <p>这适合导入“可复用的提示词 + 示例图”，不适合批量导入纯作品图片。</p>
         </div>
 
@@ -104,7 +104,7 @@ export function MarkdownImportPanel({ onImported }: MarkdownImportPanelProps) {
           <div className="flex items-start gap-2 rounded-xl border border-emerald-800/40 bg-emerald-900/20 px-3 py-2.5">
             <CheckCircle size={16} className="mt-0.5 shrink-0 text-emerald-400" />
             <div className="text-sm text-emerald-300">
-              <p className="font-medium">配方导入完成</p>
+              <p className="font-medium">导入完成</p>
               <p>
                 共解析 {result.total} 条，导入 {result.imported} 条，已存在（重复跳过）{result.duplicateSkipped} 条，
                 缺少对应图片（无法导入）{result.missingImages.length} 条。
@@ -140,7 +140,7 @@ export function MarkdownImportPanel({ onImported }: MarkdownImportPanelProps) {
                 导入中…
               </>
             ) : (
-              '开始导入配方'
+              '开始导入'
             )}
           </Button>
         </div>

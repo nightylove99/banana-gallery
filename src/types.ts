@@ -16,7 +16,7 @@ export interface GenerationExecution {
 
 export type GalleryAssetType = 'work' | 'recipe'
 
-/** 配方 / 生成页保存时的生成参数快照 */
+/** 条目保存的生成参数快照 */
 export interface GalleryImageGeneration {
   execution?: GenerationExecution
   aspectRatio: string
@@ -142,7 +142,7 @@ export interface GalleryImage {
   createdAt: string
   width: number
   height: number
-  /** 作品（生成/上传）或配方（导入等） */
+  /** 内部分类，保留旧数据与显式筛选兼容 */
   assetType: GalleryAssetType
   /** 主要对 recipe 与「带参数保存」的 work 有意义 */
   generation?: GalleryImageGeneration

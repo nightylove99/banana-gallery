@@ -50,7 +50,6 @@
         <div class="banana-save-panel__references"></div>
       </div>
       <label>提示词<textarea class="banana-save-panel__prompt"></textarea></label>
-      <label>类型<select class="banana-save-panel__asset-type"><option value="recipe">配方</option><option value="work">作品</option></select></label>
       <label>标签<input class="banana-save-panel__tags" value=""></label>
       <p class="banana-save-panel__status"></p>
       <div class="banana-save-panel__actions">
@@ -130,14 +129,12 @@
           metadata: {
             requestId: crypto.randomUUID(), checkDuplicates: true,
             prompt,
-            assetType: panel.querySelector('.banana-save-panel__asset-type').value,
             tags: panel.querySelector('.banana-save-panel__tags').value.split(',').map((tag) => tag.trim()).filter(Boolean),
             sourceUrl: location.href,
             capturedAt: new Date().toISOString(),
           },
         })
         promptInput.readOnly = true
-        panel.querySelector('.banana-save-panel__asset-type').disabled = true
         panel.querySelector('.banana-save-panel__tags').disabled = true
         const result = await sendSaveMessage({...pendingPayload,metadata:{...pendingPayload.metadata,allowDuplicate}})
         if (result.entry?.requiresConfirmation) {

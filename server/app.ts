@@ -1098,14 +1098,18 @@ export function createApp({
     return `/api/assets/${kind}/${encodeURIComponent(filename)}`
   }
 
+  function matchWorkCode(works: GalleryImage[], reference: string) {
+    const code = '#' + reference.replace(/^#/, '').toUpperCase()
+    return { code, matches: works.filter(image => workCode(image.id) === code) }
+  }
+
   async function resolveAvailableWork(req: express.Request<{ code: string }>, res: express.Response) {
     res.setHeader('Cache-Control', 'private, no-store')
     const scope = requireSessionScope(req, res)
     if (!scope) return
 
-    const code = '#' + req.params.code.replace(/^#/, '').toUpperCase()
     const works = (await galleryRepository.listImages(scope)).filter(isAvailableWork)
-    const matches = works.filter(image => workCode(image.id) === code)
+    const { code, matches } = matchWorkCode(works, req.params.code)
     if (!matches.length) { res.status(404).json({ error: '找不到该图片编号' }); return }
     if (matches.length > 1) { res.status(409).json({ error: '该图片编号对应多个图库条目' }); return }
     return { scope, image: matches[0], code, works }
@@ -1300,22 +1304,43 @@ export function createApp({
   })
 
   async function saveGalleryCopy(
-    res: express.Response, scope: GenerationTaskScope, sourceId: string,
-    legacyRecipe: boolean, updates?: Partial<GalleryImage>,
+    res: express.Response, scope: GenerationTaskScope, sourceReference: string,
+    { legacyRecipe = false, v1Copy = false, updates }: {
+      legacyRecipe?: boolean
+      v1Copy?: boolean
+      updates?: Partial<GalleryImage>
+    } = {},
   ) {
     const images = await galleryRepository.listImages(scope)
-    const source = images.find(image => image.id === sourceId && isAvailableWork(image))
+    const byId = images.find(image => image.id === sourceReference && isAvailableWork(image))
+    const matches = !byId && v1Copy ? matchWorkCode(images.filter(isAvailableWork), sourceReference).matches : []
+    if (matches.length > 1) return res.status(409).json({ error: '该图片编号对应多个图库条目' })
+    const source = byId ?? matches[0]
     if (!source) return res.status(404).json({ error: '来源条目不存在或已移入回收站' })
 
     const copy = { ...createRecipeFromImage(source, legacyRecipe ? 'recipe' : 'work'), ...updates }
+    if (v1Copy && source.sourceAssetId !== undefined) copy.sourceAssetId = source.sourceAssetId
     await galleryRepository.saveImages([copy, ...images], scope)
     warmImageThumbnail(copy.filename)
-    res.json(updates ? publicRecipe(copy) : withWorkCode(copy))
+    res.json(legacyRecipe && updates ? publicRecipe(copy) : withWorkCode(copy))
   }
 
   mutations.post(['/api/images/:id/copy', '/api/images/:id/recipe'], async (req, res) => {
     const scope = requireSessionScope(req, res)
-    if (scope) await saveGalleryCopy(res, scope, String(req.params.id), /\/recipe\/?$/i.test(req.path))
+    if (scope) await saveGalleryCopy(res, scope, String(req.params.id), { legacyRecipe: /\/recipe\/?$/i.test(req.path) })
+  })
+
+  app.post<{ code: string }>('/api/v1/works/:code/copy', async (req, res) => {
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    if (req.is('application/json') === false ||
+        (req.body !== undefined && (req.body === null || typeof req.body !== 'object' || Array.isArray(req.body)))) {
+      return res.status(400).json({ error: 'Copy metadata must be a JSON object' })
+    }
+    const { title, tags, sourceType } = req.body ?? {}
+    const metadata = galleryEntryMetadata(title, tags, sourceType)
+    if (metadata.error) return res.status(400).json({ error: metadata.error })
+    await writeCoordinator.run(() => saveGalleryCopy(res, scope, req.params.code, { v1Copy: true, updates: metadata.updates }))
   })
 
   // Legacy name: JSON copies a gallery entry; multipart uploads one directly.
@@ -1325,9 +1350,9 @@ export function createApp({
     if (!scope) return
     const { workId, title, tags, sourceType } = req.body ?? {}
     if (typeof workId !== 'string' || !workId) return res.status(400).json({ error: 'workId is required' })
-    const metadata = recipeMetadata(title, tags, sourceType)
+    const metadata = galleryEntryMetadata(title, tags, sourceType)
     if (metadata.error) return res.status(400).json({ error: metadata.error })
-    await writeCoordinator.run(() => saveGalleryCopy(res, scope, workId, true, metadata.updates))
+    await writeCoordinator.run(() => saveGalleryCopy(res, scope, workId, { legacyRecipe: true, updates: metadata.updates }))
   })
 
   const uploadOptions = {
@@ -1389,11 +1414,16 @@ export function createApp({
     ))
   }
 
-  postUpload(['/api/images', '/api/v1/recipes'], uploadImage.single('image'), async (req, res, scope, keepFiles) => {
+  postUpload(['/api/images', '/api/v1/recipes', '/api/v1/works/import'], uploadImage.single('image'), async (req, res, scope, keepFiles) => {
     if (!req.file) return res.status(400).json({ error: 'No image file' })
-    const recipe = isAgentApiV1(req)
+    const recipe = /^\/api\/v1\/recipes\/?$/i.test(req.path)
+    const importing = /^\/api\/v1\/works\/import\/?$/i.test(req.path)
+    const directImport = recipe || importing
     const body = req.body ?? {}
-    if (recipe && (typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > MAX_PROMPT_LENGTH)) {
+    if (importing && Object.keys(body).some(field => !['prompt', 'title', 'tags', 'sourceType'].includes(field))) {
+      return res.status(400).json({ error: 'Only prompt, title, tags and sourceType are accepted alongside the image upload' })
+    }
+    if (directImport && (typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > MAX_PROMPT_LENGTH)) {
       return res.status(400).json({ error: 'A nonempty prompt of at most 20000 characters is required' })
     }
     const invalidField = ['prompt', 'title', 'category', 'tags', 'createdAt']
@@ -1402,7 +1432,7 @@ export function createApp({
       return res.status(400).json({ error: `${invalidField} 必须是单个文本字段` })
     }
     const { prompt = '', tags: rawTags = '[]', createdAt } = body
-    const uploadRequestId: unknown = recipe ? undefined : body.uploadRequestId
+    const uploadRequestId: unknown = directImport ? undefined : body.uploadRequestId
     if (uploadRequestId !== undefined && (typeof uploadRequestId !== 'string' || !/^[!-~]{1,128}$/.test(uploadRequestId))) {
       return res.status(400).json({ error: '上传请求标识无效' })
     }
@@ -1411,7 +1441,7 @@ export function createApp({
     if (!Array.isArray(tags) || !tags.every(tag => typeof tag === 'string')) {
       return res.status(400).json({ error: 'tags 必须是 JSON 字符串数组' })
     }
-    const metadata = recipe ? recipeMetadata(body.title, tags, body.sourceType) : undefined
+    const metadata = directImport ? galleryEntryMetadata(body.title, tags, body.sourceType) : undefined
     if (metadata?.error) return res.status(400).json({ error: metadata.error })
 
     const [{ width, height }] = await normalizeIncomingPngFiles([req.file])
@@ -1423,7 +1453,7 @@ export function createApp({
       referenceImages: [],
       tags,
       favorited: false,
-      createdAt: (!recipe && createdAt) || new Date().toISOString(),
+      createdAt: (!directImport && createdAt) || new Date().toISOString(),
       width,
       height,
       assetType: recipe ? 'recipe' : 'work',
@@ -2905,7 +2935,7 @@ function agentGenerationFailure(failure: GenerationTask['failure']) {
   return { category, retryable, uncertain }
 }
 
-function recipeMetadata(title: unknown, tags: unknown, sourceType: unknown) {
+function galleryEntryMetadata(title: unknown, tags: unknown, sourceType: unknown) {
   if (tags !== undefined && (!Array.isArray(tags) || !tags.every(tag => typeof tag === 'string'))) {
     return { updates: {}, error: 'tags must be an array of strings' }
   }

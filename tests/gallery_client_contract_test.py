@@ -174,6 +174,17 @@ class GalleryClientContractTest(unittest.TestCase):
         snapshot = json.loads((root / "gallery-data.json").read_text())
         self.assertFalse(any(item.get("deletedAt") for item in snapshot["images"]))
         self.assertIsNone(uploaded.get("sourceAssetId"))
+        imported = cli("import", "--image", ref, "--prompt-file", "-", "--tag", "new",
+                       "--source-type", "gemini-web", stdin="standalone gallery entry")
+        self.assertEqual(imported["prompt"], "standalone gallery entry")
+        self.assertEqual(imported["assetType"], "work")
+        self.assertEqual(imported["tags"], ["new"])
+        copied_work = cli("copy", "--from", imported["workCode"], "--title", "Independent entry")
+        self.assertEqual(copied_work["sourceType"], "gemini-web")
+        self.assertEqual(copied_work["sourceAssetId"], imported["id"])
+        self.assertEqual(copied_work["filename"], imported["filename"])
+        self.assertEqual(copied_work["assetType"], "work")
+        self.assertNotEqual(copied_work["workCode"], imported["workCode"])
         legacy = cli("submit", "--from", work["workCode"], "--key", "legacy",
                      "--prompt-file", "-", stdin="legacy replacement")
         self.assertEqual(set(legacy), {"id"})
@@ -208,3 +219,9 @@ class GalleryClientContractTest(unittest.TestCase):
         self.assertEqual(cli("works")["total"], before + 1)
         self.assertEqual(uploaded["tags"], ["fixture"])
         self.assertEqual(cli("recipes", "--query", "Agent copy")["items"][0]["id"], copied["id"])
+        imported = cli("import", "--image", root / REFERENCE_NAME, "--prompt", "Agent import",
+                       "--source-type", "seedream")
+        self.assertEqual(imported["assetType"], "work")
+        copy = cli("copy", "--from", imported["id"], "--source-type", "openai")
+        self.assertEqual(copy["sourceType"], "openai")
+        self.assertEqual(copy["assetType"], "work")

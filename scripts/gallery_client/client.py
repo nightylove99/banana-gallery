@@ -604,39 +604,49 @@ class GalleryClient:
                  (("id", None), ("title", ""), ("prompt", ""), ("tags", []))}
                 for item in page["items"]]
 
-    def _recipe_updates(self, title, tags, source_type):
-        source = self.default_source_type if source_type is None else source_type
+    def _entry_updates(self, title, tags, source_type, *, use_default=True, label="entry"):
+        source = self.default_source_type if use_default and source_type is None else source_type
         if source is not None and source not in ("openai", "gemini-web", "seedream"):
-            raise invalid("Unknown recipe source type")
+            raise invalid(f"Unknown {label} source type")
         if title is not None:
-            _string_units(title, "Recipe title", 200)
+            _string_units(title, f"{label.capitalize()} title", 200)
         if tags is not None and (not isinstance(tags, (list, tuple)) or
                                  any(not isinstance(tag, str) for tag in tags)):
-            raise invalid("Recipe tags must be a sequence of strings")
+            raise invalid(f"{label.capitalize()} tags must be a sequence of strings")
         return {field: value for field, value in {"title": title, "tags": tags, "sourceType": source}.items()
                 if value is not None}
 
     def save_recipe_from_work(self, code, title=None, tags=None, source_type=None):
-        updates = self._recipe_updates(title, tags, source_type)
+        updates = self._entry_updates(title, tags, source_type, label="recipe")
         work = self.inspect_work(code)
-        return self._save_recipe_v1({"workId": work["id"], **updates})
+        return self._write_entry("/api/v1/recipes", "recipe save", {"workId": work["id"], **updates})
 
-    def _save_recipe_v1(self, payload=None, **upload):
+    def _write_entry(self, route, operation, payload=None, **upload):
         try:
-            return _object(self.runtime.json("POST", "/api/v1/recipes", payload, **upload),
-                           "saved recipe", "id")
+            return _object(self.runtime.json("POST", route, payload, **upload), f"{operation} response", "id")
         except GalleryError as error:
             if error.category in {"network", "timeout"}:
-                raise GalleryError("uncertain", f"Could not confirm recipe save: {error}") from error
+                raise GalleryError("uncertain", f"Could not confirm {operation}: {error}") from error
             raise
 
     def save_recipe_from_image(self, image_path, prompt, title=None, tags=None, source_type=None):
+        updates = self._entry_updates(title, [] if tags is None else tags, source_type, label="recipe")
+        return self._upload_entry("/api/v1/recipes", "recipe save", image_path, prompt, updates)
+
+    def import_work(self, image_path, prompt, title=None, tags=None, source_type=None):
+        updates = self._entry_updates(title, [] if tags is None else tags, source_type)
+        return self._upload_entry("/api/v1/works/import", "gallery import", image_path, prompt, updates)
+
+    def copy_work(self, code, title=None, tags=None, source_type=None):
+        updates = self._entry_updates(title, tags, source_type, use_default=False)
+        return self._write_entry(f"/api/v1/works/{segment(code)}/copy", "gallery copy", updates)
+
+    def _upload_entry(self, route, operation, image_path, prompt, updates):
         _string_units(prompt, "Prompt", 20000, nonempty=True)
-        updates = self._recipe_updates(title, [] if tags is None else tags, source_type)
         path = local_image_path(image_path)
         fields = {**updates, "prompt": prompt, "tags": json.dumps(updates["tags"])}
         body, content_type = multipart("image", path, image_bytes(path), fields)
-        return self._save_recipe_v1(body=body, content_type=content_type)
+        return self._write_entry(route, operation, body=body, content_type=content_type)
 
     def cancel_task(self, task_id):
         job = self.runtime.json("POST", f"{TASKS}/{segment(task_id)}/cancel", payload={})

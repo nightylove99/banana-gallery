@@ -221,10 +221,6 @@ export function copyGalleryImage(id: string) {
   return requestApiJson<GalleryImage>(`${BASE}/images/${encodeURIComponent(id)}/copy`, '复制图片失败', { method: 'POST' })
 }
 
-export async function createRecipeFromImage(id: string) {
-  return requestApiJson<GalleryImage>(`${BASE}/images/${id}/recipe`, '提炼配方失败', { method: 'POST' })
-}
-
 export async function uploadImage(data: {
   image: File
   prompt: string

@@ -6,11 +6,11 @@ import { afterEach, expect, it } from 'vitest'
 import { createApp } from '../../server/app'
 import { loadAppEnv, type UserAuthMode } from '../../server/config/env'
 import { workCode } from '../../server/gallery/work-code'
-import type { GenerationTask } from '../../src/types'
+import type { GalleryImage, GenerationTask } from '../../src/types'
 
 const token = 'fixture-agent-token'
 const session = { user: { id: 'u', email: 'fixture@example.test' }, workspace: { id: 'w', name: 'Fixture' } }
-const work = {
+const work: GalleryImage = {
   id: 'work', filename: 'old.png', prompt: 'original prompt', referenceImages: [],
   tags: [], favorited: false, assetType: 'work', createdAt: '2026-01-01T00:00:00Z', width: 1, height: 1,
 }
@@ -29,10 +29,10 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close()
 })
 
-function fixture(mode: UserAuthMode = 'local', apiToken = token) {
+function fixture(mode: UserAuthMode = 'local', apiToken = token, images = [work]) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'banana-agent-api-'))
   const dataFile = path.join(root, 'gallery-data.json')
-  fs.writeFileSync(dataFile, JSON.stringify({ images: [work], resources: { generationTasks: [task] } }))
+  fs.writeFileSync(dataFile, JSON.stringify({ images, resources: { generationTasks: [task] } }))
   const app = createApp({
     ai: { models: { generateContent: async () => ({ candidates: [] }) } },
     strategy: { mode: 'demo', model: 'banana-demo-v1' },
@@ -72,6 +72,11 @@ it.each(['local', 'cloudflare_access'] as const)('restricts agent credentials in
   await api.post('/api/trash/work/restore').set(auth).send({ expectedVersion: 1 }).expect(403)
   await api.post('/api/generation-tasks/trash-all').set(auth).expect(403)
   await api.post('/api/import').set(auth).send({ markdownPath: 'not-allowed', vaultImagesPath: 'not-allowed' }).expect(403)
+  await api.post('/api/gallery/duplicate-pairs/merge').set(auth).send({ keepId: 'work' }).expect(403)
+  await api.post('/api/organization/batch').set(auth).send({ favorited: true }).expect(403)
+  await api.post('/api/images/work/copy').set(auth).expect(403)
+  await api.post('/api/v1/works/import/extra').set(auth).expect(403)
+  await api.post('/api/v1/works/work/copy/extra').set(auth).expect(403)
   await api.get('/api/personal/backups').set(auth).expect(403)
   await api.post('/api/personal/backups').set(auth).expect(403)
   await api.patch('/api/images/work').set(auth).send({ title: 'not allowed' }).expect(403)
@@ -87,6 +92,56 @@ it('keeps zero-config local web and v1 access', async () => {
   await api.get('/api/generation-tasks/old-task').expect(200)
     .expect(({ body }) => expect(body.error).toBe(diagnostics))
   await api.delete('/api/images/work').expect(200)
+})
+
+it.each([false, true])('imports client bytes and copies active gallery entries (Agent token: %s)', async agent => {
+  const generation = { provider: 'google', model: 'gemini-nano-banana-2.1', aspectRatio: '1:1' } as const
+  const source: GalleryImage = {
+    ...work, assetType: 'recipe', sourceType: 'gemini-web', sourceAssetId: 'ancestor',
+    generation, referenceImages: ['first.png', 'second.png'], referenceNotes: ['one', 'two'], tags: ['old'],
+  }
+  const { api, dataFile } = fixture(agent ? 'cloudflare_access' : 'local', agent ? token : '', [
+    source, { ...work, id: 'trashed', deletedAt: '2026-01-02T00:00:00Z' },
+  ])
+  const auth = agent ? { Authorization: `Bearer ${token}` } : {}
+  const upload = () => api.post('/api/v1/works/import').set(auth)
+  await upload().send({ path: '/old.png', prompt: 'no server path' }).expect(400)
+  await upload().attach('image', png, 'sample.png').field('prompt', '  ').expect(400)
+  await upload().attach('image', png, 'sample.png').field('prompt', 'valid').field('tags', '[1]').expect(400)
+  await upload().attach('image', png, 'sample.png').field('prompt', 'valid').field('path', '/old.png').expect(400)
+  const imported = (await upload().attach('image', png, 'sample.png')
+    .field('prompt', 'Imported').field('title', 'Outside').field('tags', '["one","two"]')
+    .field('sourceType', 'seedream').expect(200)).body
+  expect(imported).toMatchObject({
+    workCode: workCode(imported.id), assetType: 'work', prompt: 'Imported', title: 'Outside',
+    tags: ['one', 'two'], sourceType: 'seedream',
+  })
+  await api.get(`/api/assets/images/${imported.filename}`).set(auth).expect(200)
+
+  const copy = (reference: string) => api.post(`/api/v1/works/${encodeURIComponent(reference)}/copy`).set(auth)
+  await copy(source.id).type('text').send('not JSON').expect(400)
+  await copy(source.id).send([]).expect(400)
+  const group = (await api.post('/api/v1/groups').set(auth)
+    .send({ name: 'Source group', workCodes: [workCode(source.id)] }).expect(201)).body
+  const copied = (await copy(workCode(source.id)).send({ title: 'Copy' }).expect(200)).body
+  expect(copied).toMatchObject({
+    workCode: workCode(copied.id), assetType: 'work', filename: source.filename,
+    prompt: source.prompt, sourceAssetId: 'ancestor', sourceType: 'gemini-web', title: 'Copy',
+    generation, referenceImages: source.referenceImages, referenceNotes: source.referenceNotes, tags: ['old'],
+  })
+  expect(copied.id).not.toBe(source.id)
+  expect(copied.workCode).not.toBe(workCode(source.id))
+  const overridden = (await copy(source.id).send({ tags: [], sourceType: 'openai' }).expect(200)).body
+  expect(overridden).toMatchObject({ sourceType: 'openai', tags: [] })
+  expect(overridden.id).not.toBe(copied.id)
+  await api.get(`/api/v1/works?group=${group.id}`).set(auth).expect(200)
+    .expect(({ body }) => expect(body.items.map((item: { id: string }) => item.id)).toEqual([source.id]))
+  for (const reference of ['trashed', workCode('trashed'), 'nonexistent']) {
+    await copy(reference).send({}).expect(404)
+  }
+  const saved = JSON.parse(fs.readFileSync(dataFile, 'utf8'))
+  expect(saved.images).toHaveLength(5)
+  expect(fs.readdirSync(path.join(path.dirname(dataFile), 'images')).sort()).toEqual([imported.filename, work.filename].sort())
 })
 
 it('validates the actual raster and sanitizes filenames on authenticated agent uploads', async () => {
@@ -114,7 +169,7 @@ it('serves public v1 works, recipes, references and shared task receipts', async
     .expect(({ body }) => expect(body.prompt).toBe(work.prompt))
   await api.get('/api/assets/images/old.png').set(auth).expect(200)
   await api.post('/api/v1/recipes').set(auth).send({ workId: 'work', title: 'Copied', tags: ['test'] }).expect(200)
-    .expect(({ body }) => expect(body).toMatchObject({ title: 'Copied', tags: ['test'], sourceAssetId: 'work' }))
+    .expect(({ body }) => expect(body).toMatchObject({ assetType: 'recipe', title: 'Copied', tags: ['test'], sourceAssetId: 'work' }))
   await api.post('/api/v1/recipes').set(auth).field('prompt', 'Uploaded recipe').attach('image', png, 'sample.png').expect(200)
     .expect(({ body }) => expect(body).toMatchObject({ assetType: 'recipe', prompt: 'Uploaded recipe' }))
   await api.get('/api/v1/recipes?fields=full').set(auth).expect(200)

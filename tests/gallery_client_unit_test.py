@@ -68,6 +68,9 @@ class GalleryClientTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        state_dir = patch("gallery_client.client.default_state_dir", return_value=self.root / "state")
+        state_dir.start()
+        self.addCleanup(state_dir.stop)
         self.ref = self.root / "image.png"
         self.ref.write_bytes(b"reference")
         self.posts = []
@@ -532,6 +535,30 @@ class GalleryClientTest(unittest.TestCase):
                     calls.clear()
                     self.assertEqual(client.save_recipe_from_image(self.ref, "new prompt", tags=["tag"])["tags"], ["tag"])
                     self.assertEqual(calls, [("POST", "/api/v1/recipes")])
+
+    def test_import_and_copy_submit_one_write_with_distinct_source_defaults(self):
+        calls = []
+
+        def api(method, path, body):
+            calls.append((method, path))
+            if path == "/api/v1/works/import":
+                self.assertIn(b'name="image"; filename="upload.png"', body)
+                self.assertIn(b'name="prompt"', body)
+                self.assertIn(b'new prompt', body)
+                self.assertIn(b'name="sourceType"\r\n\r\nopenai', body)
+                return reply({"id": "imported"})
+            return reply({"id": "copied", **json.loads(body)})
+
+        with mock_server(api) as url:
+            client = self.client(url, default_source_type="openai")
+            self.assertEqual(client.import_work(self.ref, "new prompt")["id"], "imported")
+            self.assertEqual(client.copy_work("#WORK", title="Copy"), {"id": "copied", "title": "Copy"})
+            self.assertEqual(client.copy_work("work-id", source_type="seedream")["sourceType"], "seedream")
+        self.assertEqual(calls, [
+            ("POST", "/api/v1/works/import"),
+            ("POST", "/api/v1/works/%23WORK/copy"),
+            ("POST", "/api/v1/works/work-id/copy"),
+        ])
 
     def test_failed_recipe_save_does_not_attempt_to_create_or_delete_a_work(self):
         calls = []
