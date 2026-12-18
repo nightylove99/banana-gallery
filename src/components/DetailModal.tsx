@@ -807,6 +807,7 @@ function ViewerStage({
   if (original.id !== image.id) setOriginal({ id: image.id, shown: false })
   const showOriginal = original.id === image.id && original.shown
   const touchStart = useRef<{ id: number; x: number; y: number } | null>(null)
+  const suppressStageClick = useRef(false)
   const hasPreview = detailSrc !== imgSrc
   const firstPreview = adjacentImages?.[0] && previewUrl(adjacentImages[0])
   const secondPreview = adjacentImages?.[1] && previewUrl(adjacentImages[1])
@@ -825,9 +826,16 @@ function ViewerStage({
   const src = showOriginal ? imgSrc : detailSrc
   const favoriteLabel = image.favorited ? '取消喜欢' : '喜欢'
   return <div className="relative min-h-0 min-w-0">
-    <div className="absolute inset-0 flex touch-pan-y touch-pinch-zoom items-center justify-center"
-      onClick={onFocusStage}
+    <div className="absolute inset-0 flex cursor-zoom-out touch-pan-y touch-pinch-zoom items-center justify-center"
+      onClick={() => {
+        if (suppressStageClick.current) {
+          suppressStageClick.current = false
+          return
+        }
+        onClose()
+      }}
       onTouchStart={event => {
+        suppressStageClick.current = false
         const touch = event.touches[0]
         touchStart.current = event.touches.length === 1 && touch.clientX >= 24 && touch.clientX <= window.innerWidth - 24
           ? { id: touch.identifier, x: touch.clientX, y: touch.clientY } : null
@@ -842,6 +850,7 @@ function ViewerStage({
         const dx = touch.clientX - start.x
         const dy = touch.clientY - start.y
         if (Math.abs(dx) < 50 || Math.abs(dx) <= Math.abs(dy) * 1.5) return
+        suppressStageClick.current = true
         if (dx < 0) onNext?.()
         else onPrevious?.()
       }}>
