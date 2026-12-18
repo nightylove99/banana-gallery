@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react'
+import { SidebarTrigger } from '@/components/SidebarTrigger'
 import { Sidebar } from '@/components/Sidebar'
 import { TrashCard } from '@/components/TrashCard'
 import { TrashConfirmDialog } from '@/components/TrashConfirmDialog'
@@ -78,10 +79,13 @@ export default function TrashPage() {
     <Sidebar currentPage="trash" />
     <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-[#1e2336] px-3 py-3 sm:px-5">
-        <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
-          <h1 ref={heading} tabIndex={-1} className="text-sm font-semibold text-white">回收站</h1>
-          <span className="text-xs tabular-nums text-zinc-400">{items.length} 项</span>
-          <p className="text-xs text-zinc-400">不会自动清空，永久删除后无法在图库内恢复</p>
+        <div className="flex min-w-0 items-center gap-2">
+          <SidebarTrigger />
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+            <h1 ref={heading} tabIndex={-1} className="text-sm font-semibold text-white">回收站</h1>
+            <span className="text-xs tabular-nums text-zinc-400">{items.length} 项</span>
+            <p className="text-xs text-zinc-400">不会自动清空，永久删除后无法在图库内恢复</p>
+          </div>
         </div>
         <div className="flex items-center gap-1">
           <button ref={selectButton} type="button" disabled={disabled || (!selecting && !items.length)}

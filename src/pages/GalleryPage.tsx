@@ -3,12 +3,14 @@ import { CollectionDialog, CollectionManager } from '@/components/CollectionDial
 import { fetchPreferences, preferenceRequest } from '@/lib/preferences'
 import { OrganizationBar } from '@/components/OrganizationBar'
 import type { ResultGroup } from '@/types'
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { CheckSquare, ChevronDown, FolderCog, Heart, History, RefreshCw, Search, ImagePlus } from 'lucide-react'
 import { ActionMenu } from '@/components/ui/action-menu'
+import { useSidebar } from '@/hooks/useSidebar'
+import { SidebarTrigger } from '@/components/SidebarTrigger'
 import { Sidebar } from '@/components/Sidebar'
-import { GalleryGrid, type CollectionPreview, type GalleryGridHandle, type GridDensity } from '@/components/GalleryGrid'
+import { GalleryGrid, type CollectionPreview, type GalleryAnchor, type GalleryGridHandle, type GridDensity } from '@/components/GalleryGrid'
 import { GallerySearch } from '@/components/GallerySearch'
 import { DetailModal, type ViewerMode } from '@/components/DetailModal'
 import { UploadModal } from '@/components/UploadModal'
@@ -90,6 +92,8 @@ export default function GalleryPage() {
     restoreSelectionFocus.current = false
     selectModeRef.current?.focus({ preventScroll: true })
   }, [selecting])
+  const { desktopCollapsed } = useSidebar()
+  const sidebarAnchor = useRef<{ anchor: GalleryAnchor; query: string; width: number } | null>(null)
   const gridRef = useRef<GalleryGridHandle>(null)
   const [initialQuery] = useState(() => galleryBrowserQueryFromParams(new URLSearchParams(location.search || (storageKey ? readPreference(storageKey + ':query', '') : ''))))
   const gallery = useGallery(initialQuery)
@@ -169,6 +173,28 @@ export default function GalleryPage() {
   const detailOffset = useRef(0)
   const viewValue = galleryQueryToParams(viewQuery).toString()
   const { capture: capturePosition, requestRestore } = useGalleryPosition({ storageKey, query: viewValue, content: visibleImages, ready: !gallery.loading && !gallery.loadingMore && !gallery.error && !groupsLoading && !groupsError, grid: gridRef, container: scrollContainer })
+
+  const captureSidebarAnchor = () => {
+    const anchor = !viewer && !gallery.loading && !groupsLoading ? gridRef.current?.getAnchor() : null
+    const container = scrollContainer.current
+    sidebarAnchor.current = anchor && container ? { anchor, query: viewValue, width: container.clientWidth } : null
+  }
+  const restoreSidebarAnchor = useCallback(() => {
+    const pending = sidebarAnchor.current
+    sidebarAnchor.current = null
+    const container = scrollContainer.current
+    if (!pending || !container || viewer || pending.query !== viewValue || pending.width === container.clientWidth) return
+    // A shorter layout can clamp the old position, but do not undo another scroll.
+    const clampedTop = Math.min(pending.anchor.top ?? 0, Math.max(0, container.scrollHeight - container.clientHeight))
+    if (container.scrollTop !== pending.anchor.top && container.scrollTop !== clampedTop) return
+    const { anchor } = pending
+    const exists = anchor.kind === 'collection'
+      ? collections.some(({ group }) => group.id === anchor.id)
+      : visibleIds.has(anchor.id)
+    if (!exists) return
+    if (gridRef.current?.restoreAnchor(anchor)) capturePosition()
+  }, [capturePosition, collections, viewer, viewValue, visibleIds])
+
   const resetSelection = () => { setSelected(new Map()); setSelecting(false) }
   const openCollection = (groupId: string) => { setQuery({ groupId }); setFilter('all') }
   const openOverview = () => { setQuery({ view: 'overview' }); setFilter('all') }
@@ -337,33 +363,36 @@ export default function GalleryPage() {
     setSelecting(false)
   }
   return <div className="flex h-screen w-screen overflow-hidden bg-[#0a0a10] text-zinc-200 dark">
-    <Sidebar currentPage="gallery" onOpenTrash={() => {
+    <Sidebar currentPage="gallery" beforeDesktopToggle={captureSidebarAnchor} onOpenTrash={() => {
       capturePosition()
       navigate('/trash', { state: { gallerySearch: viewValue } })
     }} overview={overview} onOverview={openOverview} filter={sidebarFilter} onFilterChange={openFilter} collectionId={gallery.query.groupId}
       onOpenCollection={openCollection} onNewCollection={() => addToCollection([])} />
     <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
       <header className="relative z-20 flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-[#1E2336] px-5 py-3">
-        {selectionMode ? (
-          <div className="flex min-w-0 flex-wrap items-center gap-1">
-            <span role="status" className="mr-1.5 text-sm font-medium tabular-nums text-indigo-200">已选 {selected.size} 项</span>
-            <button type="button" disabled={selectionBusy || !visibleImages.length || visibleImages.length > 500}
-              title={visibleImages.length > 500 ? '请缩小筛选范围后全选' : undefined}
-              onClick={() => setSelected(new Map(visibleImages.map(image => [image.id, image.version || 0])))}
-              className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/5 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-indigo-400">全选当前</button>
-            <button type="button" disabled={!selected.size}
-              onClick={() => setSelected(new Map())}
-              className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/5 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-indigo-400">取消全选</button>
-            {samePromptCandidates.length > 1 && (
-              <button type="button" disabled={selectionBusy || samePromptCandidates.length > 500}
-                title={samePromptCandidates.length > 500 ? '同提示词候选超过可一次选择的数量' : undefined}
-                onClick={() => setSelected(new Map(samePromptCandidates.map(image => [image.id, image.version || 0])))}
-                className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/5 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-indigo-400">选中同提示词 ({samePromptCandidates.length})</button>
-            )}
-          </div>
-        ) : (
-          <h1 className="flex min-w-0 flex-wrap items-baseline gap-1.5 text-sm font-medium text-zinc-200">{gallery.filter === 'favorites' && <Heart size={13} className="fill-rose-400 text-rose-400" />}{gallery.query.groupId ? activeGroup?.name || '收藏夹' : overview ? '概览' : title}{!gallery.loading && <span className="ml-1 text-xs font-normal text-zinc-500">{overview && collections.length > 0 && `${collections.length} 个收藏夹 · `}{overview ? gallery.total : visibleImages.length} 张</span>}</h1>
-        )}
+        <div className="flex min-w-0 items-center gap-2">
+          <SidebarTrigger beforeDesktopToggle={captureSidebarAnchor} />
+          {selectionMode ? (
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
+              <span role="status" className="mr-1.5 text-sm font-medium tabular-nums text-indigo-200">已选 {selected.size} 项</span>
+              <button type="button" disabled={selectionBusy || !visibleImages.length || visibleImages.length > 500}
+                title={visibleImages.length > 500 ? '请缩小筛选范围后全选' : undefined}
+                onClick={() => setSelected(new Map(visibleImages.map(image => [image.id, image.version || 0])))}
+                className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/5 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-indigo-400">全选当前</button>
+              <button type="button" disabled={!selected.size}
+                onClick={() => setSelected(new Map())}
+                className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/5 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-indigo-400">取消全选</button>
+              {samePromptCandidates.length > 1 && (
+                <button type="button" disabled={selectionBusy || samePromptCandidates.length > 500}
+                  title={samePromptCandidates.length > 500 ? '同提示词候选超过可一次选择的数量' : undefined}
+                  onClick={() => setSelected(new Map(samePromptCandidates.map(image => [image.id, image.version || 0])))}
+                  className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/5 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-indigo-400">选中同提示词 ({samePromptCandidates.length})</button>
+              )}
+            </div>
+          ) : (
+            <h1 className="flex min-w-0 flex-wrap items-baseline gap-1.5 text-sm font-medium text-zinc-200">{gallery.filter === 'favorites' && <Heart size={13} className="fill-rose-400 text-rose-400" />}{gallery.query.groupId ? activeGroup?.name || '收藏夹' : overview ? '概览' : title}{!gallery.loading && <span className="ml-1 text-xs font-normal text-zinc-500">{overview && collections.length > 0 && `${collections.length} 个收藏夹 · `}{overview ? gallery.total : visibleImages.length} 张</span>}</h1>
+          )}
+        </div>
         <div className="flex min-w-0 items-center gap-1">
           <button ref={controlsToggleRef} aria-label={activeConditionCount ? `搜索与显示，${activeConditionCount} 项条件已启用` : '搜索与显示'} aria-expanded={controlsOpen} aria-controls="gallery-controls" title={controlsOpen ? '收起搜索与显示（Esc），保留当前条件' : '展开搜索、筛选与显示选项'} onClick={() => setControlsOpen(open => !open)} className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-indigo-400 ${controlsOpen || activeConditionCount ? 'bg-indigo-500/10 text-indigo-300' : 'text-zinc-400 hover:bg-zinc-900 hover:text-white'}`}>
             <Search size={15} aria-hidden="true" />搜索与显示
@@ -422,9 +451,9 @@ export default function GalleryPage() {
           setSelecting(value)
         }} onChanged={gallery.replaceImages} groups={groups}
         groupId={gallery.query.groupId || ''} reloadGroups={reloadGroups} />
-      <div ref={scrollContainer} className={`flex-1 overflow-y-auto ${selecting || selected.size > 0 ? 'pb-[calc(5.25rem+max(0.75rem,env(safe-area-inset-bottom)))] sm:pb-[calc(3.25rem+max(0.75rem,env(safe-area-inset-bottom)))]' : ''}`} onScroll={() => { if (!selectedImage) capturePosition() }}>
+      <div ref={scrollContainer} className={`flex-1 overflow-y-auto [overflow-anchor:none] ${selecting || selected.size > 0 ? 'pb-[calc(5.25rem+max(0.75rem,env(safe-area-inset-bottom)))] sm:pb-[calc(3.25rem+max(0.75rem,env(safe-area-inset-bottom)))]' : ''}`} onScroll={() => { if (!selectedImage) capturePosition() }}>
         {gallery.query.groupId && !activeGroup && !groupsLoading && !groupsError && <button onClick={() => openFilter('all')} className="m-5 rounded-lg border border-zinc-700 px-3 py-2 text-sm text-zinc-200">返回全部图片</button>}
-        <GalleryGrid collections={collections} onOpenCollection={openCollection} onDelete={deleteCard} pendingActions={pendingActions} onAddToCollection={image => addToCollection([image.id])} selected={selected} onSelect={selecting ? image=>setSelected(previous=>{const next=new Map(previous);if(next.has(image.id))next.delete(image.id);else next.set(image.id,image.version||0);return next}) : undefined} ref={gridRef} density={density} fit={fit} images={visibleImages} loading={gallery.loading || groupsLoading} emptyTitle={gallery.query.groupId && !activeGroup && !groupsLoading ? '收藏夹不存在或已被删除' : activeGroup && !hasImageFilters ? '这个收藏夹还没有图片' : gallery.allImages.length ? '没有匹配的条目' : '还没有图片'} emptyDescription={gallery.query.groupId && !hasImageFilters ? '可以从全部图片中选择要加入的条目。' : gallery.allImages.length ? '试试减少关键词或清除筛选条件。' : '上传图片，或去生成页创建图片。'} onOpen={openImage} onOpenDetail={image => openImage(image, 'detail')} onToggleFavorite={toggleFavorite} />
+        <GalleryGrid sidebarCollapsed={desktopCollapsed} onSidebarLayout={restoreSidebarAnchor} collections={collections} onOpenCollection={openCollection} onDelete={deleteCard} pendingActions={pendingActions} onAddToCollection={image => addToCollection([image.id])} selected={selected} onSelect={selecting ? image=>setSelected(previous=>{const next=new Map(previous);if(next.has(image.id))next.delete(image.id);else next.set(image.id,image.version||0);return next}) : undefined} ref={gridRef} density={density} fit={fit} images={visibleImages} loading={gallery.loading || groupsLoading} emptyTitle={gallery.query.groupId && !activeGroup && !groupsLoading ? '收藏夹不存在或已被删除' : activeGroup && !hasImageFilters ? '这个收藏夹还没有图片' : gallery.allImages.length ? '没有匹配的条目' : '还没有图片'} emptyDescription={gallery.query.groupId && !hasImageFilters ? '可以从全部图片中选择要加入的条目。' : gallery.allImages.length ? '试试减少关键词或清除筛选条件。' : '上传图片，或去生成页创建图片。'} onOpen={openImage} onOpenDetail={image => openImage(image, 'detail')} onToggleFavorite={toggleFavorite} />
       </div>
     </main>
     <DetailModal image={selectedImage} onClose={closeImage} keepOpenAfterDelete

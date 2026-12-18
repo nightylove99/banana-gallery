@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
+import { SidebarProvider } from '@/components/SidebarProvider'
 import { SessionProvider } from '../../src/auth/useSession'
 import { GalleryProvider } from '../../src/hooks/GalleryProvider'
 import { RequireAuth } from '../../src/auth/RequireAuth'
@@ -175,4 +176,37 @@ it.each(['sidebar', 'back'])('restores the filtered gallery and scroll anchor af
   await screen.findByRole('button', { name: '管理收藏夹' })
   expect(screen.getByTestId('url').textContent).toBe('?' + search)
   await waitFor(() => expect(getScroller()?.scrollTop).toBe(20 + Math.floor(Number(saved.id) / 4) * 358.5 - saved.offset))
+})
+
+it('reflows a virtual gallery in both directions and keeps the visible image at the same offset', async () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() =>
+    document.querySelector('aside') ? 776 : 1000,
+  )
+  const rowHeight = ((776 - 40 - 24) / 3) * 1.5 + 12
+  const offset = 75
+  const scrollTop = 20 + 40 * rowHeight + offset
+  values.set(prefix + ':position:', JSON.stringify({ id: '120', index: 120, kind: 'image', offset: -offset }))
+
+  const view = render(
+    <MemoryRouter><SessionProvider><RequireAuth><GalleryProvider><SidebarProvider>
+      <GalleryPage />
+    </SidebarProvider></GalleryProvider></RequireAuth></SessionProvider></MemoryRouter>,
+  )
+  const user = userEvent.setup()
+  await screen.findByRole('button', { name: '打开 image 120' })
+  const grid = view.container.querySelector('[data-gallery-grid]')!
+  const container = grid.parentElement!
+  const rowLayout = () => (grid.firstElementChild as HTMLElement).style.gridTemplateColumns
+  expect(rowLayout()).toBe('repeat(3,minmax(0,1fr))')
+
+  expect(container.scrollTop).toBe(scrollTop)
+
+  await user.click(screen.getByRole('button', { name: '收起侧边栏' }))
+  expect(rowLayout()).toBe('repeat(4,minmax(0,1fr))')
+  expect(container.scrollTop).toBe(20 + 30 * 358.5 + offset)
+  expect(screen.getByRole('button', { name: '打开 image 120' })).toBeTruthy()
+
+  await user.click(screen.getByRole('button', { name: '展开侧边栏' }))
+  expect(rowLayout()).toBe('repeat(3,minmax(0,1fr))')
+  expect(container.scrollTop).toBe(scrollTop)
 })

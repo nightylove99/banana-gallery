@@ -18,6 +18,8 @@ interface GalleryGridProps {
   onAddToCollection?: (image: GalleryImage) => void
   onDelete?: (id: string) => void
   pendingActions?: ReadonlySet<string>
+  sidebarCollapsed?: boolean
+  onSidebarLayout?: () => void
 }
 
 const EMPTY_COLLECTIONS: CollectionPreview[] = []
@@ -39,12 +41,12 @@ function viewportWindow(total: number, density: GridDensity, saveData: boolean, 
   const prefetchRows = scrolling || saveData ? 0 : PREFETCH_ROWS
   const aheadStart = direction === 'down' ? visibleEnd : Math.max(0, visibleStart - prefetchRows)
   const aheadEnd = direction === 'down' ? Math.min(rows, visibleEnd + prefetchRows) : visibleStart
-  return { columns, rowHeight, rows, start, end, visibleStart, visibleEnd, aheadStart, aheadEnd }
+  return { width, columns, rowHeight, rows, start, end, visibleStart, visibleEnd, aheadStart, aheadEnd }
 }
 
 type ViewportWindow = ReturnType<typeof viewportWindow>
 function sameWindow(previous: ViewportWindow, next: ViewportWindow) {
-  return previous.columns === next.columns && previous.rowHeight === next.rowHeight && previous.rows === next.rows &&
+  return previous.width === next.width && previous.columns === next.columns && previous.rowHeight === next.rowHeight && previous.rows === next.rows &&
     previous.start === next.start && previous.end === next.end && previous.visibleStart === next.visibleStart &&
     previous.visibleEnd === next.visibleEnd && previous.aheadStart === next.aheadStart && previous.aheadEnd === next.aheadEnd
 }
@@ -53,7 +55,7 @@ function thumbnailKey(image: GalleryImage) {
   return `${image.filename}:${image.thumbnailVersion || ''}`
 }
 
-export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(function GalleryGrid({ images, loading, emptyTitle, emptyDescription, onOpen, onOpenDetail, onToggleFavorite, density = 'standard', fit = 'cover', selected, onSelect, collections = EMPTY_COLLECTIONS, onOpenCollection, onAddToCollection, onDelete, pendingActions }, ref) {
+export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(function GalleryGrid({ images, loading, emptyTitle, emptyDescription, onOpen, onOpenDetail, onToggleFavorite, density = 'standard', fit = 'cover', selected, onSelect, collections = EMPTY_COLLECTIONS, onOpenCollection, onAddToCollection, onDelete, pendingActions, sidebarCollapsed, onSidebarLayout }, ref) {
   const root = useRef<HTMLDivElement>(null)
   const [loadedThumbnails] = useState(() => new Set<string>())
   const position = useRef({ top: 0, direction: 'down' as 'up' | 'down', scrolling: false })
@@ -109,7 +111,7 @@ export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(funct
       clearTimeout(settleTimer.current)
       settleTimer.current = undefined
     }
-  }, [measure])
+  }, [measure, sidebarCollapsed])
   const { columns, rowHeight, rows, visibleStart, visibleEnd, start, end, aheadStart, aheadEnd } = viewport
   useEffect(() => {
     const loader=getThumbnailLoader(), desired=new Map<string,{filename:string;version:string}>()
@@ -159,6 +161,11 @@ export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(funct
       },
     }
   }, [images, collections, total, columns, rowHeight, measure])
+  useLayoutEffect(() => {
+    const container = root.current?.parentElement
+    // Only restore after the new row geometry and scrollable height are committed.
+    if (container && viewport.width === (container.clientWidth || 1000)) onSidebarLayout?.()
+  }, [onSidebarLayout, sidebarCollapsed, viewport.width])
   return <div ref={root} style={{ height: total ? 20 + rows * rowHeight : 256, position: 'relative' }} data-gallery-grid>
     {loading ? <div className="flex h-64 items-center justify-center text-zinc-500">加载中…</div> : total === 0 ? <div className="flex h-64 flex-col items-center justify-center gap-3 px-5 text-center text-zinc-500"><span className="text-4xl">🍌</span><p>{emptyTitle}</p><p className="text-sm">{emptyDescription}</p></div> : <div style={{ position: 'absolute', top: 20 + start * rowHeight, left: 20, right: 20, display: 'grid', gridTemplateColumns: `repeat(${columns},minmax(0,1fr))`, gap: 12 }}>
       {Array.from({ length: (end - start) * columns }, (_, offset) => {

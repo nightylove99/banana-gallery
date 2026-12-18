@@ -48,6 +48,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
+import { SidebarTrigger } from '@/components/SidebarTrigger'
 import { Sidebar } from '@/components/Sidebar'
 import { presentationForHttpActionError } from '@/lib/http-error-presentation'
 import { buildGeneratePageState, buildGenerationSnapshot, parseGenerateFromAsset } from '@/lib/generate-state'
@@ -437,11 +438,14 @@ export default function GeneratePage() {
 
   useEffect(() => {
     window.addEventListener('resize', updatePromptHeight)
-    const observer = promptCollapsed && typeof ResizeObserver !== 'undefined'
+    const observer = typeof ResizeObserver !== 'undefined'
       ? new ResizeObserver(updatePromptHeight)
       : null
-    if (generationSettingsRef.current) observer?.observe(generationSettingsRef.current, { box: 'border-box' })
-    if (promptToolbarRef.current) observer?.observe(promptToolbarRef.current, { box: 'border-box' })
+    if (mainScrollRef.current) observer?.observe(mainScrollRef.current, { box: 'border-box' })
+    if (promptCollapsed) {
+      if (generationSettingsRef.current) observer?.observe(generationSettingsRef.current, { box: 'border-box' })
+      if (promptToolbarRef.current) observer?.observe(promptToolbarRef.current, { box: 'border-box' })
+    }
     return () => {
       window.removeEventListener('resize', updatePromptHeight)
       observer?.disconnect()
@@ -1225,10 +1229,13 @@ export default function GeneratePage() {
       <main ref={mainScrollRef} className="flex min-w-0 flex-1 flex-col overflow-y-auto">
         <div className="flex min-w-0 flex-none flex-col">
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-[#1E2336] px-6 py-3">
-          <h1 className="flex items-center gap-1.5 text-sm font-medium text-zinc-400">
-            <Sparkles size={14} />
-            图片生成
-          </h1>
+          <div className="flex items-center gap-2">
+            <SidebarTrigger />
+            <h1 className="flex items-center gap-1.5 text-sm font-medium text-zinc-400">
+              <Sparkles size={14} />
+              图片生成
+            </h1>
+          </div>
           <label className="flex items-center gap-2 text-xs text-zinc-300">
             <input type="checkbox" className="accent-indigo-500"
               checked={autoDownloadEnabled ?? false}

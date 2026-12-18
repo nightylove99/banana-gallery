@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Folder, LayoutGrid, Plus, Menu, Heart, Images, LogOut, Settings, Sparkles, Tag, Trash2 } from 'lucide-react'
+import { Folder, LayoutGrid, Plus, PanelLeftClose, Heart, Images, LogOut, Settings, Sparkles, Tag, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { useSession } from '@/auth/useSession'
+import { useSidebar } from '@/hooks/useSidebar'
 import { useGallery } from '@/hooks/useGallery'
 import { galleryBrowserQueryFromParams, galleryQueryToParams } from '@/lib/gallery-query'
 import { fetchAccountSummary } from '@/api'
@@ -17,6 +18,7 @@ interface SidebarProps {
   onOpenCollection?: (id: string) => void
   onNewCollection?: () => void
   onOpenTrash?: () => void
+  beforeDesktopToggle?: () => void
   currentPage: 'gallery' | 'generate' | 'settings' | 'trash'
   filter?: ViewFilter
   onFilterChange?: (filter: ViewFilter) => void
@@ -26,16 +28,10 @@ interface SidebarProps {
 
 export function Sidebar({
   currentPage, collectionId, overview, onOverview, onOpenCollection, onNewCollection, onOpenTrash,
-  filter = 'all', onFilterChange, accountSummary, onSignOut,
+  filter = 'all', onFilterChange, accountSummary, onSignOut, beforeDesktopToggle,
 }: SidebarProps) {
   const gallery = useGallery()
-  const [open, setOpen] = useState(false)
-  const [mobile, setMobile] = useState(() => typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 767px)').matches)
-  useEffect(() => {
-    if (typeof window.matchMedia !== 'function') return
-    const media = window.matchMedia('(max-width: 767px)'); const change = () => setMobile(media.matches)
-    media.addEventListener('change', change); return () => media.removeEventListener('change', change)
-  }, [])
+  const { isMobile, desktopCollapsed, mobileOpen, registerCollapse, closeMobile, restoreMobileFocus, toggleDesktop } = useSidebar()
   const navigate = useNavigate()
   const location = useLocation()
   const { session, signOut } = useSession()
@@ -71,12 +67,21 @@ export function Sidebar({
     navigate({ pathname: '/', search: galleryQueryToParams(query).toString() }, { replace: !!returnQuery && nextFilter === 'all' })
   }
 
+  if (!isMobile && desktopCollapsed) return null
+
   const content = (
-    <aside onClick={event => { if ((event.target as HTMLElement).closest('button')) setOpen(false) }} className="flex h-dvh w-56 shrink-0 flex-col border-r border-[#1E2336] bg-[#0d0d14]">
+    <aside onClick={event => { if (isMobile && (event.target as HTMLElement).closest('button')) closeMobile() }} className="flex h-dvh w-56 max-w-[85vw] shrink-0 flex-col border-r border-[#1E2336] bg-[#0d0d14]">
       {/* Brand */}
-      <div className="flex items-center gap-2 px-4 py-5">
+      <div className="flex items-center gap-2 px-3 py-5">
         <img src="/icon.svg" alt="" className="h-7 w-7 rounded-lg" />
-        <span className="text-lg font-semibold text-white">Banana Gallery</span>
+        <span className="whitespace-nowrap text-base font-semibold text-white">Banana Gallery</span>
+        {!isMobile && (
+          <button ref={registerCollapse} type="button" aria-label="收起侧边栏" title="收起侧边栏" aria-expanded={true}
+            onClick={() => { beforeDesktopToggle?.(); toggleDesktop() }}
+            className="ml-auto inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-indigo-400 motion-reduce:transition-none">
+            <PanelLeftClose size={17} aria-hidden="true" />
+          </button>
+        )}
       </div>
 
       <div className="px-3 pb-3">
@@ -176,11 +181,20 @@ export function Sidebar({
       )}
     </aside>
   )
-  if (!mobile) return content
-  return <div className="w-11 shrink-0 border-r border-[#1E2336] bg-[#0d0d14] pt-3">
-    <button aria-label="打开导航" onClick={()=>setOpen(true)} className="p-3 text-zinc-300"><Menu size={20}/></button>
-    <Dialog open={open} onOpenChange={setOpen}><DialogContent className="left-0 top-0 h-dvh w-56 max-w-[85vw] translate-x-0 translate-y-0 gap-0 border-[#1E2336] bg-[#0d0d14] p-0"><DialogTitle className="sr-only">导航</DialogTitle><DialogDescription className="sr-only">图库、生成、设置与分类</DialogDescription>{content}</DialogContent></Dialog>
-  </div>
+  if (!isMobile) return content
+  return (
+    <Dialog open={mobileOpen} onOpenChange={open => { if (!open) closeMobile() }}>
+      <DialogContent className="left-0 top-0 h-dvh w-56 max-w-[85vw] translate-x-0 translate-y-0 gap-0 border-[#1E2336] bg-[#0d0d14] p-0"
+        onCloseAutoFocus={event => {
+          event.preventDefault()
+          restoreMobileFocus()
+        }}>
+        <DialogTitle className="sr-only">导航</DialogTitle>
+        <DialogDescription className="sr-only">图库、生成、设置与分类</DialogDescription>
+        {content}
+      </DialogContent>
+    </Dialog>
+  )
 }
 
 function NavItem({

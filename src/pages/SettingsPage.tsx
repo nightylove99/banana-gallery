@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Settings } from 'lucide-react'
 import { toast } from 'sonner'
+import { SidebarTrigger } from '@/components/SidebarTrigger'
 import { Sidebar } from '@/components/Sidebar'
 import { ProviderCredentials } from '@/components/ProviderCredentials'
 import { PersonalPreferencesPanel } from '@/components/PersonalPreferencesPanel'
@@ -62,7 +63,8 @@ export default function SettingsPage() {
       <Sidebar currentPage="settings" accountSummary={account} />
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="shrink-0 border-b border-[#1E2336] px-6 py-3">
+        <header className="flex shrink-0 items-center gap-2 border-b border-[#1E2336] px-6 py-3">
+          <SidebarTrigger />
           <h1 className="flex items-center gap-1.5 text-sm font-medium text-zinc-400"><Settings size={14} />设置</h1>
         </header>
         <div className="flex-1 overflow-y-auto">
