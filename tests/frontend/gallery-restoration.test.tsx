@@ -135,7 +135,7 @@ it('returns keyboard focus and the previous offset to a virtualized card after c
   const card = await screen.findByRole('button', { name: '打开 image 120' })
   card.focus()
   await user.keyboard('{Enter}')
-  await screen.findByRole('button', { name: '关闭详情' })
+  await screen.findByRole('button', { name: '关闭大图' })
 
   act(() => { container.scrollTop = 0; fireEvent.scroll(container) })
   await waitFor(() => expect(view.container.querySelector('#asset-120')).toBeNull())

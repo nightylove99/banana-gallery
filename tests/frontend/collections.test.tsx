@@ -13,6 +13,8 @@ let images: GalleryImage[], groups: ResultGroup[]
 let copyResponse: Promise<Response> | undefined
 let movedToTrash: boolean
 let failTrash: boolean
+let imagePage: ((url: string) => Response | Promise<Response>) | undefined
+let favoriteGate: ((id: string) => Promise<void>) | undefined
 const group = (id: string, name: string, imageIds: string[]): ResultGroup => ({ id, name, imageIds, assetType: 'recipe', coverId: imageIds[0], version: 0, createdAt: '2026-09-12', updatedAt: '2026-09-12' })
 beforeEach(() => {
   const storage = new Map<string, string>()
@@ -20,6 +22,8 @@ beforeEach(() => {
   copyResponse = undefined
   movedToTrash = true
   failTrash = false
+  favoriteGate = undefined
+  imagePage = undefined
   images = ['地球互动', '居家日常', '地球配方'].map((title, i) => ({ id: String(i), filename: `${i}.png`, prompt: title, title, referenceImages: [], tags: [], favorited: i === 0, createdAt: '2026-09-12', assetType: i === 2 ? 'work' : 'recipe', width: 1, height: 1 }))
   groups = [group('earth', '地球系列', ['0', '2'])]
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
@@ -45,6 +49,17 @@ beforeEach(() => {
       images.push(restored)
       return Response.json(restored)
     }
+    if (url.startsWith('/api/images/') && init?.method === 'PATCH') {
+      const id = url.split('/').at(-1)
+      const patch = JSON.parse(String(init.body))
+      await favoriteGate?.(id!)
+      const current = images.find(image => image.id === id)!
+      if ((current.version || 0) !== patch.expectedVersion) return Response.json({}, { status: 409 })
+      const updated = { ...current, ...patch, version: (current.version || 0) + 1 }
+      images = images.map(image => image.id === id ? updated : image)
+      return Response.json(updated)
+    }
+    if (url.startsWith('/api/images?') && imagePage) return imagePage(url)
     if (url.startsWith('/api/images')) return Response.json(images)
     return Response.json({}, { status: 404 })
   }))
@@ -52,6 +67,16 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 function LocationProbe() { return <span data-testid="location">{useLocation().search}</span> }
 function mount(url = '/') { return render(<MemoryRouter initialEntries={[url]}><SessionProvider><RequireAuth><GalleryProvider><GalleryPage /></GalleryProvider></RequireAuth><Toaster /><LocationProbe /></SessionProvider></MemoryRouter>) }
+async function detailButton(title: string) {
+  const card = await screen.findByRole('button', { name: `打开 ${title}` })
+  return within(card.parentElement!).getByRole('button', { name: '查看详情' })
+}
+
+function favoriteRequests() {
+  return vi.mocked(fetch).mock.calls.filter(([url, init]) =>
+    String(url).startsWith('/api/images/') && init?.method === 'PATCH')
+}
+
 it('keeps collected and uncollected images visible in one gallery, with search and likes', async () => {
   mount('/?assetType=recipe'); const user = userEvent.setup()
   expect(await screen.findByRole('button', { name: '打开 地球互动' })).toBeTruthy()
@@ -142,7 +167,7 @@ it('renames a collection and changes its cover while preserving the old best res
 })
 it('adds from details without losing a title draft or navigating the underlying detail', async () => {
   mount('/?view=all'); const user = userEvent.setup()
-  await user.click(await screen.findByRole('button', { name: '打开 居家日常' }))
+  await user.click(await detailButton('居家日常'))
   await user.click(screen.getByRole('button', { name: /更多信息/ }))
   await user.type(screen.getByLabelText('标题'), ' 草稿')
   await user.click(screen.getByRole('button', { name: '加入收藏夹', exact: true }))
@@ -152,14 +177,15 @@ it('adds from details without losing a title draft or navigating the underlying 
   expect((screen.getByLabelText('标题') as HTMLInputElement).value).toBe('居家日常 草稿')
   await user.click(screen.getByRole('button', { name: '加入收藏夹', exact: true }))
   within(screen.getByRole('dialog', { name: '加入收藏夹' })).getByRole('button', { name: '取消' }).focus()
-  await user.keyboard('{ArrowLeft}')
+  await user.keyboard('{ArrowLeft}li')
+  expect(favoriteRequests()).toHaveLength(0)
   await user.click(within(screen.getByRole('dialog', { name: '加入收藏夹' })).getByRole('button', { name: '取消' }))
   expect(screen.queryByText('修改尚未保存')).toBeNull()
   expect((screen.getByLabelText('标题') as HTMLInputElement).value).toBe('居家日常 草稿')
 })
 it('shows external imports on focus while preserving the open detail draft', async () => {
   mount('/?view=all'); const user = userEvent.setup()
-  await user.click(await screen.findByRole('button', { name: '打开 居家日常' }))
+  await user.click(await detailButton('居家日常'))
   await user.click(screen.getByRole('button', { name: /更多信息/ }))
   await user.type(screen.getByLabelText('标题'), ' 草稿')
   images = [{ ...images[1], id: 'imported', filename: 'imported.png', title: '扩展新配方' }, ...images]
@@ -239,15 +265,16 @@ it('copies a gallery item only once while pending and opens the copy from the to
   copyResponse = promise
   mount('/?assetType=work&view=all')
   const user = userEvent.setup()
-  const card = await screen.findByRole('button', { name: '打开 地球配方' })
-  await user.click(card)
+  await user.click(await detailButton('地球配方'))
   const copy = await screen.findByRole<HTMLButtonElement>('button', { name: '复制为新条目' })
   await user.dblClick(copy)
   expect(copy.disabled).toBe(true)
   expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/images/2/copy')).toHaveLength(1)
   resolve(Response.json({ ...images[2], id: 'image-copy', title: '新条目', workCode: '#NEW', sourceAssetId: '2' }))
   fireEvent.click(await screen.findByRole('button', { name: '查看新条目' }))
-  expect(await screen.findByRole('dialog', { name: '新条目' })).toBeTruthy()
+  const copiedDetail = within(await screen.findByRole('dialog', { name: '新条目' }))
+  expect(copiedDetail.getByText('图片详情')).toBeTruthy()
+  expect(copiedDetail.queryByText('当前条目不在筛选范围')).toBeNull()
   expect(screen.getByRole('button', { name: '打开 新条目', hidden: true })).toBeTruthy()
 })
 
@@ -275,4 +302,127 @@ it('keeps only selected collection members when entering a collection', async ()
   expect(screen.getByText('已选 2 项')).toBeTruthy()
   expect(screen.getByRole<HTMLInputElement>('checkbox', { name: '选择 地球互动' }).checked).toBe(true)
   expect(screen.queryByRole('checkbox', { name: '选择 居家日常' })).toBeNull()
+})
+
+it('opens images first, navigates without wrapping, and opens details directly from the card', async () => {
+  mount('/?view=all')
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: '打开 地球互动' }))
+  const viewer = () => screen.getByRole('dialog')
+  expect(viewer().classList.contains('h-dvh')).toBe(true)
+  expect(viewer().classList.contains('max-w-none')).toBe(true)
+  expect(viewer().classList.contains('translate-x-[-50%]')).toBe(false)
+  expect(within(viewer()).queryByRole('heading', { name: '提示词' })).toBeNull()
+  expect(within(viewer()).queryByRole('button', { name: '移入回收站' })).toBeNull()
+  await user.click(within(viewer()).getByRole('img'))
+  await user.keyboard('{ArrowLeft}')
+  expect(within(viewer()).getByRole('status').textContent).toBe('1 / 3')
+  await user.keyboard('{ArrowRight}{ArrowRight}{ArrowRight}')
+  expect(within(viewer()).getByRole('status').textContent).toBe('3 / 3')
+  expect(within(viewer()).getByRole<HTMLButtonElement>('button', { name: '下一张' }).disabled).toBe(true)
+  await user.keyboard('{ArrowLeft}i')
+  expect(screen.getByRole('dialog', { name: '居家日常' })).toBe(viewer())
+  expect(within(viewer()).getByRole('heading', { name: '提示词' })).toBeTruthy()
+  await user.keyboard('{Escape}')
+  expect(within(viewer()).queryByRole('heading', { name: '提示词' })).toBeNull()
+  await user.keyboard('{Escape}')
+  expect(screen.queryByRole('dialog')).toBeNull()
+  await user.click(await detailButton('地球互动'))
+  expect(within(viewer()).getByText('图片详情')).toBeTruthy()
+  await user.click(within(viewer()).getByRole('button', { name: '关闭详情' }))
+  await user.click(await screen.findByRole('button', { name: '打开 地球互动' }))
+  expect(within(viewer()).queryByText('图片详情')).toBeNull()
+})
+
+it.each(['i', '{Escape}'])('guards unsaved details when collapsing with %s', async shortcut => {
+  mount('/?view=all')
+  const user = userEvent.setup()
+  await user.click(await detailButton('居家日常'))
+  await user.click(screen.getByRole('button', { name: /更多信息/ }))
+  await user.type(screen.getByLabelText('标题'), ' 草稿')
+  await user.click(screen.getByRole('heading', { name: '提示词' }))
+  await user.keyboard(shortcut)
+  const confirmation = screen.getByRole('dialog', { name: '修改尚未保存' })
+  await user.keyboard('il{ArrowRight}')
+  expect(favoriteRequests()).toHaveLength(0)
+  await user.click(within(confirmation).getByRole('button', { name: '放弃修改' }))
+  const image = screen.getByRole('dialog', { name: '居家日常' })
+  expect(within(image).queryByText('图片详情')).toBeNull()
+  await user.keyboard('i')
+  expect(within(image).getByText('图片详情')).toBeTruthy()
+})
+
+it('scopes L to the viewer, ignores repeat and modifiers, and allows concurrent writes to different images', async () => {
+  const first = Promise.withResolvers<void>()
+  favoriteGate = id => id === '0' ? first.promise : Promise.resolve()
+  mount('/?view=all')
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: '打开 地球互动' }))
+  fireEvent.keyDown(document.activeElement!, { key: 'l', repeat: true })
+  for (const modifier of ['ctrlKey', 'metaKey', 'altKey', 'shiftKey']) {
+    fireEvent.keyDown(document.activeElement!, { key: 'L', [modifier]: true })
+  }
+  expect(favoriteRequests()).toHaveLength(0)
+  await user.keyboard('Ll')
+  expect(favoriteRequests().map(([url]) => url)).toEqual(['/api/images/0'])
+  expect(screen.getByRole('dialog', { name: '地球互动' })).toBeTruthy()
+  await user.keyboard('{ArrowRight}l')
+  await within(screen.getByRole('dialog', { name: '居家日常' })).findByRole('button', { name: '取消喜欢' })
+  first.resolve()
+  await waitFor(() => expect(images[0].favorited).toBe(false))
+  expect(screen.getByRole('dialog', { name: '居家日常' })).toBeTruthy()
+  await user.keyboard('i')
+  await user.click(screen.getByRole('button', { name: /更多信息/ }))
+  await user.type(screen.getByLabelText('标题'), 'l')
+  await user.type(screen.getByLabelText('备注'), 'l')
+  await user.click(screen.getByRole('button', { name: '添加', exact: true }))
+  await user.type(screen.getByPlaceholderText('标签名'), 'l')
+  await user.click(screen.getByRole('button', { name: '编辑提示词' }))
+  await user.keyboard('l')
+  expect(document.activeElement?.tagName).toBe('TEXTAREA')
+  expect(favoriteRequests().map(([url]) => url)).toEqual(['/api/images/0', '/api/images/1'])
+})
+
+it('keeps a newly unliked favorite in the screening queue and restores the nearest visible card', async () => {
+  images = images.map(image => ({ ...image, favorited: true }))
+  mount('/?favorites=true')
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: '打开 地球互动' }))
+  await user.keyboard('l')
+  const first = screen.getByRole('dialog', { name: '地球互动' })
+  await within(first).findByRole('button', { name: '喜欢' })
+  expect(within(first).getByRole('status').textContent).toBe('1 / 3')
+  await user.keyboard('l')
+  await within(first).findByRole('button', { name: '取消喜欢' })
+  await user.keyboard('l')
+  await within(first).findByRole('button', { name: '喜欢' })
+  await user.keyboard('{ArrowRight}{ArrowLeft}')
+  expect(screen.getByRole('dialog', { name: '地球互动' })).toBeTruthy()
+  await user.keyboard('{Escape}')
+  await waitFor(() => expect(document.activeElement?.id).toBe('asset-1'))
+  expect(screen.queryByRole('button', { name: '打开 地球互动' })).toBeNull()
+})
+
+it('retains the current image across a restarted pagination snapshot and appends newly loaded images', async () => {
+  const restart = Promise.withResolvers<Response>()
+  const finish = Promise.withResolvers<Response>()
+  let firstPages = 0
+  imagePage = url => {
+    if (url.includes('cursor=old')) return restart.promise
+    if (url.includes('cursor=new')) return finish.promise
+    if (++firstPages === 1) return Response.json({ items: images.slice(0, 2), nextCursor: 'old', total: 3 })
+    return Response.json({ items: images.slice(0, 1), nextCursor: 'new', total: 3 })
+  }
+  mount('/?view=all')
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: '打开 居家日常' }))
+  const dialog = screen.getByRole('dialog', { name: '居家日常' })
+  expect(within(dialog).getByRole('status').textContent).toBe('2 / 2')
+  restart.resolve(Response.json({}, { status: 409 }))
+  await waitFor(() => expect(screen.queryByRole('button', { name: '打开 居家日常', hidden: true })).toBeNull())
+  expect(screen.getByRole('dialog', { name: '居家日常' })).toBe(dialog)
+  finish.resolve(Response.json({ items: images.slice(1), nextCursor: null, total: 3 }))
+  await waitFor(() => expect(within(dialog).getByRole('status').textContent).toBe('2 / 3'))
+  await user.keyboard('{ArrowRight}')
+  expect(screen.getByRole('dialog', { name: '地球配方' })).toBe(dialog)
 })

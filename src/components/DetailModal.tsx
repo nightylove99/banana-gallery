@@ -1,6 +1,6 @@
 import { CopyWorkCodeButton } from './CopyWorkCodeButton'
 import { createReferenceAsset } from '@/lib/reference-library'
-import { useEffect, useLayoutEffect, useState, useRef, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useState, useRef, type ReactNode, type KeyboardEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   Dialog,
@@ -35,7 +35,23 @@ type ZoomImage = {
 const MAX_PROMPT_LENGTH = 20_000
 const parameterChip = 'rounded-md border border-indigo-400/15 bg-indigo-400/10 px-2 py-1 font-medium text-indigo-100'
 
+export type ViewerMode = 'viewer' | 'detail'
+
+const shortcutHint = 'ml-1 text-[10px] text-zinc-400 [@media(hover:none)]:hidden'
+const viewerControl = 'flex h-11 min-w-11 items-center justify-center gap-1 rounded-lg border border-white/10 bg-black/70 px-2.5 text-sm text-zinc-100 shadow-sm hover:bg-zinc-800 focus-visible:outline-2 focus-visible:outline-indigo-400 disabled:opacity-30'
+
+function previewUrl(image: GalleryImage) {
+  if (!image.thumbnailVersion) return
+  return `${imageAssetUrl(image.filename)}?thumbnail=true&size=preview&v=${encodeURIComponent(image.thumbnailVersion)}`
+}
+
 interface DetailModalProps {
+  allowViewerMode?: boolean
+  mode?: ViewerMode
+  onModeChange?: (mode: ViewerMode) => void
+  adjacentImages?: GalleryImage[]
+  favoritePending?: boolean
+  shortcutsBlocked?: boolean
   readOnly?: boolean
   primaryActions?: ReactNode | ((guard: (action: () => void) => void, requestDeleteConfirmation: () => void) => ReactNode)
   requestDuration?: string
@@ -62,7 +78,8 @@ interface DetailModalProps {
 }
 
 export function DetailModal({
-  image, readOnly = false, primaryActions, requestDuration, generationContext, deleteConfirmation,
+  image, allowViewerMode = false, mode = 'detail', onModeChange, adjacentImages, favoritePending, shortcutsBlocked,
+  readOnly = false, primaryActions, requestDuration, generationContext, deleteConfirmation,
   onClose,
   onToggleFavorite, onAddToCollection,
   onUpdateTags,
@@ -73,6 +90,8 @@ export function DetailModal({
   onDelete, keepOpenAfterDelete, relatedImages = [], onOpenRelated,
 }: DetailModalProps) {
   const navigate = useNavigate()
+  const currentMode = allowViewerMode ? mode : 'detail'
+  const contentRef = useRef<HTMLDivElement>(null)
   const [promptExpanded, setPromptExpanded] = useState(true)
   const [copied, setCopied] = useState(false)
   const [zoomImage, setZoomImage] = useState<ZoomImage | null>(null)
@@ -129,19 +148,16 @@ export function DetailModal({
   useEffect(() => {
     setDraftTitle(persistedTitle); setDraftNotes(persistedNotes)
   }, [image?.id, persistedTitle, persistedNotes])
-  useEffect(() => {
-    if (!image || zoomImage || pendingAction) return
-    const handler = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null
-      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || target?.closest?.('input, textarea, select, [contenteditable="true"]')) return
-      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-        event.preventDefault()
-        if (!confirmDelete) navigateRef.current?.(event.key === 'ArrowLeft' ? 'previous' : 'next')
-      }
+  const previousImageId = useRef(image?.id)
+  useLayoutEffect(() => {
+    const wasOpen = !!previousImageId.current
+    previousImageId.current = image?.id
+    const content = contentRef.current
+    if (!wasOpen || !content || shortcutsBlocked || pendingAction) return
+    if (!content.contains(document.activeElement) || document.activeElement?.matches(':disabled')) {
+      content.focus({ preventScroll: true })
     }
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [image, zoomImage, pendingAction, confirmDelete])
+  }, [currentMode, image?.id, shortcutsBlocked, pendingAction, favoritePending])
 
   const pendingTag = image && addingTag && !image.tags.includes(newTag.trim()) ? newTag.trim() : ''
   const metadataDirty = !!image && (draftTitle.trim() !== persistedTitle || draftNotes.trim() !== persistedNotes)
@@ -200,9 +216,32 @@ export function DetailModal({
   navigateRef.current = direction => { const action = direction === 'previous' ? onPrevious : onNext; if (action) requestAction(action) }
 
   const imgSrc = imageAssetUrl(image.filename)
-  const detailSrc = image.thumbnailVersion && !isLocalOrLanOrigin()
-    ? `${imgSrc}?thumbnail=true&size=preview&v=${encodeURIComponent(image.thumbnailVersion)}`
-    : imgSrc
+  const detailSrc = (!isLocalOrLanOrigin() ? previewUrl(image) : undefined) ?? imgSrc
+  const setViewMode = (nextMode: ViewerMode) => {
+    if (nextMode === 'viewer') requestAction(() => onModeChange?.(nextMode))
+    else onModeChange?.(nextMode)
+  }
+  const toggleFavorite = () => {
+    if (!favoritePending) onToggleFavorite?.(image.id)
+  }
+  const handleShortcuts = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (pendingAction || zoomImage || confirmDelete || shortcutsBlocked || event.defaultPrevented
+      || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+      || !contentRef.current?.contains(document.activeElement)) return
+    const target = event.target as HTMLElement
+    if (!event.currentTarget.contains(target) || target.closest('input, textarea, select, [contenteditable="true"], [role="menu"], [role="menuitem"], [role="listbox"]')) return
+    const key = event.key.toLowerCase()
+    if (key === 'arrowleft' || key === 'arrowright') {
+      event.preventDefault()
+      navigateRef.current?.(key === 'arrowleft' ? 'previous' : 'next')
+    } else if (!event.repeat && key === 'l' && onToggleFavorite) {
+      event.preventDefault()
+      toggleFavorite()
+    } else if (!event.repeat && key === 'i' && allowViewerMode) {
+      event.preventDefault()
+      setViewMode(currentMode === 'viewer' ? 'detail' : 'viewer')
+    }
+  }
   const isLongPrompt = image.prompt.length > 200
   const zoomImageClass = getZoomImageClass(zoomImage)
   const openWorkZoom = (src: string, img?: HTMLImageElement | null) => {
@@ -359,42 +398,72 @@ export function DetailModal({
       </Dialog>}
       <Dialog open={!!image} onOpenChange={(open) => !open && requestClose()}>
         <DialogContent
+          ref={contentRef}
           hideClose
-          className={cn(
-            "max-w-[92vw] max-h-[96dvh] w-[1240px] p-0 bg-[#0d0d14] border-[#1E2336] gap-0",
-            !zoomImage && "overflow-hidden"
-          )}
+          className={currentMode === 'viewer'
+            ? 'inset-0 left-0 top-0 h-dvh w-screen max-h-none max-w-none translate-x-0 translate-y-0 gap-0 overflow-hidden rounded-none border-0 bg-[#08080c] p-0 sm:rounded-none data-[state=open]:animate-none data-[state=closed]:animate-none'
+            : cn('max-w-[92vw] max-h-[96dvh] w-[1240px] p-0 bg-[#0d0d14] border-[#1E2336] gap-0', !zoomImage && 'overflow-hidden')}
+          onOpenAutoFocus={allowViewerMode ? event => {
+            event.preventDefault()
+            contentRef.current?.focus({ preventScroll: true })
+          } : undefined}
+          onKeyDown={handleShortcuts}
           onPointerDownOutside={(event) => {
             if (zoomImage) event.preventDefault()
           }}
           onEscapeKeyDown={(event) => {
+            if (event.isComposing || pendingAction || shortcutsBlocked) {
+              event.preventDefault()
+              return
+            }
             if (zoomImage) {
               event.preventDefault()
               setZoomImage(null)
               return
             }
             const inTagInput = event.target === tagInputRef.current
-            if (!inTagInput && !editingPrompt) return
-            // Radix handles Escape on document capture, before the input's React handler.
-            event.preventDefault()
-            event.stopPropagation()
-            if (inTagInput && !event.isComposing) {
-              setAddingTag(false)
-              setNewTag('')
+            if (inTagInput || editingPrompt) {
+              // Radix handles Escape on document capture, before the input's React handler.
+              event.preventDefault()
+              event.stopPropagation()
+              if (inTagInput) {
+                setAddingTag(false)
+                setNewTag('')
+              }
+              return
+            }
+            if (confirmDelete) {
+              event.preventDefault()
+              setDeleteTargetId(null)
+            } else if (allowViewerMode && currentMode === 'detail') {
+              event.preventDefault()
+              setViewMode('viewer')
             }
           }}
         >
           <DialogTitle className="sr-only">{assetTitle(image) || image.prompt.slice(0, 50)}</DialogTitle>
           <DialogDescription className="sr-only">
-            查看图片详情、提示词、参考图和相关操作。
+            {currentMode === 'viewer' ? '浏览图片。' : '查看图片详情、提示词、参考图和相关操作。'}
           </DialogDescription>
 
-          <div className="grid h-[86dvh] min-h-0 grid-rows-[auto_minmax(0,1fr)] md:h-[85vh] md:grid-cols-[minmax(0,1fr)_420px]">
+          {currentMode === 'viewer' ? <ViewerStage
+            image={image} imgSrc={imgSrc} detailSrc={detailSrc} adjacentImages={adjacentImages}
+            positionLabel={positionLabel} favoritePending={favoritePending}
+            onToggleFavorite={onToggleFavorite ? toggleFavorite : undefined}
+            onShowDetail={() => setViewMode('detail')} onClose={requestClose}
+            onFocusStage={() => contentRef.current?.focus({ preventScroll: true })}
+            onPrevious={onPrevious ? () => navigateRef.current?.('previous') : undefined}
+            onNext={onNext ? () => navigateRef.current?.('next') : undefined}
+          /> : <div className="grid h-[86dvh] min-h-0 grid-rows-[auto_minmax(0,1fr)] md:h-[85vh] md:grid-cols-[minmax(0,1fr)_420px]">
             <header className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-[#1E2336] px-3 py-2 md:col-start-2 md:row-start-1">
               <div className="flex min-w-0 flex-wrap items-center gap-x-2">
                 <span className="whitespace-nowrap text-sm font-medium text-zinc-200">{readOnly ? '本次生成快照' : '图片详情'}</span>
                 {image.workCode && <CopyWorkCodeButton code={image.workCode} className="min-h-8 px-1 text-[11px] text-zinc-400 hover:bg-white/5 hover:text-zinc-200" />}
               </div>
+              {allowViewerMode && <button type="button" className={secondaryAction} onClick={() => setViewMode('viewer')}>
+                <span className="md:hidden">返回大图</span><span className="hidden md:inline">收起详情</span>
+                <kbd aria-hidden="true" className={shortcutHint}>I</kbd>
+              </button>}
               <button aria-label="关闭详情" onClick={requestClose} className={cn(iconAction, 'ml-auto h-8 w-8 hover:text-white md:order-last')}><X size={16} /></button>
               <div className="flex shrink-0 flex-wrap gap-1 md:hidden">
                 <button className="rounded bg-zinc-800 px-2 py-1.5 text-xs text-zinc-200" aria-pressed={mobileView === 'image'} onClick={() => setMobileView('image')}>图片</button>
@@ -436,7 +505,7 @@ export function DetailModal({
                     })} className={alternateDetailAction}>
                       <Sparkles size={14} className="shrink-0" />转入生成
                     </button>
-                    {onToggleFavorite && <button aria-label={favoriteLabel} title={favoriteLabel} aria-pressed={image.favorited} onClick={() => onToggleFavorite(image.id)} className={cn(iconAction, 'hover:text-rose-400')}>
+                    {onToggleFavorite && <button aria-label={favoriteLabel} title={favoriteLabel} aria-pressed={!!image.favorited} disabled={favoritePending} onClick={toggleFavorite} className={cn(iconAction, 'hover:text-rose-400')}>
                       <Heart size={16} className={image.favorited ? 'fill-rose-400 text-rose-400' : ''} />
                     </button>}
                     {onDelete && <button aria-label="移入回收站" title="移入回收站" onClick={requestDeleteConfirmation} className={cn(iconAction, 'hover:bg-red-950/40 hover:text-red-400')}><Trash2 size={16} /></button>}
@@ -680,7 +749,7 @@ export function DetailModal({
                 </div>
               </section>}
             </div>
-          </div>
+          </div>}
           {/* 图片放大层：必须在 DialogContent 内部渲染，才处于 Radix 的模态作用域内，
               否则会被 Radix 的 hideOthers (aria-hidden/inert) 标记为不可交互。
               利用 top-1/2 left-1/2 + -translate 技巧突破父元素 transform，覆盖整个视口。 */}
@@ -715,6 +784,88 @@ export function DetailModal({
       </Dialog>
     </>
   )
+}
+
+function ViewerStage({
+  image, imgSrc, detailSrc, adjacentImages, positionLabel, favoritePending,
+  onToggleFavorite, onShowDetail, onClose, onFocusStage, onPrevious, onNext,
+}: {
+  image: GalleryImage
+  imgSrc: string
+  detailSrc: string
+  adjacentImages?: GalleryImage[]
+  positionLabel?: string
+  favoritePending?: boolean
+  onToggleFavorite?: () => void
+  onShowDetail: () => void
+  onClose: () => void
+  onFocusStage: () => void
+  onPrevious?: () => void
+  onNext?: () => void
+}) {
+  const [original, setOriginal] = useState({ id: image.id, shown: false })
+  if (original.id !== image.id) setOriginal({ id: image.id, shown: false })
+  const showOriginal = original.id === image.id && original.shown
+  const touchStart = useRef<{ id: number; x: number; y: number } | null>(null)
+  const hasPreview = detailSrc !== imgSrc
+  const firstPreview = adjacentImages?.[0] && previewUrl(adjacentImages[0])
+  const secondPreview = adjacentImages?.[1] && previewUrl(adjacentImages[1])
+  useEffect(() => {
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+    if (!hasPreview || connection?.saveData) return
+    const controller = new AbortController()
+    for (const url of new Set([firstPreview, secondPreview])) {
+      if (!url) continue
+      void fetch(url, { signal: controller.signal, priority: 'low' })
+        .then(response => response.blob()).catch(() => {})
+    }
+    return () => controller.abort()
+  }, [image.id, hasPreview, firstPreview, secondPreview])
+
+  const src = showOriginal ? imgSrc : detailSrc
+  const favoriteLabel = image.favorited ? '取消喜欢' : '喜欢'
+  return <div className="relative min-h-0 min-w-0">
+    <div className="absolute inset-0 flex touch-pan-y touch-pinch-zoom items-center justify-center"
+      onClick={onFocusStage}
+      onTouchStart={event => {
+        const touch = event.touches[0]
+        touchStart.current = event.touches.length === 1 && touch.clientX >= 24 && touch.clientX <= window.innerWidth - 24
+          ? { id: touch.identifier, x: touch.clientX, y: touch.clientY } : null
+      }}
+      onTouchCancel={() => { touchStart.current = null }}
+      onTouchEnd={event => {
+        const start = touchStart.current
+        touchStart.current = null
+        if (!start || event.touches.length || event.changedTouches.length !== 1) return
+        const touch = event.changedTouches[0]
+        if (touch.identifier !== start.id) return
+        const dx = touch.clientX - start.x
+        const dy = touch.clientY - start.y
+        if (Math.abs(dx) < 50 || Math.abs(dx) <= Math.abs(dy) * 1.5) return
+        if (dx < 0) onNext?.()
+        else onPrevious?.()
+      }}>
+      <DetailMainImage key={`${image.id}:${src}`} src={src} image={image} />
+    </div>
+    <header className="pointer-events-none absolute inset-x-0 top-0 flex items-center gap-2 px-3 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
+      <span role="status" aria-live="polite" className="mr-auto rounded-lg bg-black/70 px-2.5 py-1.5 text-xs tabular-nums text-zinc-200">{positionLabel}</span>
+      {onToggleFavorite && <button type="button" aria-label={favoriteLabel} title={`${favoriteLabel}（L）`}
+        aria-pressed={!!image.favorited} disabled={favoritePending} onClick={onToggleFavorite}
+        className={cn(viewerControl, 'pointer-events-auto')}>
+        <Heart size={18} className={image.favorited ? 'fill-rose-400 text-rose-400' : undefined} /><kbd aria-hidden="true" className={shortcutHint}>L</kbd>
+      </button>}
+      <button type="button" onClick={onShowDetail} className={cn(viewerControl, 'pointer-events-auto')}>详情<kbd aria-hidden="true" className={shortcutHint}>I</kbd></button>
+      <button type="button" aria-label="关闭大图" title="关闭大图（Esc）" onClick={onClose} className={cn(viewerControl, 'pointer-events-auto')}><X size={20} /></button>
+    </header>
+    <button type="button" aria-label="上一张" title="上一张（←）" disabled={!onPrevious} onClick={onPrevious}
+      className={cn(viewerControl, 'absolute left-3 top-1/2 -translate-y-1/2')}><ChevronLeft size={22} /></button>
+    <button type="button" aria-label="下一张" title="下一张（→）" disabled={!onNext} onClick={onNext}
+      className={cn(viewerControl, 'absolute right-3 top-1/2 -translate-y-1/2')}><ChevronRight size={22} /></button>
+    {hasPreview && !showOriginal && <button type="button" onClick={() => { onFocusStage(); setOriginal({ id: image.id, shown: true }) }}
+      className={cn(viewerControl, 'absolute bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-3')}>
+      <Maximize size={14} />查看原图
+    </button>}
+  </div>
 }
 
 function DetailMainImage({ src, image }: { src: string; image: GalleryImage }) {

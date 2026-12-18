@@ -1,6 +1,6 @@
 import { CopyWorkCodeButton } from './CopyWorkCodeButton'
 import { memo, useState } from 'react'
-import { Check, Ellipsis, FolderPlus, Heart, Trash2, Wand } from 'lucide-react'
+import { Check, Ellipsis, FolderPlus, Heart, Info, Trash2, Wand } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { generateFromAssetHref } from '@/lib/generate-state'
 import { cn } from '@/lib/utils'
@@ -18,6 +18,7 @@ interface ImageCardProps {
   fit?: 'cover' | 'contain'
   image: GalleryImage
   onOpen: (image: GalleryImage) => void
+  onOpenDetail?: (image: GalleryImage) => void
   onToggleFavorite: (id: string) => void
   loading?: 'eager' | 'lazy'
   fetchPriority?: 'high' | 'low' | 'auto'
@@ -29,7 +30,7 @@ interface ImageCardProps {
 }
 
 export const ImageCard = memo(function ImageCard({
-  image, onOpen, onToggleFavorite, fit = 'cover', selected, onSelect, onAddToCollection,
+  image, onOpen, onOpenDetail, onToggleFavorite, fit = 'cover', selected, onSelect, onAddToCollection,
   onDelete, deleting, compact, loading = 'lazy',
   fetchPriority = 'auto', initiallyLoaded = false, onImageLoad, prepare = true,
 }: ImageCardProps) {
@@ -123,6 +124,12 @@ export const ImageCard = memo(function ImageCard({
             className={actionStyle} onClick={() => onToggleFavorite(image.id)}>
             <Heart size={15} className={cn(image.favorited && 'fill-rose-400 text-rose-400')} />
           </button>
+          {onOpenDetail && <button type="button" aria-label="查看详情" title="查看详情"
+            className={actionStyle} onClick={event => {
+              event.stopPropagation()
+              setDockOpen(false)
+              onOpenDetail(image)
+            }}><Info size={15} /></button>}
           {onAddToCollection && <button type="button" aria-label="加入收藏夹" title="加入收藏夹"
             className={actionStyle} onClick={() => onAddToCollection(image)}><FolderPlus size={15} /></button>}
           {image.workCode && <CopyWorkCodeButton code={image.workCode} iconOnly className={actionStyle} />}

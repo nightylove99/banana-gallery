@@ -1272,7 +1272,10 @@ test('生成记录首击直接看原图并按作品顺序翻页', async t => {
   assert.equal(page.queryByRole('dialog', { name: '大图预览' }), null)
   const detail = page.getByRole('dialog', { name: '作品提示词 2' })
   assert.equal(within(detail).getByRole('button', { name: '喜欢', exact: true }).getAttribute('aria-pressed'), 'false')
-  await page.user.click(page.getByRole('button', { name: '关闭详情' }))
+  await page.user.keyboard('i')
+  assert.ok(within(detail).getByText('本次生成快照'))
+  await page.user.keyboard('{Escape}')
+  assert.equal(page.queryByRole('dialog', { name: '作品提示词 2' }), null)
 
   const thirtieth = page.getByRole('button', { name: '打开作品 #WORK30' })
   scroll.scrollTop = 600

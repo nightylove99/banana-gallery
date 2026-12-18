@@ -11,6 +11,7 @@ export interface GalleryGridHandle { getAnchor: () => GalleryAnchor | null; rest
 interface GalleryGridProps {
   images: GalleryImage[]; loading: boolean; emptyTitle: string; emptyDescription: string
   onOpen: (image: GalleryImage) => void; onToggleFavorite: (id: string) => void
+  onOpenDetail?: (image: GalleryImage) => void
   selected?: Map<string, number>; onSelect?: (image: GalleryImage) => void
   density?: GridDensity; fit?: 'cover' | 'contain'
   collections?: CollectionPreview[]; onOpenCollection?: (id: string) => void
@@ -52,7 +53,7 @@ function thumbnailKey(image: GalleryImage) {
   return `${image.filename}:${image.thumbnailVersion || ''}`
 }
 
-export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(function GalleryGrid({ images, loading, emptyTitle, emptyDescription, onOpen, onToggleFavorite, density = 'standard', fit = 'cover', selected, onSelect, collections = EMPTY_COLLECTIONS, onOpenCollection, onAddToCollection, onDelete, pendingActions }, ref) {
+export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(function GalleryGrid({ images, loading, emptyTitle, emptyDescription, onOpen, onOpenDetail, onToggleFavorite, density = 'standard', fit = 'cover', selected, onSelect, collections = EMPTY_COLLECTIONS, onOpenCollection, onAddToCollection, onDelete, pendingActions }, ref) {
   const root = useRef<HTMLDivElement>(null)
   const [loadedThumbnails] = useState(() => new Set<string>())
   const position = useRef({ top: 0, direction: 'down' as 'up' | 'down', scrolling: false })
@@ -176,7 +177,7 @@ export const GalleryGrid = forwardRef<GalleryGridHandle, GalleryGridProps>(funct
         return <ImageCard
           key={`${image.id}:${key}`} image={image} fit={fit} loading="eager" fetchPriority={fetchPriority} prepare={prepare}
           initiallyLoaded={loadedThumbnails.has(key)} onImageLoad={onImageLoad} selected={selected?.has(image.id)}
-          onSelect={onSelect} onOpen={onOpen} onToggleFavorite={onToggleFavorite} onAddToCollection={onAddToCollection}
+          onSelect={onSelect} onOpen={onOpen} onOpenDetail={onOpenDetail} onToggleFavorite={onToggleFavorite} onAddToCollection={onAddToCollection}
           compact={density === 'compact'} onDelete={onDelete}
           deleting={pendingActions?.has(`delete:${image.id}`)}
         />

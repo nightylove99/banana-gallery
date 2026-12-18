@@ -3,14 +3,14 @@ import { CollectionDialog, CollectionManager } from '@/components/CollectionDial
 import { fetchPreferences, preferenceRequest } from '@/lib/preferences'
 import { OrganizationBar } from '@/components/OrganizationBar'
 import type { ResultGroup } from '@/types'
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { CheckSquare, ChevronDown, FolderCog, Heart, History, RefreshCw, Search, ImagePlus } from 'lucide-react'
 import { ActionMenu } from '@/components/ui/action-menu'
 import { Sidebar } from '@/components/Sidebar'
 import { GalleryGrid, type CollectionPreview, type GalleryGridHandle, type GridDensity } from '@/components/GalleryGrid'
 import { GallerySearch } from '@/components/GallerySearch'
-import { DetailModal } from '@/components/DetailModal'
+import { DetailModal, type ViewerMode } from '@/components/DetailModal'
 import { UploadModal } from '@/components/UploadModal'
 import { useGallery } from '@/hooks/useGallery'
 import { useSession } from '@/auth/useSession'
@@ -20,6 +20,15 @@ import { toast } from 'sonner'
 import { copyGalleryImage, fetchImage, restoreImage } from '@/api'
 function readPreference<T>(key: string, fallback: T): T { try { const raw = window.localStorage.getItem(key); return raw ? JSON.parse(raw) : fallback } catch { return fallback } }
 function writePreference(key: string, value: unknown) { try { window.localStorage.setItem(key, JSON.stringify(value)) } catch { /* Preference failure does not block gallery use. */ } }
+type ViewerSession = {
+  activeImageId: string
+  lastActiveImage: GalleryImage
+  activeWasLoaded: boolean
+  mode: ViewerMode
+  queueIds: string[]
+  loadingMore: boolean
+}
+
 export default function GalleryPage() {
   const location = useLocation()
   const navigate = useNavigate()
@@ -124,7 +133,36 @@ export default function GalleryPage() {
   }
   const pendingActionsRef = useRef(new Set<string>())
   const [pendingActions, setPendingActions] = useState<ReadonlySet<string>>(new Set())
-  const [selectedImage, setSelectedImage] = useState<GalleryImage | null>(null)
+  const [viewer, setViewer] = useState<ViewerSession | null>(null)
+  const liveImages = useMemo(() => new Map(gallery.allImages.map(image => [image.id, image])), [gallery.allImages])
+  const activeImage = viewer ? liveImages.get(viewer.activeImageId)
+    ?? (gallery.loadingMore || !viewer.activeWasLoaded ? viewer.lastActiveImage : null) : null
+  const selectedImage = activeImage && !activeImage.deletedAt && !activeImage.purgePending ? activeImage : null
+  const [favoritePending, setFavoritePending] = useState<ReadonlySet<string>>(new Set())
+  const favoriteWrites = useRef(new Set<string>())
+
+  useEffect(() => {
+    setViewer(session => {
+      if (!session) return session
+      const liveImage = liveImages.get(session.activeImageId)
+      const lastActiveImage = liveImage ?? session.lastActiveImage
+      const activeWasLoaded = session.activeWasLoaded || !!liveImage
+      const queueIds = session.queueIds.filter(id => {
+        const image = liveImages.get(id)
+        return image ? !image.deletedAt && !image.purgePending : gallery.loadingMore
+      })
+      // Visibility is not the lifetime of a queued item: unliking in the
+      // favorites filter must leave it available for undo and navigation.
+      if (gallery.loadingMore || session.loadingMore) {
+        const queued = new Set(queueIds)
+        for (const id of visibleIds) if (!queued.has(id)) queueIds.push(id)
+      }
+      if (lastActiveImage === session.lastActiveImage && activeWasLoaded === session.activeWasLoaded
+        && gallery.loadingMore === session.loadingMore
+        && queueIds.length === session.queueIds.length && queueIds.every((id, i) => id === session.queueIds[i])) return session
+      return { ...session, lastActiveImage, activeWasLoaded, queueIds, loadingMore: gallery.loadingMore }
+    })
+  }, [liveImages, visibleIds, gallery.loadingMore])
   const [uploadOpen, setUploadOpen] = useState(false)
   const [recentIds, setRecentIds] = useState<string[]>(() => storageKey ? readPreference(storageKey + ':recent', []) : [])
   const scrollContainer = useRef<HTMLDivElement>(null)
@@ -177,18 +215,43 @@ export default function GalleryPage() {
       return ids
     })
   }
-  const openImage = (image: GalleryImage) => {
+  const openImage = (image: GalleryImage, mode: ViewerMode = 'viewer') => {
     const card = document.getElementById(`asset-${image.id}`)
     const container = scrollContainer.current
     const offset = card && container ? card.getBoundingClientRect().top - container.getBoundingClientRect().top : 0
     detailOffset.current = offset >= 0 && offset < (container?.clientHeight || 0) ? offset : 0
     capturePosition()
-    remember(image); setSelectedImage(image)
+    remember(image)
+    setViewer({
+      activeImageId: image.id, lastActiveImage: image, activeWasLoaded: liveImages.has(image.id),
+      mode, queueIds: [...visibleIds], loadingMore: gallery.loadingMore,
+    })
+  }
+  const openCopiedImage = useRef<(image: GalleryImage) => void>(() => {})
+  useLayoutEffect(() => { openCopiedImage.current = image => openImage(image, 'detail') })
+  const switchImage = (image: GalleryImage) => {
+    if (image.deletedAt || image.purgePending) return
+    remember(image)
+    setViewer(session => session && {
+      ...session, activeImageId: image.id, lastActiveImage: image, activeWasLoaded: liveImages.has(image.id),
+    })
+  }
+  const setViewerMode = (mode: ViewerMode) => {
+    setViewer(session => session && { ...session, mode })
+  }
+  const toggleFavorite = async (id: string) => {
+    const pending = favoriteWrites.current
+    if (pending.has(id)) return
+    pending.add(id)
+    setFavoritePending(new Set(pending))
+    try { await gallery.toggleFavorite(id) }
+    catch (error) { toast.error(error instanceof Error ? error.message : '喜欢操作失败') }
+    finally { pending.delete(id); setFavoritePending(new Set(pending)) }
   }
   const findRouteImage = useEffectEvent((id: string) => gallery.allImages.find(image => image.id === id))
   const openRouteImage = useEffectEvent((image: GalleryImage, fetched: boolean) => {
     if (fetched) gallery.addImage(image)
-    openImage(image)
+    openImage(image, 'detail')
   })
   useEffect(() => {
     const id = routeState?.openImageId
@@ -212,9 +275,21 @@ export default function GalleryPage() {
     return () => { active = false }
   }, [location, routeState, navigate])
   const closeImage = () => {
-    const id = selectedImage?.id; setSelectedImage(null)
+    let targetId = viewer?.activeImageId
+    if (viewer && targetId && !visibleIds.has(targetId)) {
+      const index = viewer.queueIds.indexOf(targetId)
+      targetId = undefined
+      for (let distance = 1; index >= 0 && distance < viewer.queueIds.length && !targetId; distance++) {
+        const previous = viewer.queueIds[index - distance]
+        const next = viewer.queueIds[index + distance]
+        if (visibleIds.has(previous)) targetId = previous
+        else if (visibleIds.has(next)) targetId = next
+      }
+    }
+    const offset = detailOffset.current
+    setViewer(null)
     setTimeout(() => {
-      if (id) gridRef.current?.scrollToImage(id, detailOffset.current, true)
+      if (targetId) gridRef.current?.scrollToImage(targetId, offset, true)
     }, 0)
   }
   const runCardAction = async (key: string, action: () => Promise<void>, failure: string) => {
@@ -229,19 +304,26 @@ export default function GalleryPage() {
   const copyImage = (id: string) => runCardAction(`copy:${id}`, async () => {
     const copy = await copyGalleryImage(id)
     gallery.addImage(copy)
-    toast.success('已复制为新条目', { action: { label: '查看新条目', onClick: () => openImage(copy) } })
+    toast.success('已复制为新条目', { action: { label: '查看新条目', onClick: () => openCopiedImage.current(copy) } })
   }, '复制失败，请重试')
   const removeWithUndo = async (id: string) => {
     const { moved, version } = await gallery.removeImage(id)
-    if (!moved) return
+    if (!moved) return false
     toast.success('已移入回收站', { action: { label: '撤销', onClick: () => {
       void restoreImage(id, version).then(gallery.addImage)
         .catch(error => toast.error(error instanceof Error ? error.message : '恢复失败'))
         .finally(() => { void gallery.refreshTrashCount() })
     } } })
+    return true
   }
-  const deleteCard = (id: string) => runCardAction(`delete:${id}`, () => removeWithUndo(id), '移入回收站失败，请重试')
-  const selectedIndex = visibleImages.findIndex(image => image.id === selectedImage?.id)
+  const deleteCard = (id: string) => runCardAction(`delete:${id}`, async () => { await removeWithUndo(id) }, '移入回收站失败，请重试')
+  const queueIds = viewer?.queueIds ?? []
+  const selectedIndex = viewer ? queueIds.indexOf(viewer.activeImageId) : -1
+  const previousImage = selectedIndex > 0 ? liveImages.get(queueIds[selectedIndex - 1]) : undefined
+  const nextImage = selectedIndex >= 0 ? liveImages.get(queueIds[selectedIndex + 1]) : undefined
+  const adjacentImages = selectedIndex >= 0
+    ? queueIds.slice(selectedIndex + 1, selectedIndex + 3).flatMap(id => liveImages.get(id) ?? [])
+    : []
   const title = sidebarTag ? `# ${sidebarTag}` : gallery.filter === 'favorites' ? '喜欢的图片' : '全部图片'
   const selectionMode = selecting || selected.size > 0
   const singleSelected = selected.size === 1 ? visibleImages.find(image => selected.has(image.id)) : null
@@ -332,7 +414,7 @@ export default function GalleryPage() {
           query={viewQuery} onChange={updateSearch} onClear={() => updateSearch({ groupId: gallery.query.groupId, view: gallery.query.view })} />
       </div>
       <OrganizationBar key={JSON.stringify([gallery.query.groupId, gallery.query.view, gallery.filter])} hideSelectionBar onAddToCollection={addToCollection}
-        onToggleFavorite={async id => { try { await gallery.toggleFavorite(id) } catch (error) { toast.error(error instanceof Error ? error.message : '喜欢操作失败') } }}
+        onToggleFavorite={toggleFavorite}
         onDelete={deleteCard}
         images={visibleImages} loadingMore={gallery.loading || gallery.loadingMore || groupsLoading}
         selected={selected} onSelected={setSelected} selecting={selecting} onSelecting={value => {
@@ -342,21 +424,33 @@ export default function GalleryPage() {
         groupId={gallery.query.groupId || ''} reloadGroups={reloadGroups} />
       <div ref={scrollContainer} className={`flex-1 overflow-y-auto ${selecting || selected.size > 0 ? 'pb-[calc(5.25rem+max(0.75rem,env(safe-area-inset-bottom)))] sm:pb-[calc(3.25rem+max(0.75rem,env(safe-area-inset-bottom)))]' : ''}`} onScroll={() => { if (!selectedImage) capturePosition() }}>
         {gallery.query.groupId && !activeGroup && !groupsLoading && !groupsError && <button onClick={() => openFilter('all')} className="m-5 rounded-lg border border-zinc-700 px-3 py-2 text-sm text-zinc-200">返回全部图片</button>}
-        <GalleryGrid collections={collections} onOpenCollection={openCollection} onDelete={deleteCard} pendingActions={pendingActions} onAddToCollection={image => addToCollection([image.id])} selected={selected} onSelect={selecting ? image=>setSelected(previous=>{const next=new Map(previous);if(next.has(image.id))next.delete(image.id);else next.set(image.id,image.version||0);return next}) : undefined} ref={gridRef} density={density} fit={fit} images={visibleImages} loading={gallery.loading || groupsLoading} emptyTitle={gallery.query.groupId && !activeGroup && !groupsLoading ? '收藏夹不存在或已被删除' : activeGroup && !hasImageFilters ? '这个收藏夹还没有图片' : gallery.allImages.length ? '没有匹配的条目' : '还没有图片'} emptyDescription={gallery.query.groupId && !hasImageFilters ? '可以从全部图片中选择要加入的条目。' : gallery.allImages.length ? '试试减少关键词或清除筛选条件。' : '上传图片，或去生成页创建图片。'} onOpen={openImage} onToggleFavorite={async id => { try { await gallery.toggleFavorite(id) } catch (error) { toast.error(error instanceof Error ? error.message : '喜欢操作失败') } }} />
+        <GalleryGrid collections={collections} onOpenCollection={openCollection} onDelete={deleteCard} pendingActions={pendingActions} onAddToCollection={image => addToCollection([image.id])} selected={selected} onSelect={selecting ? image=>setSelected(previous=>{const next=new Map(previous);if(next.has(image.id))next.delete(image.id);else next.set(image.id,image.version||0);return next}) : undefined} ref={gridRef} density={density} fit={fit} images={visibleImages} loading={gallery.loading || groupsLoading} emptyTitle={gallery.query.groupId && !activeGroup && !groupsLoading ? '收藏夹不存在或已被删除' : activeGroup && !hasImageFilters ? '这个收藏夹还没有图片' : gallery.allImages.length ? '没有匹配的条目' : '还没有图片'} emptyDescription={gallery.query.groupId && !hasImageFilters ? '可以从全部图片中选择要加入的条目。' : gallery.allImages.length ? '试试减少关键词或清除筛选条件。' : '上传图片，或去生成页创建图片。'} onOpen={openImage} onOpenDetail={image => openImage(image, 'detail')} onToggleFavorite={toggleFavorite} />
       </div>
     </main>
-    <DetailModal onAddToCollection={image => addToCollection([image.id])} relatedImages={selectedImage ? gallery.allImages.filter(image=>image.id===selectedImage.sourceAssetId||image.sourceAssetId===selectedImage.id) : []} onOpenRelated={openImage} image={selectedImage} onClose={closeImage} keepOpenAfterDelete
-      onPrevious={selectedIndex > 0 ? () => openImage(visibleImages[selectedIndex - 1]) : undefined}
-      onNext={selectedIndex >= 0 && selectedIndex < visibleImages.length - 1 ? () => openImage(visibleImages[selectedIndex + 1]) : undefined}
-      positionLabel={selectedIndex >= 0 ? `${selectedIndex + 1} / ${visibleImages.length}` : '当前条目不在筛选范围'}
-      onReload={async () => { if (!selectedImage) return; try { const updated = await fetchImage(selectedImage.id); gallery.replaceImage(updated); setSelectedImage(updated) } catch (error) { toast.error(error instanceof Error ? error.message : '读取失败') } }}
-      onToggleFavorite={async id => { try { const updated = await gallery.toggleFavorite(id); if (updated) setSelectedImage(previous => previous?.id === id ? updated : previous) } catch (error) { toast.error(error instanceof Error ? error.message : '喜欢操作失败') } }}
-      onUpdateMetadata={async (id, updates, version) => { const updated = await gallery.updateImage(id, updates, version); setSelectedImage(previous => previous?.id === id ? updated : previous); return updated }}
-      onUpdateTags={async (id, tags, version) => { const updated = await gallery.updateImage(id, { tags }, version); setSelectedImage(previous => previous?.id === id ? updated : previous); return updated }}
-      onUpdatePrompt={async (id, prompt, version) => { const updated = await gallery.updateImage(id, { prompt }, version); setSelectedImage(previous => previous?.id === id ? updated : previous); return updated }}
-      onReferencesUpdated={updated => { gallery.replaceImage(updated); setSelectedImage(previous => previous?.id === updated.id ? updated : previous) }}
+    <DetailModal image={selectedImage} onClose={closeImage} keepOpenAfterDelete
+      allowViewerMode mode={viewer?.mode} onModeChange={setViewerMode} adjacentImages={adjacentImages}
+      favoritePending={!!selectedImage && favoritePending.has(selectedImage.id)}
+      shortcutsBlocked={collectionImages !== null}
+      onAddToCollection={image => addToCollection([image.id])}
+      relatedImages={selectedImage ? gallery.allImages.filter(image => !image.deletedAt && !image.purgePending
+        && (image.id === selectedImage.sourceAssetId || image.sourceAssetId === selectedImage.id)) : []}
+      onOpenRelated={switchImage}
+      onPrevious={previousImage ? () => switchImage(previousImage) : undefined}
+      onNext={nextImage ? () => switchImage(nextImage) : undefined}
+      positionLabel={selectedIndex >= 0 ? `${selectedIndex + 1} / ${queueIds.length}` : '当前条目不在筛选范围'}
+      onReload={async () => { if (!selectedImage) return; try { gallery.replaceImage(await fetchImage(selectedImage.id)) } catch (error) { toast.error(error instanceof Error ? error.message : '读取失败') } }}
+      onToggleFavorite={toggleFavorite}
+      onUpdateMetadata={gallery.updateImage}
+      onUpdateTags={(id, tags, version) => gallery.updateImage(id, { tags }, version)}
+      onUpdatePrompt={(id, prompt, version) => gallery.updateImage(id, { prompt }, version)}
+      onReferencesUpdated={gallery.replaceImage}
       onCopyImage={copyImage} copying={!!selectedImage && pendingActions.has(`copy:${selectedImage.id}`)}
-      onDelete={async id => { const next = visibleImages[selectedIndex + 1] || visibleImages[selectedIndex - 1] || null; await removeWithUndo(id); if (next) openImage(next); else setSelectedImage(null) }} />
+      onDelete={async id => {
+        if (!await removeWithUndo(id)) return
+        const neighbor = nextImage ?? previousImage
+        if (neighbor) switchImage(neighbor)
+        else closeImage()
+      }} />
     {collectionImages !== null && <CollectionDialog imageIds={collectionImages} groups={groups} onSaved={saveCollection} onRefresh={reloadGroups} onClose={() => setCollectionImages(null)}
       returnFocus={collectionReturnFocus.current ? () => {
         if (selectModeRef.current) selectModeRef.current.focus({ preventScroll: true })

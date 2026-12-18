@@ -34,6 +34,10 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 function LocationProbe() { const location = useLocation(); return <span data-testid="location">{location.search}</span> }
 function mount() { return render(<MemoryRouter><SessionProvider><RequireAuth><GalleryPage /></RequireAuth><LocationProbe /></SessionProvider></MemoryRouter>) }
+async function openSeasideDetail(user: ReturnType<typeof userEvent.setup>) {
+  const card = await screen.findByRole('button', { name: '打开 海边' })
+  await user.click(within(card.parentElement!).getByRole('button', { name: '查看详情' }))
+}
 it('searches notes and complete prompts, and lets recipes be favorited', async () => {
   mount(); const user = userEvent.setup()
   await user.click(await screen.findByRole('button', { name: /^搜索与显示/ }))
@@ -55,7 +59,7 @@ it('shows OpenAI as a named source filter', async () => {
 })
 it('saves common title and notes, and protects those edits when closing details', async () => {
   mount(); const user = userEvent.setup()
-  await user.click(await screen.findByRole('button', { name: '打开 海边' }))
+  await openSeasideDetail(user)
   await user.click(screen.getByRole('button', { name: /更多信息/ }))
   await user.clear(screen.getByLabelText('标题')); await user.type(screen.getByLabelText('标题'), '夕阳配方')
   await user.type(screen.getByLabelText('备注'), ' 肤色很好')
@@ -68,7 +72,7 @@ it('saves common title and notes, and protects those edits when closing details'
 
 it('browses the filtered order and protects edits before moving to the next item', async () => {
   mount(); const user = userEvent.setup()
-  await user.click(await screen.findByRole('button', { name: '打开 海边' }))
+  await openSeasideDetail(user)
   await user.click(screen.getByRole('button', { name: /更多信息/ }))
   await user.type(screen.getByLabelText('备注'), ' 尚未保存')
   await user.click(screen.getByRole('button', { name: '下一张' }))
@@ -123,7 +127,7 @@ it('collapses display and search without clearing the active query, and restores
 
 it.each(['标题','备注','提示词'])('protects unsaved %s against browser refresh and clears the guard after discarding',async(field)=>{
   mount();const user=userEvent.setup()
-  await user.click(await screen.findByRole('button',{name:'打开 海边'}))
+  await openSeasideDetail(user)
   const clean=new Event('beforeunload',{cancelable:true});window.dispatchEvent(clean)
   expect(clean.defaultPrevented).toBe(false)
   if(field==='提示词'){
