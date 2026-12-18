@@ -243,7 +243,7 @@ export async function shutdownRuntime() {
     server.closeIdleConnections?.()
   })))
   await app.locals.finishStartedThumbnails()
-  await proxyDispatcher?.destroy()
+  await proxyDispatcher.destroy()
 }
 
 let shuttingDown = false

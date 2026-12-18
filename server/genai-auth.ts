@@ -86,6 +86,8 @@ export function createGoogleGenAI(
 ) {
   // Give each client its own auth options. Hot reload must not mutate process.env
   // or let an in-flight request pick up a newly uploaded private key.
+  // Omit client-level retryOptions: one SDK POST per call preserves HTTP status
+  // and Retry-After for the task queue's retry policy.
   const ai = strategy.mode === 'vertex'
     ? new GoogleGenAI({
         vertexai: true,

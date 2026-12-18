@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { GoogleGenAI } from '@google/genai'
-import { describeImageGenerationFailure } from '../server/ai/generation-failure.ts'
+import { BlockedReason, FinishReason, GoogleGenAI, HarmCategory, HarmProbability, type GenerateContentResponse } from '@google/genai'
+import { describeImageGenerationFailure, ImageGenerationResponseError } from '../server/ai/generation-failure.ts'
+import { createGoogleGenAI } from '../server/genai-auth.ts'
+import { configureHttpProxy } from '../server/config/http-proxy.ts'
 
 import {
   DEFAULT_GEMINI_IMAGE_MODEL,
@@ -141,10 +143,13 @@ test('Google image requests time out after 360 seconds by default', async (t) =>
   await rejected
 })
 
-test('Google HTTP errors keep the latest of the Retry-After header and RetryInfo without leaking across concurrent calls', async () => {
+test('Real Google SDK sends one POST per 429/503 and keeps each call’s Retry-After and RetryInfo', async (t) => {
+  const submitted: string[] = []
   const server = createServer(async (req, res) => {
-    const body = await Array.fromAsync(req)
-    const isRateLimit = Buffer.concat(body).toString().includes('burst')
+    const body = Buffer.concat(await Array.fromAsync(req)).toString()
+    const isRateLimit = body.includes('burst')
+    const headerOnly = body.includes('header-only')
+    submitted.push(`${req.method} ${headerOnly ? 'header-only' : isRateLimit ? 'burst' : 'overloaded'}`)
     const status = isRateLimit ? 429 : 503
     const retryAfter = isRateLimit ? 24 : 28
     res.writeHead(status, { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) })
@@ -152,26 +157,156 @@ test('Google HTTP errors keep the latest of the Retry-After header and RetryInfo
       code: status,
       status: isRateLimit ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE',
       message: 'Upstream busy',
-      details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: isRateLimit ? '10s' : '33s' }],
+      details: headerOnly ? [] : [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: isRateLimit ? '10s' : '33s' }],
     } }))
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const transport = configureHttpProxy({})
+  const previousBaseUrl = process.env.GOOGLE_GEMINI_BASE_URL
+  t.after(() => {
+    if (previousBaseUrl === undefined) delete process.env.GOOGLE_GEMINI_BASE_URL
+    else process.env.GOOGLE_GEMINI_BASE_URL = previousBaseUrl
+  })
   try {
     const { port } = server.address() as AddressInfo
-    const sdk = new GoogleGenAI({ apiKey: 'test-key', httpOptions: { baseUrl: `http://127.0.0.1:${port}` } })
-    const provider = new GoogleGeminiImageGenerationProvider(sdk)
-    const requests = ['burst', 'overloaded'].map(async prompt => {
+    process.env.GOOGLE_GEMINI_BASE_URL = `http://127.0.0.1:${port}`
+    const { ai } = createGoogleGenAI({ mode: 'apiKey', apiKey: 'test-key' })
+    const provider = new GoogleGeminiImageGenerationProvider(ai)
+    const requests = ['burst', 'overloaded', 'header-only'].map(async prompt => {
       try {
-        await provider.generateImage({ prompt, referenceImages: [], aspectRatio: '1:1', noAutomaticRetry: true })
+        await provider.generateImage({
+          prompt, referenceImages: [], aspectRatio: '1:1', noAutomaticRetry: true,
+          imageSize: prompt === 'burst' ? '2K' : '4K',
+        })
       } catch (error) {
         const { httpStatus, retryAfterMs } = describeImageGenerationFailure(error)
+        assert.equal((error as { status?: number }).status, httpStatus)
         return { httpStatus, retryAfterMs }
       }
     })
     assert.deepEqual(await Promise.all(requests), [
       { httpStatus: 429, retryAfterMs: 24_000 },
       { httpStatus: 503, retryAfterMs: 33_000 },
+      { httpStatus: 503, retryAfterMs: 28_000 },
     ])
+    assert.deepEqual(submitted.sort(), ['POST burst', 'POST header-only', 'POST overloaded'])
+  } finally {
+    await transport.destroy()
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+const imageInput = { prompt: 'test', referenceImages: [], aspectRatio: '1:1' }
+const imagePart = (text: string, thought = false) => ({
+  thought, inlineData: { mimeType: 'image/png', data: Buffer.from(text).toString('base64') },
+})
+
+test('Nano Banana 3 uses unary at 2K and skips thought images, including thought-only responses', async () => {
+  const thought = imagePart('thought', true)
+  let parts = [thought, imagePart('answer')]
+  const provider = new GoogleGeminiImageGenerationProvider({ models: {
+    generateContent: async () => ({ candidates: [{ content: { parts } }] }),
+    generateContentStream: async () => assert.fail('2K must stay unary'),
+  } })
+  const input = { ...imageInput, imageSize: '2K' as const }
+  assert.equal((await provider.generateImage(input)).buffer.toString(), 'answer')
+  parts = [thought]
+  await assert.rejects(provider.generateImage(input), error => {
+    assert.ok(error instanceof ImageGenerationResponseError)
+    assert.equal(error.providerCode, 'NO_IMAGE')
+    assert.equal(error.responseEvidence?.candidates[0].hasImage, true)
+    return true
+  })
+})
+
+const noUnary = async () => assert.fail('A stream must not fall back to unary')
+
+for (const imageSize of ['4K', '8K'] as const) {
+  test(`Google takes the first non-thought image in ${imageSize} stream order and drains terminal chunks`, async () => {
+    let completed = false
+    let signal: AbortSignal | undefined
+    const provider = new GoogleGeminiImageGenerationProvider({ models: {
+      generateContent: noUnary,
+      generateContentStream: async ({ config }) => {
+        signal = config?.abortSignal
+        return (async function* () {
+          yield { candidates: [{ index: 3, content: { parts: [imagePart('thought', true)] } }] }
+          yield { candidates: [{ index: 7, content: { parts: [imagePart('first answer')] } }] }
+          yield { candidates: [{ index: 3, content: { parts: [imagePart('later answer')] } }] }
+          yield { candidates: [{ index: 7, finishReason: FinishReason.STOP }], usageMetadata: { totalTokenCount: 20 } }
+          completed = true
+        })()
+      },
+    } })
+    assert.equal((await provider.generateImage({ ...imageInput, imageSize })).buffer.toString(), 'first answer')
+    assert.equal(completed, true)
+    assert.equal(signal?.aborted, false)
+  })
+}
+
+test('Google merges thought-only stream evidence by candidate index across terminal chunks', async () => {
+  const earlyRating = { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, probability: HarmProbability.LOW }
+  const lateRating = { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, probability: HarmProbability.HIGH, blocked: true }
+  const provider = new GoogleGeminiImageGenerationProvider({ models: {
+    generateContent: noUnary,
+    generateContentStream: async () => {
+      return (async function* (): AsyncGenerator<GenerateContentResponse> {
+        yield { responseId: 'stream-id', candidates: [
+          { content: { parts: [{ text: 'early evidence' }] } },
+          { index: 7, content: { parts: [imagePart('thought', true)] }, safetyRatings: [earlyRating] },
+        ], usageMetadata: { totalTokenCount: 3 } }
+        yield { candidates: [{ index: 7, finishReason: FinishReason.IMAGE_SAFETY, safetyRatings: [lateRating] }] }
+        yield { candidates: [
+          { finishReason: FinishReason.STOP },
+          { index: 7, finishMessage: 'candidate blocked' },
+        ], promptFeedback: { blockReason: BlockedReason.SAFETY } }
+        yield { promptFeedback: { blockReasonMessage: 'prompt blocked' }, usageMetadata: { totalTokenCount: 9 } }
+      })()
+    },
+  } })
+  await assert.rejects(provider.generateImage({ ...imageInput, imageSize: '4K' }), error => {
+    assert.ok(error instanceof ImageGenerationResponseError)
+    assert.equal(error.providerCode, 'SAFETY')
+    assert.deepEqual(error.responseEvidence, {
+      responseId: 'stream-id', candidateCount: 2,
+      blockReason: 'SAFETY', blockMessage: 'prompt blocked', usage: { totalTokenCount: 9 },
+      candidates: [
+        { finishReason: 'STOP', finishMessage: '', hasText: true, hasImage: false, safetyRatings: undefined },
+        {
+          finishReason: 'IMAGE_SAFETY', finishMessage: 'candidate blocked', hasText: false, hasImage: true,
+          safetyRatings: [{ ...earlyRating, blocked: undefined }, lateRating],
+        },
+      ],
+    })
+    return true
+  })
+})
+
+test('Real Google SDK rejects a truncated SSE event after an image and the provider aborts without resubmitting', async () => {
+  const requests: string[] = []
+  const server = createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`)
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [imagePart('partial answer')] } }] })}\n\n`)
+    res.end('data: {"candidates":')
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const { port } = server.address() as AddressInfo
+    const sdk = new GoogleGenAI({ apiKey: 'test-key', httpOptions: { baseUrl: `http://127.0.0.1:${port}` } })
+    let signal: AbortSignal | undefined
+    const provider = new GoogleGeminiImageGenerationProvider({ models: {
+      generateContent: noUnary,
+      generateContentStream: request => {
+        signal = request.config?.abortSignal
+        return sdk.models.generateContentStream(request)
+      },
+    } })
+    await assert.rejects(provider.generateImage({ ...imageInput, imageSize: '8K' }), /Incomplete JSON segment/)
+    assert.equal(signal?.aborted, true)
+    assert.equal(requests.length, 1)
+    assert.match(requests[0], /^POST .*:streamGenerateContent\?/)
   } finally {
     server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))

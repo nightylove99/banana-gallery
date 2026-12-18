@@ -1,9 +1,9 @@
-import { AsyncLocalStorage } from 'node:async_hooks'
 import { channel } from 'node:diagnostics_channel'
 import { GOOGLE_NANO_BANANA_3_MODEL } from '../../src/lib/image-generation-providers.ts'
 import type { GenerationResponseEvidence } from '../../src/types.ts'
 import { ImageGenerationResponseError, parseRetryAfter, safeGenerationDetail } from './generation-failure.ts'
-import type { GenerateContentParameters, GenerateContentResponse } from '@google/genai'
+import { googleImageRequestContext, isGoogleImagePost, type GoogleImageRequestContext } from './google-request-context.ts'
+import type { Blob as GoogleBlob, Candidate, GenerateContentParameters, GenerateContentResponse, Part, SafetyRating } from '@google/genai'
 
 import type {
   GenerateImageProviderInput,
@@ -18,21 +18,38 @@ export interface AppAI {
   }
 }
 
+interface GoogleImageResponse {
+  response: Partial<GenerateContentResponse>
+  image?: GoogleBlob
+}
+
 export const DEFAULT_GEMINI_IMAGE_MODEL = GOOGLE_NANO_BANANA_3_MODEL
 const DEFAULT_GOOGLE_REQUEST_TIMEOUT_MS = 360_000
+
+function firstAnswerImage(parts?: Part[]) {
+  return parts?.find(part => part.thought !== true && part.inlineData?.data)?.inlineData
+}
+
+function mergeSafetyRatings(previous?: SafetyRating[], next?: SafetyRating[]) {
+  if (!previous || !next) return next ?? previous
+  const ratings = new Map<string | SafetyRating, SafetyRating>()
+  for (const rating of [...previous, ...next]) {
+    const key = rating.category ?? rating
+    ratings.set(key, { ...ratings.get(key), ...rating })
+  }
+  return [...ratings.values()]
+}
 
 // The SDK's ApiError keeps the status and JSON body but discards HTTP headers.
 // Pair the native fetch response with its own generation call, without replacing
 // global fetch or reading the request's auth headers or body.
-interface GoogleRetryHint { status?: number; delayMs?: number }
-const retryHints = new AsyncLocalStorage<GoogleRetryHint>()
-const googleRequests = new WeakMap<object, GoogleRetryHint>()
+const googleRequests = new WeakMap<object, GoogleImageRequestContext>()
 
 channel('undici:request:create').subscribe(message => {
-  const hint = retryHints.getStore()
+  const hint = googleImageRequestContext.getStore()
   if (!hint) return
   const { request } = message as { request: { method: string; path: string } }
-  if (request.method === 'POST' && /:(?:generateContent|streamGenerateContent)(?:\?|$)/.test(request.path)) googleRequests.set(request, hint)
+  if (isGoogleImagePost(request.method, request.path)) googleRequests.set(request, hint)
 })
 channel('undici:request:headers').subscribe(message => {
   const { request, response } = message as { request: object; response: { statusCode: number; headers: Buffer[] } }
@@ -70,22 +87,66 @@ export class GoogleGeminiImageGenerationProvider implements ImageGenerationProvi
     this.requestTimeoutMs = requestTimeoutMs
   }
 
-  private async requestImage(request: GenerateContentParameters): Promise<Partial<GenerateContentResponse>> {
+  private async requestImage(request: GenerateContentParameters, controller: AbortController): Promise<GoogleImageResponse> {
     const size = request.config?.imageConfig?.imageSize
     if (this.model !== GOOGLE_NANO_BANANA_3_MODEL || (size !== '4K' && size !== '8K') || !this.ai.models.generateContentStream) {
-      return this.ai.models.generateContent(request)
+      const response = await this.ai.models.generateContent(request)
+      for (const candidate of response.candidates ?? []) {
+        const image = firstAnswerImage(candidate.content?.parts)
+        if (image) return { response, image }
+      }
+      return { response }
     }
 
     // Google recommends streaming inline high-resolution images rather than unary responses.
-    const stream = await this.ai.models.generateContentStream(request)
-    let response: Partial<GenerateContentResponse> = {}
-    let imageResponse: GenerateContentResponse | undefined
-    for await (const chunk of stream) {
-      if (chunk.candidates?.some(candidate => candidate.content?.parts?.some(part => part.inlineData?.data))) imageResponse ??= chunk
-      // Keep terminal metadata and safety evidence even when the stream contains no image.
-      if (!imageResponse) response = { ...response, ...chunk }
+    const response: Partial<GenerateContentResponse> = {}
+    const candidates = new Map<number, Candidate>()
+    let image: GoogleBlob | undefined
+    let completed = false
+    try {
+      const stream = await this.ai.models.generateContentStream(request)
+      for await (const chunk of stream) {
+        request.config?.abortSignal?.throwIfAborted()
+        for (const [position, candidate] of (chunk.candidates ?? []).entries()) {
+          const index = candidate.index ?? position
+          image ??= firstAnswerImage(candidate.content?.parts)
+          const previous = candidates.get(index)
+          const merged = {
+            ...previous,
+            ...candidate,
+            index,
+            safetyRatings: mergeSafetyRatings(previous?.safetyRatings, candidate.safetyRatings),
+          }
+          if (candidate.content) {
+            merged.content = previous?.content
+              ? {
+                  ...previous.content,
+                  ...candidate.content,
+                  parts: [...(previous.content.parts ?? []), ...(candidate.content.parts ?? [])],
+                }
+              : candidate.content
+          } else {
+            merged.content = previous?.content
+          }
+          candidates.set(index, merged)
+        }
+        response.responseId = chunk.responseId ?? response.responseId
+        response.usageMetadata = chunk.usageMetadata ?? response.usageMetadata
+        if (chunk.promptFeedback) {
+          response.promptFeedback = {
+            ...response.promptFeedback,
+            ...chunk.promptFeedback,
+            safetyRatings: mergeSafetyRatings(response.promptFeedback?.safetyRatings, chunk.promptFeedback.safetyRatings),
+          }
+        }
+      }
+      request.config?.abortSignal?.throwIfAborted()
+      completed = true
+    } finally {
+      if (!completed) controller.abort()
     }
-    return imageResponse ?? response
+    response.candidates = [...candidates.values()]
+    return { response, image }
   }
 
   async generateImage(input: GenerateImageProviderInput): Promise<GeneratedImageBytes> {
@@ -106,28 +167,31 @@ export class GoogleGeminiImageGenerationProvider implements ImageGenerationProvi
     await input.onRequestStarted?.()
     input.signal?.throwIfAborted()
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), this.requestTimeoutMs)
+    let timedOut = false
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, this.requestTimeoutMs)
     timeout.unref()
-    const retryHint: GoogleRetryHint = {}
-    let response: Partial<GenerateContentResponse>
+    const retryHint: GoogleImageRequestContext = { timeoutMs: this.requestTimeoutMs }
+    let result: GoogleImageResponse
     try {
       // The Node SDK forwards this signal to fetch, including consumption of the response body.
-      response = await retryHints.run(retryHint, () => this.requestImage({
+      result = await googleImageRequestContext.run(retryHint, () => this.requestImage({
         model: this.model,
         contents,
         config: {
           abortSignal: input.signal ? AbortSignal.any([input.signal, controller.signal]) : controller.signal,
-          ...(input.noAutomaticRetry ? { httpOptions: { retryOptions: { attempts: 1 } } } : {}),
           responseModalities: ['IMAGE'],
           imageConfig: {
             aspectRatio: input.aspectRatio,
             imageSize: input.imageSize,
           },
         },
-      }))
+      }, controller))
     } catch (cause) {
       input.signal?.throwIfAborted()
-      if (!controller.signal.aborted) {
+      if (!timedOut) {
         if (cause instanceof Error && 'status' in cause && cause.status === retryHint.status && retryHint.delayMs !== undefined) {
           Object.assign(cause, { retryAfterMs: retryHint.delayMs })
         }
@@ -138,24 +202,12 @@ export class GoogleGeminiImageGenerationProvider implements ImageGenerationProvi
       clearTimeout(timeout)
     }
 
-    let imageData: string | null = null
-    let imageMimeType = 'image/jpeg'
-
-    for (const candidate of response.candidates || []) {
-      for (const part of candidate.content?.parts || []) {
-        if (part.inlineData?.data) {
-          imageData = part.inlineData.data
-          imageMimeType = part.inlineData.mimeType || 'image/jpeg'
-          break
-        }
-      }
-      if (imageData) break
-    }
-
-    if (!imageData) {
+    const { response, image } = result
+    if (!image?.data) {
       const short = (value: unknown, max = 100) => typeof value === 'string' ? safeGenerationDetail(value).slice(0,max) : undefined
       const evidence: GenerationResponseEvidence = { candidateCount: response.candidates?.length || 0, candidates: [], responseId: response.responseId ? safeGenerationDetail(response.responseId).slice(0,100) : undefined, blockReason: short(response.promptFeedback?.blockReason), blockMessage: safeGenerationDetail(response.promptFeedback?.blockReasonMessage || '') }
       for (const c of (response.candidates || []).slice(0,8)) {
+        // Evidence records upstream image presence, including thought images that cannot be returned.
         evidence.candidates.push({ finishReason: short(c.finishReason), finishMessage: safeGenerationDetail(c.finishMessage || ''), hasText: !!c.content?.parts?.some(p => !!p.text), hasImage: !!c.content?.parts?.some(p => !!p.inlineData?.data), safetyRatings: c.safetyRatings?.slice(0,8).map(r => ({ category: short(r.category), probability: short(r.probability), blocked: typeof r.blocked === 'boolean' ? r.blocked : undefined })) })
       }
       evidence.usage = {}
@@ -172,8 +224,8 @@ export class GoogleGeminiImageGenerationProvider implements ImageGenerationProvi
     }
 
     return {
-      buffer: Buffer.from(imageData, 'base64'),
-      mimeType: imageMimeType,
+      buffer: Buffer.from(image.data, 'base64'),
+      mimeType: image.mimeType || 'image/jpeg',
     }
   }
 }
