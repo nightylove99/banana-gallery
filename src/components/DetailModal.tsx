@@ -854,7 +854,7 @@ function ViewerStage({
         if (dx < 0) onNext?.()
         else onPrevious?.()
       }}>
-      <DetailMainImage key={`${image.id}:${src}`} src={src} image={image} />
+      <DetailMainImage key={`${image.id}:${src}`} src={src} image={image} fill />
     </div>
     <header className="pointer-events-none absolute inset-x-0 top-0 flex items-center gap-2 px-3 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
       <span role="status" aria-live="polite" className="mr-auto rounded-lg bg-black/70 px-2.5 py-1.5 text-xs tabular-nums text-zinc-200">{positionLabel}</span>
@@ -877,7 +877,7 @@ function ViewerStage({
   </div>
 }
 
-function DetailMainImage({ src, image }: { src: string; image: GalleryImage }) {
+function DetailMainImage({ src, image, fill = false }: { src: string; image: GalleryImage; fill?: boolean }) {
   const [loading, setLoading] = useState(true)
   const [placeholder, setPlaceholder] = useState<string>()
   const { filename, thumbnailVersion } = image
@@ -900,7 +900,7 @@ function DetailMainImage({ src, image }: { src: string; image: GalleryImage }) {
       src={src}
       alt={image.prompt.slice(0, 80)}
       fetchPriority="high"
-      className="max-h-full max-w-full object-contain shadow-2xl"
+      className={fill ? 'h-full w-full object-contain' : 'max-h-full max-w-full object-contain shadow-2xl'}
       onLoad={() => setLoading(false)}
       onError={() => setLoading(false)}
     />
