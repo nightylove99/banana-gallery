@@ -2,7 +2,7 @@ import { canResumeResult, hasOriginalResult, isProviderOverload } from '../../sr
 import { describeImageGenerationFailure, safeGenerationDetail } from '../ai/generation-failure.ts'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import type { GalleryResources, GenerationExecution, GenerationFailure, GenerationProviderState, GenerationTask, GenerationTaskInput, GenerationTaskScope, GenerateResult } from '../../src/types'
+import type { GalleryResources, GenerationExecution, GenerationFailure, GenerationProviderState, GenerationProviderWaitReason, GenerationTask, GenerationTaskInput, GenerationTaskScope, GenerateResult } from '../../src/types'
 import type { GalleryRepository, GalleryScope, ReadOnlyGalleryResources } from '../gallery/gallery-repository'
 import { JsonGalleryRepository } from '../gallery/json-gallery-repository'
 import { GenerationTaskIndexError } from '../gallery/generation-task-storage'
@@ -17,13 +17,51 @@ export const LOCAL_ACTIVE_LIMIT = 100
 type Provider = GenerationTaskInput['provider']
 type ProviderStates = NonNullable<GalleryResources['generationProviderStates']>
 const OVERLOAD_DELAYS = [8_000, 18_000, 35_000, 60_000]
+const GOOGLE_OVERLOAD_DELAYS = [28_000, 42_000, 60_000, 75_000]
+const GOOGLE_ALIGN_WINDOW_MS = 60_000
+const GOOGLE_ALIGN_MIN_WAIT_MS = 15_000
+const GOOGLE_PACING_GEAR1_INTERVAL_MS = 45_000
+const GOOGLE_PACING_GEAR1_SUCCESSES = 2
+const GOOGLE_PACING_GEAR2_INTERVAL_MS = 55_000
+const GOOGLE_PACING_GEAR2_SUCCESSES = 6
+const GOOGLE_RECENT_OVERLOAD_WINDOW_MS = 5 * 60_000
+const GOOGLE_PACING_IDLE_RESET_MS = 10 * 60_000
 const TRANSIENT_DELAYS = [5_000, 15_000]
 const MAX_COOLDOWN_MS = 90_000
 const UNREADABLE_RECEIPT = '部分任务的落盘回执不可读，已保留原文件并暂停这些任务；请检查 .generation-receipts 内的回执和对应图片'
-const cooldownTime = (state?: Readonly<GenerationProviderState>) => Date.parse(state?.cooldownUntil || '') || 0
+const timestamp = (value?: string) => Date.parse(value || '') || 0
+const cooldownTime = (state?: Readonly<GenerationProviderState>) => timestamp(state?.cooldownUntil)
+const upstreamRetryTime = (state?: Readonly<GenerationProviderState>) => timestamp(state?.upstreamRetryUntil)
+const effectiveCooldown = (state?: Readonly<GenerationProviderState>) => Math.max(cooldownTime(state), upstreamRetryTime(state))
+const inCooldown = (state: Readonly<GenerationProviderState> | undefined, now: number) =>
+  !!state?.consecutiveRateLimits || effectiveCooldown(state) > now
+const initialProviderState = (): GenerationProviderState => ({ cooldownUntil: new Date(0).toISOString(), consecutiveRateLimits: 0 })
+
+function effectivePacingState(state: Readonly<GenerationProviderState> | undefined, now: number) {
+  if (!state?.pacingGear || (effectiveCooldown(state) <= now &&
+    now - Math.max(timestamp(state.lastRequestStartedAt), timestamp(state.lastOverloadAt)) >= GOOGLE_PACING_IDLE_RESET_MS)) {
+    return { gear: 0, until: 0 } as const
+  }
+  const started = timestamp(state.lastRequestStartedAt)
+  const interval = state.pacingIntervalMs ??
+    (state.pacingGear === 2 ? GOOGLE_PACING_GEAR2_INTERVAL_MS : GOOGLE_PACING_GEAR1_INTERVAL_MS)
+  return { gear: state.pacingGear, until: started ? started + interval : 0 }
+}
+
+function setPacingGear(state: GenerationProviderState, gear: 0 | 1 | 2) {
+  if (gear === 0) {
+    delete state.pacingGear
+    delete state.pacingIntervalMs
+    delete state.pacingRemainingSuccesses
+  } else {
+    state.pacingGear = gear
+    state.pacingIntervalMs = gear === 1 ? GOOGLE_PACING_GEAR1_INTERVAL_MS : GOOGLE_PACING_GEAR2_INTERVAL_MS
+    state.pacingRemainingSuccesses = gear === 1 ? GOOGLE_PACING_GEAR1_SUCCESSES : GOOGLE_PACING_GEAR2_SUCCESSES
+  }
+}
 function retryAfterDelay(failure: GenerationFailure, now: number) {
   const delay = failure.retryAfterMs
-  return delay !== undefined && Number.isFinite(delay) && delay < 8.64e15 - now ? delay : 0
+  return delay !== undefined && Number.isFinite(delay) && delay >= 0 && Math.ceil(delay) <= 8.64e15 - now ? Math.ceil(delay) : 0
 }
 const isCloudProvider = (provider: string): provider is Provider =>
   isImageGenerationProviderName(provider) && provider !== 'demo' && !isLocalImageProvider(provider)
@@ -33,24 +71,55 @@ function providerStateEntries(states?: Readonly<ProviderStates>) {
     isCloudProvider(entry[0]) && !!entry[1])
 }
 
-export function activeGenerationProviderCooldowns(states?: Readonly<ProviderStates>) {
-  const now = Date.now()
-  const active: Partial<Record<Provider, string>> = {}
+type ProviderWaits = Partial<Record<Provider, { until: string; reason: GenerationProviderWaitReason }>>
+export function activeGenerationProviderWaits(states?: Readonly<ProviderStates>, now = Date.now()): ProviderWaits {
+  const active: ProviderWaits = {}
   for (const [provider, state] of providerStateEntries(states)) {
-    if (cooldownTime(state) > now) active[provider] = state.cooldownUntil
+    if (upstreamRetryTime(state) > now) {
+      active[provider] = { until: new Date(effectiveCooldown(state)).toISOString(), reason: 'upstream_retry' }
+    } else if (cooldownTime(state) > now) {
+      active[provider] = { until: state.cooldownUntil, reason: 'cooldown' }
+    } else if (provider === 'google') {
+      const { until } = effectivePacingState(state, now)
+      if (until > now) active[provider] = { until: new Date(until).toISOString(), reason: 'pacing' }
+    }
   }
   return active
 }
 
+function waitDeadlines(waits: ProviderWaits): Partial<Record<Provider, string>> {
+  return Object.fromEntries(Object.entries(waits).map(([provider, wait]) => [provider, wait.until]))
+}
+
+export function activeGenerationProviderCooldowns(states?: Readonly<ProviderStates>) {
+  return waitDeadlines(activeGenerationProviderWaits(states))
+}
+
 function mergeProviderStates(resources: readonly GalleryResources[]): ProviderStates {
   const merged: ProviderStates = {}
+  const now = Date.now()
   for (const { generationProviderStates } of resources) {
     for (const [provider, state] of providerStateEntries(generationProviderStates)) {
       const previous = merged[provider]
-      merged[provider] = {
+      const combined: GenerationProviderState = {
         cooldownUntil: cooldownTime(previous) > cooldownTime(state) ? previous!.cooldownUntil : state.cooldownUntil,
         consecutiveRateLimits: Math.max(previous?.consecutiveRateLimits || 0, state.consecutiveRateLimits || 0),
       }
+      for (const key of ['upstreamRetryUntil', 'lastRequestStartedAt', 'lastSuccessStartedAt', 'lastOverloadAt'] as const) {
+        const latest = timestamp(previous?.[key]) > timestamp(state[key]) ? previous?.[key] : state[key]
+        if (latest !== undefined && (key !== 'upstreamRetryUntil' || timestamp(latest) > now)) combined[key] = latest
+      }
+      if (state.cooldownEpoch !== undefined || previous?.cooldownEpoch !== undefined) {
+        combined.cooldownEpoch = Math.max(state.cooldownEpoch ?? 0, previous?.cooldownEpoch ?? 0)
+      }
+      const previousGear = previous?.pacingGear ?? 0
+      const gear = state.pacingGear ?? 0
+      const pacing = previous && (previousGear > gear || (previousGear === gear &&
+        (previous.pacingRemainingSuccesses ?? 0) > (state.pacingRemainingSuccesses ?? 0))) ? previous : state
+      for (const key of ['pacingGear', 'pacingIntervalMs', 'pacingRemainingSuccesses'] as const) {
+        if (pacing[key] !== undefined) Object.assign(combined, { [key]: pacing[key] })
+      }
+      merged[provider] = combined
     }
   }
   return merged
@@ -81,7 +150,17 @@ export interface GenerationReceipt {
   completedAt: string
 }
 type ExecutionOutput = GenerateResult & { completedAt?: string; afterReceiptSaved?: () => Promise<void> }
-interface RunningExecution {
+class DeferredRequest extends TaskError {}
+
+interface ClaimContext {
+  claimedCooldownEpoch: number
+  isProbeAttempt: boolean
+  wasRetryNow: boolean
+}
+interface RunningExecution extends ClaimContext {
+  provider: GenerationTask['input']['provider']
+  pacingGear?: 0 | 1 | 2
+  gapFromPrevMs?: number
   controller: AbortController
   timeout: ReturnType<typeof setTimeout>
   upstreamId?: string
@@ -115,7 +194,7 @@ export class GenerationTaskQueue {
   private idleSnapshot?: { revision: string; nextWakeAt: number }
   private workSaveRetries = new Map<string, { failures: number; nextAt: number }>()
   private executing = new Map<string, RunningExecution>()
-  private pendingWrites = new Map<string, () => Promise<void>>()
+  private pendingWrites = new Map<string, { write: () => Promise<void>; run: RunningExecution }>()
   private blockedReceipts = new Set<string>()
   private providerStateVersions = new Map<Provider, number>()
   private storageBlocked = false
@@ -207,7 +286,7 @@ export class GenerationTaskQueue {
           delete job.runnerId
           delete job.runnerPid
           if (receipt) {
-            await this.applyCompletion(job, resources, receipt, job.attemptCount)
+            await this.applyCompletion(job, resources, receipt, job.attemptCount, false)
             recovered.push(job.id)
             continue
           }
@@ -339,13 +418,20 @@ export class GenerationTaskQueue {
           current.providerNetworkPaused || hasOriginalResult(current) || this.isExecuting(id)) {
         throw new TaskError('当前任务不能提前重试', 409)
       }
-      if (current.retryNowRequested) return
       const sets = await this.providerResources(scope, resources)
       const provider = current.input.provider
-      const cooldown = isCloudProvider(provider)
-        ? Math.max(...sets.map(set => cooldownTime(set.resources.generationProviderStates?.[provider])))
-        : 0
-      if (Math.max(cooldown, Date.parse(current.nextRetryAt || '') || 0) <= Date.now()) {
+      const states = mergeProviderStates(sets.map(set => set.resources))
+      const now = Date.now()
+      const state = isCloudProvider(provider) ? states[provider] : undefined
+      if (upstreamRetryTime(state) > now) throw new TaskError('上游服务要求等待，暂不能提前重试', 409)
+      if (current.retryNowRequested) return
+      const hasOtherReservation = sets.some(set => set.resources.generationTasks?.some(other =>
+        other.id !== id && other.input.provider === provider && other.status === 'queued' && other.retryNowRequested))
+      if (hasOtherReservation || this.hasProviderProbe(provider)) {
+        throw new TaskError('该通道已有提前试一次任务等待执行', 409)
+      }
+      const wait = isCloudProvider(provider) ? activeGenerationProviderWaits(states, now)[provider] : undefined
+      if (Math.max(timestamp(wait?.until), timestamp(current.nextRetryAt)) <= now) {
         throw new TaskError('当前任务没有等待重试或冷却', 409)
       }
       delete current.nextRetryAt
@@ -355,14 +441,17 @@ export class GenerationTaskQueue {
     this.schedule()
     return job
   }
-  async providerCooldowns(scope: GenerationTaskScope) {
+  async providerWaits(scope: GenerationTaskScope) {
     this.scopes.set(scope.workspaceId, scope)
     const repository = this.options.repository
     if (repository instanceof JsonGalleryRepository) {
-      return activeGenerationProviderCooldowns(repository.readOnlySnapshot().resources.generationProviderStates)
+      return activeGenerationProviderWaits(repository.readOnlySnapshot().resources.generationProviderStates)
     }
     const resources = await Promise.all([...this.scopes.values()].map(entry => this.read(entry)))
-    return activeGenerationProviderCooldowns(mergeProviderStates(resources))
+    return activeGenerationProviderWaits(mergeProviderStates(resources))
+  }
+  async providerCooldowns(scope: GenerationTaskScope) {
+    return waitDeadlines(await this.providerWaits(scope))
   }
   // JSON uses one shared index; other repository implementations may store per scope.
   private async providerResources(scope: GalleryScope, resources: GalleryResources) {
@@ -389,23 +478,49 @@ export class GenerationTaskQueue {
     })
     if (this.started) this.schedule()
   }
-  // Called only within the write coordinator, together with the task mutation.
-  private async updateProviderState(scope: GenerationTaskScope, resources: GalleryResources, provider: Provider, failure?: GenerationFailure) {
-    const sets = await this.providerResources(scope, resources)
-    const previous = mergeProviderStates(sets.map(set => set.resources))[provider]
-    if (!failure && !previous?.consecutiveRateLimits && !cooldownTime(previous)) return 0
-    const count = failure ? (previous?.consecutiveRateLimits || 0) + 1 : 0
-    const now = Date.now()
-    const until = failure ? Math.min(now + MAX_COOLDOWN_MS, Math.max(
-      cooldownTime(previous), now + this.retryDelay(count, OVERLOAD_DELAYS, MAX_COOLDOWN_MS, failure),
-    )) : 0
-    for (const set of sets) {
-      set.resources.generationProviderStates = {
-        ...set.resources.generationProviderStates,
-        [provider]: { cooldownUntil: new Date(until).toISOString(), consecutiveRateLimits: count },
-      }
-      if (set.resources !== resources) await this.save(set.scope, set.resources)
+  // Provider and task changes share the same coordinator transaction.
+  private async persistProviderState(sets: Awaited<ReturnType<GenerationTaskQueue['providerResources']>>, provider: Provider, state: GenerationProviderState) {
+    for (const [index, set] of sets.entries()) {
+      set.resources.generationProviderStates = { ...set.resources.generationProviderStates, [provider]: state }
+      if (index !== 0) await this.save(set.scope, set.resources)
     }
+  }
+  private overloadDelay(provider: Provider, count: number, state: GenerationProviderState, now: number) {
+    if (this.options.retryDelayMs) return Math.ceil(this.options.retryDelayMs(count))
+    const anchor = timestamp(state.lastSuccessStartedAt)
+    if (provider === 'google' && count === 1 && anchor > 0 && now - anchor < GOOGLE_ALIGN_WINDOW_MS + 5_000) {
+      const remaining = Math.max(GOOGLE_ALIGN_MIN_WAIT_MS, anchor + GOOGLE_ALIGN_WINDOW_MS - now)
+      return Math.min(MAX_COOLDOWN_MS, Math.round(remaining * (1 + Math.random() * .15)))
+    }
+    const delays = provider === 'google' ? GOOGLE_OVERLOAD_DELAYS : OVERLOAD_DELAYS
+    const base = delays[Math.min(count - 1, delays.length - 1)]
+    return Math.min(MAX_COOLDOWN_MS, Math.round(base * (1 + Math.random() * .25)))
+  }
+  private async recordOverload(scope: GenerationTaskScope, resources: GalleryResources, provider: Provider, failure: GenerationFailure, run: RunningExecution) {
+    const sets = await this.providerResources(scope, resources)
+    const state = mergeProviderStates(sets.map(set => set.resources))[provider] ?? initialProviderState()
+    const now = Date.now()
+    const epoch = state.cooldownEpoch ?? 0
+    const cooling = inCooldown(state, now)
+    const stale = cooling && run.claimedCooldownEpoch < epoch
+    let softUntil = cooldownTime(state)
+    if (!stale) {
+      const count = state.consecutiveRateLimits + 1
+      if (!cooling) state.cooldownEpoch = epoch + 1
+      state.consecutiveRateLimits = count
+      softUntil = Math.min(now + MAX_COOLDOWN_MS, Math.max(softUntil, now + this.overloadDelay(provider, count, state, now)))
+      if (provider === 'google') {
+        const lastOverload = timestamp(state.lastOverloadAt)
+        const recent = lastOverload > 0 && now - lastOverload < GOOGLE_RECENT_OVERLOAD_WINDOW_MS
+        setPacingGear(state, effectivePacingState(state, now).gear || count >= 2 || recent ? 2 : 1)
+      }
+      state.lastOverloadAt = new Date(now).toISOString()
+    }
+    const upstreamUntil = Math.max(upstreamRetryTime(state), now + retryAfterDelay(failure, now))
+    if (upstreamUntil > now) state.upstreamRetryUntil = new Date(upstreamUntil).toISOString()
+    const until = Math.max(softUntil, upstreamRetryTime(state))
+    state.cooldownUntil = new Date(until).toISOString()
+    await this.persistProviderState(sets, provider, state)
     return until
   }
   private retryDelay(retryCount: number, delays: number[], cap: number, failure: GenerationFailure) {
@@ -422,6 +537,10 @@ export class GenerationTaskQueue {
     this.retryWake = setTimeout(() => { this.retryWake = undefined; this.retryWakeAt = Infinity; this.schedule() }, Math.min(2_147_483_647, Math.max(5, delayMs)))
     this.retryWake.unref?.()
   }
+  private hasProviderProbe(provider: GenerationTask['input']['provider']) {
+    const matches = (run: RunningExecution) => run.provider === provider && run.isProbeAttempt
+    return [...this.executing.values()].some(matches) || [...this.pendingWrites.values()].some(({ run }) => matches(run))
+  }
   private nextClaim(jobs: readonly GenerationTask[], states?: Readonly<ProviderStates>) {
     const queued = jobs.filter(job => job.status === 'queued')
     if (queued.length === 0) return
@@ -432,23 +551,27 @@ export class GenerationTaskQueue {
       const provider = job.input.provider
       const supported = isImageGenerationProviderName(provider)
       const state = isCloudProvider(provider) ? states?.[provider] : undefined
-      const probeOnly = (state?.consecutiveRateLimits || 0) > 0
-      const eligible = job.retryNowRequested ? 0 : Math.max(Date.parse(job.nextRetryAt || '') || 0, cooldownTime(state))
+      const probeOnly = inCooldown(state, now) || this.hasProviderProbe(provider)
+      const pacing = provider === 'google' && !probeOnly ? effectivePacingState(state, now) : undefined
+      const eligible = Math.max(upstreamRetryTime(state), job.retryNowRequested ? 0 :
+        Math.max(timestamp(job.nextRetryAt), effectiveCooldown(state), pacing?.until ?? 0))
       if (eligible > now) {
         this.armRetryWake(eligible - now)
         return false
       }
       const limit = probeOnly ? 1 : (supported ? this.options.maxConcurrentByProvider?.[provider] : undefined) ?? DEFAULT_PROVIDER_CONCURRENCY
-      const providerCount = occupied.filter(other =>
+      const sameProvider = occupied.filter(other =>
         // Keep the half-open slot reserved until the probe's result is persisted.
         (probeOnly || !this.pendingWrites.has(other.id)) &&
         (isLocalImageProvider(provider) ? isLocalImageProvider(other.input.provider) : other.input.provider === provider)
-      ).length
-      return providerCount < limit
+      )
+      // A paced slot is reserved through preparation, before its start time is known.
+      if (pacing?.gear && sameProvider.some(other => !other.attempts?.at(-1)?.sent)) return false
+      return sameProvider.length < limit
     }).sort((a, b) => Number(!!b.retryNowRequested) - Number(!!a.retryNowRequested) ||
       a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))[0]
   }
-  private async claim(sharedScope?: GalleryScope): Promise<GenerationTask | null> {
+  private async claim(sharedScope?: GalleryScope): Promise<{ job: GenerationTask; context: ClaimContext } | null> {
     return this.options.coordinator.run(async () => {
       if (this.disposed) return null
       const sets: Array<{ scope: GalleryScope; resources: GalleryResources }> = []
@@ -459,44 +582,75 @@ export class GenerationTaskQueue {
       if (!next) return null
       const set = sharedScope ? sets[0] : sets.find(set => set.scope.workspaceId === next.scope.workspaceId)!
       const claimed = set.resources.generationTasks!.find(job => job.id === next.id)!
+      const provider = claimed.input.provider
+      const state = isCloudProvider(provider) ? states?.[provider] : undefined
+      const context: ClaimContext = {
+        claimedCooldownEpoch: state?.cooldownEpoch ?? 0,
+        isProbeAttempt: inCooldown(state, Date.now()),
+        wasRetryNow: !!claimed.retryNowRequested,
+      }
       if (!claimed.upstreamTaskId) delete claimed.requestStartedAt
       claimed.status = 'running'; claimed.runnerId = this.runnerId; claimed.runnerPid = process.pid; claimed.startedAt ||= new Date().toISOString(); claimed.updatedAt = new Date().toISOString()
       claimed.attemptCount = (claimed.attemptCount || 0) + 1
-      claimed.attempts = [...(claimed.attempts || []), { sequence: claimed.attemptCount, startedAt: new Date().toISOString(), sent: false, outcome: 'running' as const }].slice(-8)
+      claimed.attempts = [...(claimed.attempts || []), { sequence: claimed.attemptCount, startedAt: new Date().toISOString(), sent: false, outcome: 'running' as const }]
       delete claimed.nextRetryAt
       delete claimed.retryNowRequested
-      await this.save(set.scope, set.resources); return claimed
+      await this.save(set.scope, set.resources); return { job: claimed, context }
     })
   }
   private ownsAttempt(current: GenerationTask, job: GenerationTask) {
     return current.status === 'running' && current.runnerId === this.runnerId && current.attemptCount === job.attemptCount && !current.purgePending
   }
-  private async applyCompletion(current: GenerationTask, resources: GalleryResources, receipt: Pick<GenerationReceipt, 'result' | 'completedAt'>, sequence?: number, updateCooldown = true) {
+  private async applyCompletion(current: GenerationTask, resources: GalleryResources, receipt: Pick<GenerationReceipt, 'result' | 'completedAt'>, sequence?: number, updateCooldown: boolean = true, run?: RunningExecution) {
     current.status = 'completed'
     current.result = receipt.result
     current.completedAt = receipt.completedAt
     current.workSavePending = !!this.options.saveWork
     delete current.error
     delete current.failure
+    if (current.attempts) current.attempts = current.attempts.slice(-8)
     const attempt = current.attempts?.find(entry => entry.sequence === sequence)
     if (attempt) {
       attempt.outcome = 'completed'
       attempt.endedAt = receipt.completedAt
       delete attempt.failure
     }
-    if (updateCooldown && isCloudProvider(current.input.provider)) await this.updateProviderState(current.scope, resources, current.input.provider)
+    const provider = current.input.provider
+    if (!isCloudProvider(provider) || (run && !updateCooldown)) return
+    const sets = await this.providerResources(current.scope, resources)
+    const previous = mergeProviderStates(sets.map(set => set.resources))[provider]
+    const state = previous ? { ...previous } : initialProviderState()
+    const started = attempt?.requestStartedAt || current.requestStartedAt
+    if (started && timestamp(started) > timestamp(state.lastSuccessStartedAt)) state.lastSuccessStartedAt = started
+    const now = Date.now()
+    const currentEpoch = run?.claimedCooldownEpoch === (state.cooldownEpoch ?? 0)
+    if (updateCooldown && currentEpoch) {
+      if (inCooldown(state, now)) {
+        if (run?.isProbeAttempt) {
+          state.consecutiveRateLimits = 0
+          state.cooldownUntil = new Date(0).toISOString()
+          delete state.upstreamRetryUntil
+        }
+      } else if (provider === 'google' && state.pacingGear) {
+        const { gear } = effectivePacingState(state, now)
+        const remaining = (state.pacingRemainingSuccesses ?? 1) - 1
+        if (gear && remaining > 0) state.pacingRemainingSuccesses = remaining
+        else setPacingGear(state, gear === 2 ? 1 : 0)
+      }
+    }
+    if (!isDeepStrictEqual(previous ?? initialProviderState(), state)) await this.persistProviderState(sets, provider, state)
   }
   private async removeReceipt(id: string) {
     try { await this.options.removeReceipt?.(id) }
     catch { console.warn('[generation] 已保存到图库索引，但未能清理落盘回执') }
   }
-  private async complete(job: GenerationTask, output: ExecutionOutput, stateVersion: number | undefined, endedAt: number) {
+  private async complete(job: GenerationTask, output: ExecutionOutput, stateVersion: number | undefined, endedAt: number, run: RunningExecution) {
     const { afterReceiptSaved, completedAt = new Date().toISOString(), ...result } = output
     const current = await this.change(job.scope, job.id, async (current, resources) => {
       if (!this.ownsAttempt(current, job)) throw new TaskError('任务所有者已变化', 409)
-      await this.applyCompletion(current, resources, { result, completedAt }, job.attemptCount, this.isCurrentProviderVersion(job, stateVersion))
+      await this.applyCompletion(current, resources, { result, completedAt }, job.attemptCount, this.isCurrentProviderVersion(job, stateVersion), run)
     })
-    this.logAttempt(current, endedAt, 'success')
+    this.logAttempt(current, endedAt, 'success', run)
     await this.removeReceipt(job.id)
     if (afterReceiptSaved) this.options.coordinator.detached(async () => {
       try { await afterReceiptSaved() } catch { console.warn('[local-image] Mac 图片已保存，远端副本清理未完成') }
@@ -536,7 +690,7 @@ export class GenerationTaskQueue {
     }
   }
   private schedule() { this.options.coordinator.detached(() => { void this.wake().catch(() => {}) }) }
-  private runTask(job: GenerationTask) {
+  private runTask({ job, context }: { job: GenerationTask; context: ClaimContext }) {
     if (this.disposed) return
     const controller = new AbortController()
     const provider = job.input.provider
@@ -547,34 +701,79 @@ export class GenerationTaskQueue {
       clearTimeout(run.timeout)
       this.executing.delete(job.id)
       const endedAt = Date.now()
-      this.pendingWrites.set(job.id, () => write(endedAt))
+      this.pendingWrites.set(job.id, { write: () => write(endedAt), run })
       this.schedule()
     }
     const timeout = setTimeout(() => {
       const error = new TaskError('等待生成结果超时', 504, true)
-      settle(endedAt => this.handleFailure(job, error, stateVersion, endedAt, run.upstreamId))
+      settle(endedAt => this.handleFailure(job, error, stateVersion, endedAt, run))
       controller.abort(error)
     }, this.options.timeoutMs ?? 20 * 60_000)
     timeout.unref?.()
-    const run: RunningExecution = { controller, timeout }
+    const run: RunningExecution = { ...context, controller, timeout, provider }
     this.executing.set(job.id, run)
     const execution = Promise.resolve().then(() => {
       controller.signal.throwIfAborted()
       return this.options.execute(job, {
         signal: controller.signal,
-        onRequestStarted: (upstreamId, snapshot) => this.change(job.scope, job.id, current => {
-          if (!active() || !this.ownsAttempt(current, job)) throw new TaskError('任务所有者已变化，未发送请求', 409)
-          const attempt = current.attempts?.find(a => a.sequence === job.attemptCount)
-          if (!attempt?.requestStartedAt) current.requestStartedAt = new Date().toISOString()
-          if (attempt) { attempt.sent = true; attempt.requestStartedAt ||= current.requestStartedAt }
-          if (upstreamId) current.upstreamTaskId = upstreamId
-          if (snapshot && isLocalImageProvider(current.input.provider)) current.input.execution = structuredClone(snapshot)
-          delete current.error; delete current.failure
-        }).then(() => {}, error => {
-          if (error instanceof TaskError) throw error
-          const message = '请求发送时间未能保存，未发送生成请求，请检查存储空间和权限'
-          throw new TaskError(message, 500, false, false, { category: 'storage', message, retryable: false, uncertain: false })
-        }),
+        onRequestStarted: async (upstreamId, snapshot) => {
+          let deferredUntil = 0
+          try {
+            await this.change(job.scope, job.id, async (current, resources) => {
+              if (!active() || !this.ownsAttempt(current, job)) throw new TaskError('任务所有者已变化，未发送请求', 409)
+              const attempt = current.attempts?.find(a => a.sequence === job.attemptCount)
+              if (!attempt?.requestStartedAt) {
+                if (isCloudProvider(provider)) {
+                  const sets = await this.providerResources(job.scope, resources)
+                  const state = mergeProviderStates(sets.map(set => set.resources))[provider] ?? initialProviderState()
+                  const now = Date.now()
+                  const currentEpoch = state.cooldownEpoch ?? 0
+                  const currentProbe = run.isProbeAttempt && run.claimedCooldownEpoch === currentEpoch
+                  const pacing = provider === 'google' ? effectivePacingState(state, now) : undefined
+                  const cooling = inCooldown(state, now)
+                  const localUntil = cooling ? effectiveCooldown(state) : pacing?.until ?? 0
+                  const mayBypass = currentProbe || (run.wasRetryNow && run.claimedCooldownEpoch === currentEpoch)
+                  const stalePreparation = cooling && run.claimedCooldownEpoch < currentEpoch
+                  const waitUntil = Math.max(upstreamRetryTime(state), mayBypass ? 0 : localUntil)
+                  if (!hasOriginalResult(current) && (waitUntil > now || stalePreparation)) {
+                    // Even if the deadline already elapsed, re-enter through claim
+                    // so only one prepared job becomes the new round's probe.
+                    deferredUntil = Math.max(waitUntil, now)
+                    current.status = 'queued'
+                    current.attemptCount = (current.attemptCount ?? 1) - 1
+                    current.attempts = current.attempts?.filter(entry => entry !== attempt)
+                    delete current.runnerId
+                    delete current.runnerPid
+                    return
+                  }
+                  run.pacingGear = pacing?.gear ?? 0
+                  const previousStart = timestamp(state.lastRequestStartedAt)
+                  if (previousStart) run.gapFromPrevMs = Math.max(0, now - previousStart)
+                  if (pacing?.gear === 0) setPacingGear(state, 0)
+                  state.lastRequestStartedAt = new Date(now).toISOString()
+                  current.requestStartedAt = state.lastRequestStartedAt
+                  await this.persistProviderState(sets, provider, state)
+                } else current.requestStartedAt = new Date().toISOString()
+              }
+              if (attempt) {
+                attempt.sent = true
+                attempt.requestStartedAt ||= current.requestStartedAt
+                current.attempts = current.attempts?.slice(-8)
+              }
+              if (upstreamId) current.upstreamTaskId = upstreamId
+              if (snapshot && isLocalImageProvider(current.input.provider)) current.input.execution = structuredClone(snapshot)
+              delete current.error; delete current.failure
+            })
+          } catch (error) {
+            if (error instanceof TaskError) throw error
+            const message = '请求发送时间未能保存，未发送生成请求，请检查存储空间和权限'
+            throw new TaskError(message, 500, false, false, { category: 'storage', message, retryable: false, uncertain: false })
+          }
+          if (deferredUntil) {
+            this.armRetryWake(deferredUntil - Date.now())
+            throw new DeferredRequest('通道暂时等待，未发送请求', 409)
+          }
+        },
         onUpstreamTask: async (id, snapshot) => {
           if (!active()) throw new TaskError('任务所有者已变化', 409, true)
           // The adapter already received a paid upstream result. Register it before
@@ -589,15 +788,15 @@ export class GenerationTaskQueue {
       })
     })
     void execution.then(
-      output => settle(endedAt => this.complete(job, output, stateVersion, endedAt)),
-      error => settle(endedAt => this.handleFailure(job, error, stateVersion, endedAt, run.upstreamId)),
+      output => settle(endedAt => this.complete(job, output, stateVersion, endedAt, run)),
+      error => settle(endedAt => this.handleFailure(job, error, stateVersion, endedAt, run)),
     )
   }
   private isCurrentProviderVersion(job: GenerationTask, stateVersion: number | undefined) {
     const provider = job.input.provider
     return !isCloudProvider(provider) || this.providerStateVersions.get(provider) === stateVersion
   }
-  private logAttempt(job: GenerationTask, endedAt: number, outcome: 'success' | GenerationFailure['category'], retryAt = 0) {
+  private logAttempt(job: GenerationTask, endedAt: number, outcome: 'success' | GenerationFailure['category'], run: RunningExecution, retryAt = 0) {
     const attempt = job.attempts?.at(-1)
     if (!attempt || (!attempt.sent && !hasOriginalResult(job))) return
     const { provider, model } = job.input
@@ -611,18 +810,23 @@ export class GenerationTaskQueue {
     const maxAttempts = (job.maxRetries ?? this.options.maxRetries ?? OVERLOAD_DELAYS.length) + 1
     const number = (job.retryCount ?? 0) + (job.status === 'queued' ? 0 : 1)
     const durationMs = Math.max(0, endedAt - Date.parse(attempt.requestStartedAt || attempt.startedAt))
-    console.info(`[generation-attempt] provider=${loggedProvider} model=${loggedModel} attempt=${number}/${Math.max(number, maxAttempts)} outcome=${outcome}${statusField}${retryField} durationMs=${durationMs}`)
+    const gear = run.pacingGear === undefined ? '' : ` pacingGear=${run.pacingGear}`
+    const gap = run.gapFromPrevMs === undefined ? '' : ` gapFromPrevMs=${run.gapFromPrevMs}`
+    const probe = run.isProbeAttempt ? ' probe=1' : ''
+    console.info(`[generation-attempt] provider=${loggedProvider} model=${loggedModel} attempt=${number}/${Math.max(number, maxAttempts)} outcome=${outcome}${statusField}${retryField} durationMs=${durationMs}${gear}${gap}${probe}`)
   }
-  private async handleFailure(job: GenerationTask, error: unknown, stateVersion: number | undefined, endedAt: number, upstreamId?: string) {
+  private async handleFailure(job: GenerationTask, error: unknown, stateVersion: number | undefined, endedAt: number, run: RunningExecution) {
+    if (error instanceof DeferredRequest) return
     let settled = false
     let eligibleAt = 0
     const current = await this.change(job.scope, job.id, async (current, resources) => {
       if (!this.ownsAttempt(current, job)) return
-      if (upstreamId) current.upstreamTaskId = upstreamId
+      if (run.upstreamId) current.upstreamTaskId = run.upstreamId
       const retryCount = current.retryCount ?? 0
       const failure = error instanceof TaskError && error.failure
         ? { ...error.failure }
         : describeImageGenerationFailure(error)
+      if (current.attempts) current.attempts = current.attempts.slice(-8)
       const attempt = current.attempts?.find(entry => entry.sequence === job.attemptCount)
       const original = hasOriginalResult(current)
       const overload = isProviderOverload(failure)
@@ -653,7 +857,7 @@ export class GenerationTaskQueue {
       }
       let cooldown = 0
       if (overload && isCloudProvider(current.input.provider) && this.isCurrentProviderVersion(job, stateVersion)) {
-        cooldown = await this.updateProviderState(job.scope, resources, current.input.provider, failure)
+        cooldown = await this.recordOverload(job.scope, resources, current.input.provider, failure, run)
         this.armRetryWake(cooldown - Date.now())
       }
       delete current.runnerId
@@ -664,9 +868,7 @@ export class GenerationTaskQueue {
         current.retryCount = retryCount + 1
         const now = Date.now()
         if (cooldown > 0) {
-          // Share the channel's jitter, unless the provider asked this task to wait past the cap.
-          const retryAfter = retryAfterDelay(failure, now)
-          eligibleAt = retryAfter > MAX_COOLDOWN_MS ? now + Math.ceil(retryAfter) : cooldown
+          eligibleAt = cooldown
         } else {
           eligibleAt = now + this.retryDelay(current.retryCount, overload ? OVERLOAD_DELAYS : TRANSIENT_DELAYS,
             overload ? MAX_COOLDOWN_MS : 30_000, failure)
@@ -679,14 +881,14 @@ export class GenerationTaskQueue {
       current.status = 'failed'
       current.error = failure.retryable ? `自动重试已用尽（${maxRetries} 次）：${failure.message}` : failure.message
     })
-    if (settled) this.logAttempt(current, endedAt, current.failure!.category, eligibleAt)
+    if (settled) this.logAttempt(current, endedAt, current.failure!.category, run, eligibleAt)
   }
   private async flushPendingWrites() {
     let failed = false
-    for (const [id, write] of this.pendingWrites) {
+    for (const [id, pending] of this.pendingWrites) {
       try {
-        await write()
-        if (this.pendingWrites.get(id) === write) this.pendingWrites.delete(id)
+        await pending.write()
+        if (this.pendingWrites.get(id) === pending) this.pendingWrites.delete(id)
       } catch { failed = true }
     }
     return failed

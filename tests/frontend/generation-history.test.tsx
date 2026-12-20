@@ -510,6 +510,21 @@ it('未发送排队项在渠道冷却中实时倒计时，到期后切回排队�
   expect(screen.getByText('排队中', {exact:true})).toBeTruthy()
  }finally{vi.useRealTimers()}
 })
+it.each([
+ ['upstream_retry','上游要求等待 · 30 秒后继续 · 可离开页面',false],
+ ['pacing','防限流节奏缓冲 · 30 秒后发送 · 可离开页面',true],
+ ['cooldown','限流冷却中 · 30 秒后继续 · 可离开页面',true],
+] as const)('未发送排队项按 %s 区分等待提示和提前尝试按钮',async(providerWaitReason,label,canTryNow)=>{
+ const clock=vi.spyOn(Date,'now').mockReturnValue(1800000000000)
+ try{
+  setup([{
+   ...retrying,retryCount:0,nextRetryAt:undefined,failure:undefined,error:undefined,
+   providerWaitReason,providerCooldownUntil:new Date(Date.now()+30_000).toISOString(),
+  }])
+  expect(await screen.findByText(label,{exact:true})).toBeTruthy()
+  expect(Boolean(screen.queryByRole('button',{name:'立即试一次'}))).toBe(canTryNow)
+ }finally{clock.mockRestore()}
+})
 it('任务退避比渠道冷却更长时，显示更晚的可尝试时间',async()=>{
  const clock=vi.spyOn(Date,'now').mockReturnValue(1800000000000)
  try{

@@ -5,6 +5,7 @@ import {afterEach,expect,it,vi} from 'vitest'
 import {JsonGalleryRepository} from '../../server/gallery/json-gallery-repository'
 import {GalleryWriteCoordinator} from '../../server/gallery/write-coordinator'
 import {GenerationTaskQueue,TaskError} from '../../server/generation/task-queue'
+import type {GenerateResult} from '../../src/types'
 import {hasOriginalResult} from '../../src/lib/generation-task-actions'
 const roots:string[]=[]
 afterEach(()=>{for(const root of roots.splice(0))fs.rmSync(root,{recursive:true,force:true})})
@@ -347,15 +348,15 @@ it('successful retry retains both attempt outcomes instead of erasing its first 
   expect((await queue.list(scope))[0].attempts?.map(a=>a.outcome)).toEqual(['failed','completed'])
  }finally{await queue.stop()}
 })
-it.each([[0,0,0,8000],[0,1,0,10000],[1,0,0,18000],[2,0,0,35000],[3,0,0,60000],[10,0,0,60000],[1,0,900000,90000]] as const)('Google channel backoff count=%i jitter=%i server=%i yields %i ms',async(previous,random,server,expected)=>{
+it.each([[0,0,0,8000],[0,1,0,10000],[1,0,0,18000],[2,0,0,35000],[3,0,0,60000],[10,0,0,60000],[1,0,900000,900000]] as const)('Seedream channel backoff count=%i jitter=%i server=%i yields %i ms',async(previous,random,server,expected)=>{
  const {repo,coordinator}=fixture(),now=Date.now()
  const clock=vi.spyOn(Date,'now').mockReturnValue(now),rng=vi.spyOn(Math,'random').mockReturnValue(random)
- await repo.saveResources({generationProviderStates:{google:{consecutiveRateLimits:previous,cooldownUntil:new Date(0).toISOString()}}})
+ await repo.saveResources({generationProviderStates:{seedream:{consecutiveRateLimits:previous,cooldownUntil:new Date(0).toISOString()}}})
  const queue=new GenerationTaskQueue({repository:repo,coordinator,maxRetries:0,execute:async()=>{throw new TaskError('limited',429,false,true,{category:'rate_limit',message:'limited',retryable:true,uncertain:false,retryAfterMs:server})}})
  try{
-  await queue.submit(scope,'backoff-boundary',input)
+  await queue.submit(scope,'backoff-boundary',{...input,provider:'seedream'})
   await vi.waitFor(async()=>expect((await queue.list(scope))[0].status).toBe('failed'))
-  const state=(await repo.readResources()).generationProviderStates!.google!
+  const state=(await repo.readResources()).generationProviderStates!.seedream!
   expect(Date.parse(state.cooldownUntil)-now).toBe(expected)
   expect(state.consecutiveRateLimits).toBe(previous+1)
  }finally{await queue.stop();clock.mockRestore();rng.mockRestore()}
@@ -614,8 +615,8 @@ it('logs each settled outbound attempt without user input or provider diagnostic
   await queue.submit(scope,'private-task',{...input,model:'custom-private-model',referenceFilenames:['private-ref.png']})
   await vi.waitFor(async()=>expect((await queue.list(scope))[0].status).toBe('completed'))
   expect(log.mock.calls.map(([line])=>line)).toEqual([
-   expect.stringMatching(/^\[generation-attempt\] provider=google model=custom attempt=1\/5 outcome=rate_limit status=429 retryInMs=\d+ durationMs=\d+$/),
-   expect.stringMatching(/^\[generation-attempt\] provider=google model=custom attempt=2\/5 outcome=success durationMs=\d+$/),
+   expect.stringMatching(/^\[generation-attempt\] provider=google model=custom attempt=1\/5 outcome=rate_limit status=429 retryInMs=\d+ durationMs=\d+ pacingGear=0$/),
+   expect.stringMatching(/^\[generation-attempt\] provider=google model=custom attempt=2\/5 outcome=success durationMs=\d+ pacingGear=1 gapFromPrevMs=\d+ probe=1$/),
   ])
  }finally{await queue.stop();log.mockRestore()}
 })
@@ -672,5 +673,379 @@ it.each([
  } finally {
   releaseWrite()
   await queue.stop()
+ }
+})
+
+const successfulImage = {...input,filename:'output.png',width:1,height:1}
+const limited = (retryAfterMs?: number) => new TaskError('limited',429,false,true,{
+ category:'rate_limit',message:'limited',retryable:true,uncertain:false,retryAfterMs,
+})
+
+it.each([[39_000,21_000],[62_000,15_000],[66_000,28_000]])(
+ 'backs off by the right Google delay for a recent or idle send (%i ms gap, %i ms delay)',
+ async (elapsed,expectedDelay) => {
+  const {repo,coordinator}=fixture()
+  vi.useFakeTimers()
+  const rng=vi.spyOn(Math,'random').mockReturnValue(0)
+  const queue=new GenerationTaskQueue({repository:repo,coordinator,maxRetries:0,execute:async(job,control)=>{
+   await control.onRequestStarted()
+   if(job.key==='limited') throw limited()
+   return successfulImage
+  }})
+  try{
+   await queue.submit(scope,'healthy',input)
+   await vi.waitFor(async()=>expect((await queue.list(scope))[0]).toMatchObject({status:'completed'}))
+   const state=(await repo.readResources()).generationProviderStates!.google!
+   expect(state.pacingGear??0).toBe(0)
+   expect(state.lastSuccessStartedAt).toBe(state.lastRequestStartedAt)
+   vi.setSystemTime(Date.parse(state.lastSuccessStartedAt!)+elapsed)
+   await queue.submit(scope,'limited',input)
+   await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.key==='limited')).toMatchObject({status:'failed'}))
+   const over=(await repo.readResources()).generationProviderStates!.google!
+   const deadline = elapsed < 40_000
+    ? Date.parse(state.lastSuccessStartedAt!) + 60_000
+    : Date.parse(over.lastOverloadAt!) + expectedDelay
+   expect(Date.parse(over.cooldownUntil)).toBe(deadline)
+   expect(over.lastSuccessStartedAt).toBe(state.lastSuccessStartedAt)
+  }finally{
+   await queue.stop()
+   rng.mockRestore()
+   vi.useRealTimers()
+  }
+ }
+)
+
+it('paces Google from each actual send and steps down from gear 2 through gear 1 to healthy concurrency', async () => {
+ const {repo,coordinator}=fixture()
+ vi.useFakeTimers()
+ const execute=vi.fn(async(job:import('../../src/types').GenerationTask,control:import('../../server/generation/task-queue').TaskControl)=>{
+  await control.onRequestStarted()
+  if(job.key.startsWith('limited')) throw limited()
+  return successfulImage
+ })
+ const queue=new GenerationTaskQueue({repository:repo,coordinator,execute,maxRetries:0,retryDelayMs:()=>1000})
+ const googleState=async()=>(await repo.readResources()).generationProviderStates!.google!
+ const submit=async(key:string)=>queue.submit(scope,key,input)
+ const completed=async(key:string)=>vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.key===key)).toMatchObject({status:'completed'}))
+ const overload=async(key:string,gear:1|2,successes:number)=>{
+  await submit(key)
+  await vi.waitFor(async()=>expect(await googleState()).toMatchObject({consecutiveRateLimits:1,pacingGear:gear,pacingRemainingSuccesses:successes}))
+  await submit(`probe-${key}`)
+  const deadline=Date.parse((await googleState()).cooldownUntil)
+  expect(deadline-Date.parse((await googleState()).lastOverloadAt!)).toBe(1000)
+  await vi.advanceTimersByTimeAsync(deadline-Date.now())
+  await completed(`probe-${key}`)
+  expect(await googleState()).toMatchObject({consecutiveRateLimits:0,pacingGear:gear,pacingRemainingSuccesses:successes})
+ }
+ const paced=async(key:string,interval:number)=>{
+  const last=Date.parse((await googleState()).lastRequestStartedAt!)
+  await submit(key)
+  expect(await queue.providerWaits(scope)).toEqual({google:{reason:'pacing',until:new Date(last+interval).toISOString()}})
+  await vi.advanceTimersByTimeAsync(last+interval-Date.now()-1)
+  expect(execute.mock.calls.some(([job])=>job.key===key)).toBe(false)
+  await vi.advanceTimersByTimeAsync(1)
+  await completed(key)
+  expect(Date.parse((await googleState()).lastRequestStartedAt!)).toBeGreaterThanOrEqual(last+interval)
+ }
+ try{
+  // Keep wall time fixed: healthy sends do not require any time to elapse between them.
+  const start=Date.now()
+  await submit('healthy-a')
+  await completed('healthy-a')
+  vi.setSystemTime(start)
+  await submit('healthy-b')
+  await completed('healthy-b')
+  expect(Date.parse((await googleState()).lastRequestStartedAt!)-start).toBeLessThan(1000)
+  expect(await queue.providerWaits(scope)).toEqual({})
+  await overload('limited-first',1,2)
+  await paced('gear1-first',45_000)
+  expect(await googleState()).toMatchObject({pacingGear:1,pacingRemainingSuccesses:1})
+  await paced('gear1-second',45_000)
+  expect((await googleState()).pacingGear).toBeUndefined()
+  await overload('limited-again',2,6)
+  for(let index=0;index<6;index++){
+   await paced(`gear2-${index}`,55_000)
+   expect(await googleState()).toMatchObject(index===5
+    ? {pacingGear:1,pacingRemainingSuccesses:2,pacingIntervalMs:45_000}
+    : {pacingGear:2,pacingRemainingSuccesses:5-index,pacingIntervalMs:55_000})
+  }
+  await paced('gear1-downshift-a',45_000)
+  await paced('gear1-downshift-b',45_000)
+  expect(await googleState()).not.toHaveProperty('pacingGear')
+  await overload('limited-after-recovery',1,2)
+  vi.setSystemTime(Date.parse((await googleState()).lastRequestStartedAt!)+600_000)
+  expect(await queue.providerWaits(scope)).toEqual({})
+  await submit('idle-reset')
+  await completed('idle-reset')
+  expect(await googleState()).not.toHaveProperty('pacingGear')
+  expect(await googleState()).not.toHaveProperty('pacingIntervalMs')
+  expect(await googleState()).not.toHaveProperty('pacingRemainingSuccesses')
+ }finally{
+  await queue.stop()
+  vi.useRealTimers()
+ }
+})
+
+it('preserves a 180 s upstream wait across restart without pausing another channel', async()=>{
+ const {repo,coordinator}=fixture()
+ vi.useFakeTimers()
+ const execute=vi.fn(async(job:import('../../src/types').GenerationTask,control:import('../../server/generation/task-queue').TaskControl)=>{
+  await control.onRequestStarted()
+  if(job.key==='upstream-limited') throw limited(180_000)
+  return successfulImage
+ })
+ const options={repository:repo,coordinator,execute,maxRetries:0,retryDelayMs:()=>1000}
+ let queue=new GenerationTaskQueue(options)
+ try{
+  await queue.submit(scope,'upstream-limited',input)
+  await vi.waitFor(async()=>expect((await queue.list(scope))[0]).toMatchObject({status:'failed'}))
+  const state=(await repo.readResources()).generationProviderStates!.google!
+  expect(state.cooldownUntil).toBe(state.upstreamRetryUntil)
+  expect(Date.parse(state.upstreamRetryUntil!)-Date.parse(state.lastOverloadAt!)).toBe(180_000)
+  await queue.stop()
+  queue=new GenerationTaskQueue(options)
+  const queued=await queue.submit(scope,'blocked-after-restart',input)
+  await queue.submit(scope,'peer',{...input,provider:'seedream'})
+  await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.key==='peer')).toMatchObject({status:'completed'}))
+  await vi.advanceTimersByTimeAsync(Date.parse(state.lastOverloadAt!)+90_001-Date.now())
+  expect(execute.mock.calls.map(([job])=>job.key)).toEqual(['upstream-limited','peer'])
+  expect(await queue.providerWaits(scope)).toEqual({google:{until:state.upstreamRetryUntil,reason:'upstream_retry'}})
+  await expect(queue.retryNow(scope,queued.id)).rejects.toMatchObject({status:409,message:'上游服务要求等待，暂不能提前重试'})
+  await vi.advanceTimersByTimeAsync(Date.parse(state.upstreamRetryUntil!)-Date.now())
+  await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.id===queued.id)).toMatchObject({status:'completed'}))
+ }finally{
+  await queue.stop()
+  vi.useRealTimers()
+ }
+})
+
+function gate<T>() {
+ let resolve!: (value: T) => void
+ let reject!: (error: Error) => void
+ const result = new Promise<T>((done,fail)=>{ resolve=done; reject=fail })
+ return {result,resolve,reject}
+}
+
+it('allows only the first overload in a concurrent wave to advance the cooldown and pacing gear', async()=>{
+ const {repo,coordinator}=fixture()
+ const sent=new Map<string,ReturnType<typeof gate<GenerateResult>>>()
+ const execute=vi.fn(async(job:import('../../src/types').GenerationTask,control:import('../../server/generation/task-queue').TaskControl)=>{
+  await control.onRequestStarted()
+  const response=gate<GenerateResult>()
+  sent.set(job.key,response)
+  return response.result
+ })
+ const queue=new GenerationTaskQueue({repository:repo,coordinator,execute,maxRetries:0,retryDelayMs:()=>60_000})
+ const googleState=async()=>(await repo.readResources()).generationProviderStates!.google!
+ try{
+  for(const key of ['first-overload','old-success','old-overload']) await queue.submit(scope,key,input)
+  await vi.waitFor(()=>expect(sent.size).toBe(3))
+  sent.get('first-overload')!.reject(limited())
+  await vi.waitFor(async()=>expect(await googleState()).toMatchObject({cooldownEpoch:1,consecutiveRateLimits:1,pacingGear:1}))
+  const first=await googleState()
+  sent.get('old-overload')!.reject(limited(180_000))
+  await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.key==='old-overload')).toMatchObject({status:'failed'}))
+  const extended=await googleState()
+  expect(extended).toMatchObject({
+   cooldownEpoch:1,consecutiveRateLimits:1,pacingGear:1,pacingRemainingSuccesses:2,lastOverloadAt:first.lastOverloadAt,
+  })
+  expect(Date.parse(extended.upstreamRetryUntil!)).toBeGreaterThan(Date.parse(first.cooldownUntil))
+  expect(extended.cooldownUntil).toBe(extended.upstreamRetryUntil)
+  sent.get('old-success')!.resolve(successfulImage)
+  await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.key==='old-success')).toMatchObject({status:'completed'}))
+  expect(await googleState()).toMatchObject({
+   cooldownUntil:extended.cooldownUntil,upstreamRetryUntil:extended.upstreamRetryUntil,cooldownEpoch:1,
+   consecutiveRateLimits:1,pacingGear:1,pacingRemainingSuccesses:2,lastSuccessStartedAt:expect.any(String),
+  })
+ }finally{await queue.stop()}
+})
+
+it('keeps legacy provider state intact when recovering a paid local receipt',async()=>{
+ const {repo,coordinator}=fixture(),time=new Date().toISOString()
+ const legacyState={consecutiveRateLimits:2,cooldownUntil:new Date(Date.now()+60_000).toISOString()}
+ await repo.saveResources({
+  generationProviderStates:{google:legacyState},
+  generationTasks:[{id:'old-receipt',key:'old-receipt',scope,input,status:'running',runnerId:'gone',runnerPid:process.pid,createdAt:time,updatedAt:time,requestStartedAt:time}],
+ })
+ const execute=vi.fn(async()=>successfulImage)
+ const queue=new GenerationTaskQueue({
+  repository:repo,coordinator,execute,
+  readReceipt:async()=>({result:successfulImage,outputBytes:16,completedAt:time}),
+ })
+ try{
+  expect((await repo.readResources()).generationProviderStates).toEqual({google:legacyState})
+  await queue.start()
+  expect((await queue.list(scope))[0]).toMatchObject({status:'completed',result:{filename:'output.png'}})
+  expect(await queue.providerWaits(scope)).toEqual({google:{until:legacyState.cooldownUntil,reason:'cooldown'}})
+  expect((await repo.readResources()).generationProviderStates?.google).toMatchObject(legacyState)
+  await queue.submit(scope,'new-while-recovering',input)
+  expect(execute).not.toHaveBeenCalled()
+ }finally{await queue.stop()}
+})
+
+it('rolls back an unsent attempt if a peer enters cooldown while it prepares',async()=>{
+ const {repo,coordinator}=fixture()
+ const preparing=gate<void>()
+ const maySend=gate<void>()
+ const sent:string[]=[]
+ const queue=new GenerationTaskQueue({repository:repo,coordinator,maxRetries:0,retryDelayMs:()=>60_000,execute:async(job,control)=>{
+  if(job.key==='still-preparing'){
+   preparing.resolve()
+   await maySend.result
+  }
+  await control.onRequestStarted()
+  sent.push(job.key)
+  throw limited()
+ }})
+ try{
+  const unsent=await queue.submit(scope,'still-preparing',input)
+  await preparing.result
+  await queue.submit(scope,'overload-during-preparation',input)
+  await vi.waitFor(async()=>expect((await repo.readResources()).generationProviderStates?.google).toMatchObject({consecutiveRateLimits:1}))
+  maySend.resolve()
+  await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.id===unsent.id)).toMatchObject({status:'queued'}))
+  const pending=(await queue.list(scope)).find(job=>job.id===unsent.id)!
+  expect(pending.attemptCount??0).toBe(0)
+  expect(pending.retryCount??0).toBe(0)
+  expect(pending.attempts?.some(attempt=>attempt.sent)??false).toBe(false)
+  expect(pending.requestStartedAt).toBeUndefined()
+  expect(pending.runnerId).toBeUndefined()
+  expect(pending.runnerPid).toBeUndefined()
+  expect(sent).toEqual(['overload-during-preparation'])
+ }finally{await queue.stop()}
+})
+
+it('reserves one early probe, leaves other tasks on hold, and skips pacing for only one task',async()=>{
+ const {repo,coordinator}=fixture()
+ vi.useFakeTimers()
+ const probe=gate<GenerateResult>()
+ const bypass=gate<GenerateResult>()
+ const execute=vi.fn(async(job:import('../../src/types').GenerationTask,control:import('../../server/generation/task-queue').TaskControl)=>{
+  await control.onRequestStarted()
+  if(job.key==='cooldown-source') throw limited()
+  if(job.key==='early-probe') return probe.result
+  if(job.key==='bypass-pacing') return bypass.result
+  return successfulImage
+ })
+ const queue=new GenerationTaskQueue({repository:repo,coordinator,execute,maxRetries:0,retryDelayMs:()=>60_000})
+ try{
+  await queue.submit(scope,'cooldown-source',input)
+  await vi.waitFor(async()=>expect(await queue.providerWaits(scope)).toMatchObject({google:{reason:'cooldown'}}))
+  const first=await queue.submit(scope,'early-probe',input)
+  const second=await queue.submit(scope,'bypass-pacing',input)
+  const third=await queue.submit(scope,'stays-paced',input)
+  // Concurrent calls cover both an outstanding reservation and a probe executing.
+  const [accepted,rejected]=await Promise.allSettled([queue.retryNow(scope,first.id),queue.retryNow(scope,second.id)])
+  expect(accepted.status).toBe('fulfilled')
+  expect(rejected).toMatchObject({status:'rejected',reason:{status:409,message:'该通道已有提前试一次任务等待执行'}})
+  await vi.waitFor(()=>expect(execute.mock.calls.map(([job])=>job.key)).toEqual(['cooldown-source','early-probe']))
+  await expect(queue.retryNow(scope,third.id)).rejects.toMatchObject({status:409,message:'该通道已有提前试一次任务等待执行'})
+  expect(await queue.providerWaits(scope)).toMatchObject({google:{reason:'cooldown'}})
+  probe.resolve(successfulImage)
+  await vi.waitFor(async()=>expect(await queue.providerWaits(scope)).toMatchObject({google:{reason:'pacing'}}))
+  await queue.retryNow(scope,second.id)
+  await vi.waitFor(()=>expect(execute.mock.calls.map(([job])=>job.key)).toEqual(['cooldown-source','early-probe','bypass-pacing']))
+  bypass.resolve(successfulImage)
+  await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.id===second.id)).toMatchObject({status:'completed'}))
+  expect((await queue.list(scope)).find(job=>job.id===third.id)?.status).toBe('queued')
+  expect(await queue.providerWaits(scope)).toMatchObject({google:{reason:'pacing'}})
+ }finally{
+  await queue.stop()
+  vi.useRealTimers()
+ }
+})
+
+it('does not count a non-overload failure as a cooldown reset or a pacing success',async()=>{
+ const {repo,coordinator}=fixture()
+ vi.useFakeTimers()
+ const queue=new GenerationTaskQueue({repository:repo,coordinator,maxRetries:0,retryDelayMs:()=>1000,execute:async(job,control)=>{
+  await control.onRequestStarted()
+  if(job.key==='overload') throw limited()
+  if(job.key.startsWith('blocked-')) throw new TaskError('blocked',400,false,false,{
+   category:'blocked',message:'blocked',retryable:false,uncertain:false,
+  })
+  return successfulImage
+ }})
+ const state=async()=>(await repo.readResources()).generationProviderStates!.google!
+ const settled=async(key:string,status:string)=>{
+  await vi.waitFor(async()=>expect((await queue.list(scope)).find(job=>job.key===key)).toMatchObject({status}))
+ }
+ const release=async(key:string,until:string)=>{
+  await queue.submit(scope,key,input)
+  await vi.advanceTimersByTimeAsync(Date.parse(until)-Date.now())
+ }
+ try{
+  await queue.submit(scope,'overload',input)
+  await settled('overload','failed')
+  const cooling=await state()
+  await release('blocked-probe',cooling.cooldownUntil)
+  await settled('blocked-probe','failed')
+  expect(await state()).toMatchObject({
+   cooldownUntil:cooling.cooldownUntil,consecutiveRateLimits:1,cooldownEpoch:1,pacingGear:1,pacingRemainingSuccesses:2,
+  })
+  await queue.submit(scope,'healthy-probe',input)
+  await settled('healthy-probe','completed')
+  const pacing=(await queue.providerWaits(scope)).google!
+  expect(pacing.reason).toBe('pacing')
+  await release('blocked-while-paced',pacing.until)
+  await settled('blocked-while-paced','failed')
+  expect(await state()).toMatchObject({consecutiveRateLimits:0,pacingGear:1,pacingRemainingSuccesses:2})
+ }finally{
+  await queue.stop()
+  vi.useRealTimers()
+ }
+})
+
+it('defers stale preparation after the cooldown timestamp and admits just one new probe',async()=>{
+ const {repo,coordinator}=fixture()
+ const entered=new Map<string,number>()
+ const prepare=gate<void>()
+ const probe=gate<GenerateResult>()
+ const probeSends:string[]=[]
+ vi.useFakeTimers()
+ const time=new Date().toISOString()
+ const previousAttempts=Array.from({length:8},(_,index)=>({
+  sequence:index+1,startedAt:time,requestStartedAt:time,endedAt:time,sent:true,outcome:'failed' as const,
+ }))
+ await repo.saveResources({
+  generationTasks:[{id:'old-prep',key:'old-prep',scope,input,status:'queued',createdAt:time,updatedAt:time,attemptCount:8,attempts:previousAttempts}],
+ })
+ const writes=vi.spyOn(repo,'saveResources')
+ const queue=new GenerationTaskQueue({repository:repo,coordinator,maxRetries:0,retryDelayMs:()=>1000,execute:async(job,control)=>{
+  const count=(entered.get(job.key)??0)+1
+  entered.set(job.key,count)
+  if(job.key!=='overload-at-prep' && count===1) await prepare.result
+  await control.onRequestStarted()
+  if(job.key==='overload-at-prep') throw limited()
+  probeSends.push(job.key)
+  return probe.result
+ }})
+ try{
+  await queue.start()
+  await vi.advanceTimersByTimeAsync(1)
+  await queue.submit(scope,'other-prep',input)
+  await vi.waitFor(()=>expect([...entered.keys()]).toEqual(['old-prep','other-prep']))
+  await queue.submit(scope,'overload-at-prep',input)
+  await vi.waitFor(async()=>expect(await queue.providerWaits(scope)).toMatchObject({google:{reason:'cooldown'}}))
+  const until=Date.parse((await queue.providerWaits(scope)).google!.until)
+  await vi.advanceTimersByTimeAsync(until-Date.now()+1)
+  prepare.resolve()
+  await vi.waitFor(()=>{
+   expect(probeSends).toEqual(['old-prep'])
+   expect(entered.get('old-prep')).toBe(2)
+  })
+  const rolledBack=writes.mock.calls.flatMap(([resources])=>resources.generationTasks??[]).find(job=>job.key==='old-prep' && job.status==='queued')
+  expect(rolledBack?.attempts).toEqual(previousAttempts)
+  const jobs=await queue.list(scope)
+  expect(jobs.find(job=>job.key==='old-prep')).toMatchObject({status:'running',attemptCount:9})
+  expect(jobs.find(job=>job.key==='old-prep')?.attempts?.map(attempt=>attempt.sequence)).toEqual([2,3,4,5,6,7,8,9])
+  expect(jobs.find(job=>job.key==='other-prep')).toMatchObject({status:'queued',attemptCount:0})
+  expect(entered.get('other-prep')).toBe(1)
+  probe.resolve(successfulImage)
+  await vi.waitFor(async()=>expect((await repo.readResources()).generationProviderStates!.google!.consecutiveRateLimits).toBe(0))
+  expect(probeSends).toEqual(['old-prep'])
+ }finally{
+  await queue.stop()
+  vi.useRealTimers()
  }
 })

@@ -17,7 +17,7 @@ import {GalleryWriteCoordinator} from '../../server/gallery/write-coordinator'
 import {DiskAssetStorage} from '../../server/storage/disk-asset-storage'
 import {generationTasksFileFor} from '../../server/gallery/generation-task-storage'
 import {JsonGalleryRepository} from '../../server/gallery/json-gallery-repository'
-import type {GenerationTask} from '../../src/types'
+import type {GenerationProviderState,GenerationTask} from '../../src/types'
 import {IMAGE_GENERATION_MODEL_DEFINITIONS,imageGenerationModelKey,type ImageGenerationProviderName} from '../../src/lib/image-generation-providers'
 const cleanup:Array<()=>Promise<void>>=[]
 afterEach(async()=>{for(const fn of cleanup.splice(0))await fn()})
@@ -346,8 +346,9 @@ it('actual API exposes shared Google cooldown for new tasks and restores it afte
  await fx.restart()
  const tasks=(await request(fx.app).get('/api/generation-tasks')).body.tasks as GenerationTask[]
  expect(googleCalls).toBe(1)
- expect(tasks.find(j=>j.key==='api-new')).toMatchObject({status:'queued',providerCooldownUntil:expect.any(String)})
+ expect(tasks.find(j=>j.key==='api-new')).toMatchObject({status:'queued',providerCooldownUntil:expect.any(String),providerWaitReason:'upstream_retry'})
  expect(Date.parse(tasks.find(j=>j.key==='api-new')!.providerCooldownUntil!)).toBeGreaterThan(Date.now())
+ await request(fx.app).post(`/api/generation-tasks/${first.body.id}/retry-now`).send({}).expect(409)
 })
 
 const recoveredPng=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC','base64')
@@ -467,6 +468,66 @@ it('任务未变化时条件读取返回 304，新增任务后返回新清单', 
  const changed = await request(fx.app).get('/api/generation-tasks').set('If-None-Match', first.headers.etag)
  expect(changed.status).toBe(200)
  expect(changed.body.tasks[0].id).toBe(submitted.body.id)
+})
+
+it('projects provider waits into task reads and invalidates the list ETag on either reason or deadline changes', async () => {
+ const fx = fixture({generateImage:vi.fn()},{agentApiToken:'fixture-agent-secret'})
+ const repo = new JsonGalleryRepository(path.join(fx.root,'gallery-data.json'))
+ const api = request(fx.app)
+ const route = '/api/generation-tasks?limit=1'
+ const auth = 'Bearer fixture-agent-secret'
+ const id = 'provider-wait'
+ const overrideId = 'early-probe'
+ const jobs = [
+  storedJob(id,'queued'),
+  storedJob(overrideId,'queued',{retryNowRequested:true}),
+  storedJob('trashed','queued',{deletedAt:'2026-10-12T12:01:00Z'}),
+ ]
+ const persistState = (google:GenerationProviderState) =>
+  repo.saveResources({generationTasks:jobs,generationProviderStates:{google}})
+ const startedAt = Date.now()
+ const until = new Date(startedAt+45_000).toISOString()
+ await persistState({
+  cooldownUntil:new Date(0).toISOString(),consecutiveRateLimits:0,
+  lastRequestStartedAt:new Date(startedAt).toISOString(),pacingGear:1,pacingRemainingSuccesses:2,pacingIntervalMs:45_000,
+ })
+ const verifyReads = async (reason:NonNullable<GenerationTask['providerWaitReason']>, deadline:string, priorETag?:string) => {
+  const fields = {providerCooldownUntil:deadline,providerWaitReason:reason}
+  const listRequest = api.get(route)
+  if (priorETag) listRequest.set('If-None-Match',priorETag)
+  const list = await listRequest.expect(200)
+  const listed = (list.body.tasks as GenerationTask[]).find(job=>job.id===id)
+  const override = (list.body.tasks as GenerationTask[]).find(job=>job.id===overrideId)
+  expect(listed).toMatchObject(fields)
+  if (reason==='upstream_retry') expect(override).toMatchObject(fields)
+  else {
+   expect(override).not.toHaveProperty('providerWaitReason')
+   expect(override).not.toHaveProperty('providerCooldownUntil')
+  }
+  for (const path of [`/api/generation-tasks/${id}`,`/api/v1/tasks/${id}`]) {
+   expect((await api.get(path).expect(200)).body).toMatchObject(fields)
+  }
+  const batch = await api.post('/api/v1/tasks/query').set('Authorization',auth)
+   .send({ids:[id,overrideId,'trashed','missing',id]}).expect(200)
+  expect(batch.body.tasks).toEqual([
+   expect.objectContaining({id,...fields}),
+   expect.objectContaining({id:overrideId,...(reason==='upstream_retry'?fields:{})}),
+   {id:'trashed',status:'not_found',missing:true},
+   {id:'missing',status:'not_found',missing:true},
+  ])
+  if (reason!=='upstream_retry') expect(batch.body.tasks[1]).not.toHaveProperty('providerWaitReason')
+  await api.get(route).set('If-None-Match',list.headers.etag).expect(304)
+  return list.headers.etag as string
+ }
+ const pacingETag = await verifyReads('pacing',until)
+ await persistState({cooldownUntil:until,consecutiveRateLimits:1})
+ const cooldownETag = await verifyReads('cooldown',until,pacingETag)
+ await persistState({cooldownUntil:until,consecutiveRateLimits:1,upstreamRetryUntil:until})
+ const upstreamETag = await verifyReads('upstream_retry',until,cooldownETag)
+ const later = new Date(startedAt+180_000).toISOString()
+ await persistState({cooldownUntil:later,consecutiveRateLimits:1,upstreamRetryUntil:later})
+ await verifyReads('upstream_retry',later,upstreamETag)
+ await api.post('/api/v1/tasks/query').set('Authorization',auth).send({ids:[123]}).expect(400)
 })
 
 it('replays the normalized key even when references disappear and the local queue is full', async () => {
@@ -1413,13 +1474,13 @@ it('prepares reference files even while the gallery write lock is busy', async (
 
 it('retry-now bypasses a cloud cooldown for one job, not for its peers', async () => {
  const generateImage = vi.fn(async () => {
-  throw Object.assign(new Error('busy'), { status: 503, retryAfterMs: 60_000 })
+  throw Object.assign(new Error('busy'), { status: 503 })
  })
- const fx = fixture({generateImage})
+ const fx = fixture({generateImage},{generationRetryBaseDelayMs:60_000})
  const api = request(fx.app)
  const first = await api.post('/api/generation-tasks').send({...input,key:'early-probe'}).expect(202)
  await vi.waitFor(async () => expect((await api.get('/api/generation-tasks')).body.tasks[0]).toMatchObject({
-  status:'queued',maxRetries:4,retryCount:1,providerCooldownUntil:expect.any(String),
+  status:'queued',maxRetries:4,retryCount:1,providerCooldownUntil:expect.any(String),providerWaitReason:'cooldown',
  }))
  const peer = await api.post('/api/generation-tasks').send({...input,key:'stays-queued'}).expect(202)
  await api.post(`/api/generation-tasks/${first.body.id}/retry-now`).send({}).expect(200)

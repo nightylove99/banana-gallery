@@ -68,7 +68,11 @@ function taskStatus(job:GenerationTask,now:number,showTimer=true){
   }
   const remaining = retryDueAt(job) - now
   if (!job.retryCount && !job.nextRetryAt) {
-   return remaining > 0 ? `限流冷却中 · ${formatCooldownRemaining(remaining)}后继续 · 可离开页面` : '排队中'
+   if (remaining <= 0) return '排队中'
+   const duration = formatCooldownRemaining(remaining)
+   if (job.providerWaitReason === 'upstream_retry') return `上游要求等待 · ${duration}后继续 · 可离开页面`
+   if (job.providerWaitReason === 'pacing') return `防限流节奏缓冲 · ${duration}后发送 · 可离开页面`
+   return `限流冷却中 · ${duration}后继续 · 可离开页面`
   }
   if (remaining <= 0) return '等待重试'
   const reason = isProviderOverload(job.failure) ? '上游高峰'
@@ -520,7 +524,7 @@ export function GenerationHistory({works,hasWork,revision,requestFull=false,full
  {job.result&&<button onClick={()=>leaveDrawer(()=>void runJob(job,'continue',()=>onContinue(job)))}>{rowBusy[job.id]==='continue'?'打开中…':'继续修改'}</button>}
  <CopyPromptButton prompt={job.input.prompt}/><button onClick={()=>leaveDrawer(()=>onDraft(job))}>另开草稿</button>{sourceTask?.result&&<button onClick={()=>leaveDrawer(()=>onResult(sourceTask))}>查看来源结果</button>}
  {job.status==='queued'&&!hasOriginalResult(job)&&<button onClick={()=>void action(job,'cancel')}>{rowBusy[job.id]==='cancel'?'取消中…':hasPriorGeneration(job)?'停止自动重试':'取消排队'}</button>}
- {job.status === 'queued' && !job.deletedAt && !job.executing && !job.providerNetworkPaused && !hasOriginalResult(job) && retryDueAt(job) > now &&
+ {job.status === 'queued' && !job.deletedAt && !job.executing && !job.providerNetworkPaused && !hasOriginalResult(job) && job.providerWaitReason !== 'upstream_retry' && retryDueAt(job) > now &&
   <button type="button" onClick={() => void runJob(job, 'retry-now', () => taskRequest(`/${encodeURIComponent(job.id)}/retry-now`, {}))}>
    {rowBusy[job.id] === 'retry-now' ? '提交中…' : '立即试一次'}
   </button>}

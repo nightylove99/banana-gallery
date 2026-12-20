@@ -72,7 +72,21 @@ export interface GenerationResponseEvidence {
 export interface GenerationAttempt {
   sequence: number; startedAt: string; requestStartedAt?: string; endedAt?: string; sent: boolean; outcome: 'running' | 'failed' | 'uncertain' | 'completed'; failure?: GenerationFailure
 }
-export interface GenerationProviderState { cooldownUntil: string; consecutiveRateLimits: number }
+export type GenerationProviderWaitReason = 'upstream_retry' | 'cooldown' | 'pacing'
+export interface GenerationProviderState {
+  cooldownUntil: string
+  consecutiveRateLimits: number
+  /** Upstream-mandated wait, independent of the local cooldown cap. */
+  upstreamRetryUntil?: string
+  /** Distinguishes this half-open round from requests already in flight. */
+  cooldownEpoch?: number
+  lastRequestStartedAt?: string
+  lastSuccessStartedAt?: string
+  lastOverloadAt?: string
+  pacingGear?: 0 | 1 | 2
+  pacingRemainingSuccesses?: number
+  pacingIntervalMs?: number
+}
 export interface GenerationFailure {
   category: 'rate_limit' | 'quota' | 'auth' | 'invalid_input' | 'blocked' | 'unavailable' | 'no_image' | 'network' | 'download' | 'storage' | 'unknown'
   message: string; retryable: boolean; uncertain: boolean
@@ -93,6 +107,7 @@ export interface GenerationTask {
   workSavePending?: boolean; workSaveError?: string; workAssetId?: string
   requestStartedAt?: string
   attempts?: GenerationAttempt[]; attemptCount?: number; providerCooldownUntil?: string
+  providerWaitReason?: GenerationProviderWaitReason
   providerNetworkPaused?: boolean
   failure?: GenerationFailure
   retryCount?: number

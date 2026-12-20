@@ -16,7 +16,7 @@ import { createPreferencesRouter } from './routes/preferences'
 import { captureStorageIndex, storageSummary } from './personal/storage-summary'
 import { checkForAppUpdate } from './personal/update-check'
 import { createReferenceLibraryRouter } from './routes/reference-library'
-import { activeGenerationProviderCooldowns, GenerationTaskQueue, LOCAL_ACTIVE_LIMIT, TaskError } from './generation/task-queue'
+import { activeGenerationProviderWaits, GenerationTaskQueue, LOCAL_ACTIVE_LIMIT, TaskError } from './generation/task-queue'
 import { generationTaskReceipts } from './generation/task-receipts'
 import { hasOriginalResult } from '../src/lib/generation-task-actions'
 import { matchesStoredTaskInput, parseTaskInput } from './generation/task-input'
@@ -2005,6 +2005,13 @@ export function createApp({
 
   const publicTaskResponse = (req: express.Request) => req.authKind === 'agent' || isAgentApiV1(req)
 
+  function taskProviderWait(job: Pick<GenerationTask, 'input' | 'retryNowRequested'>, waits: ReturnType<typeof activeGenerationProviderWaits>) {
+    const provider = job.input.provider
+    const wait = isImageGenerationProviderName(provider) ? waits[provider] : undefined
+    if (!wait || (job.retryNowRequested && wait.reason !== 'upstream_retry')) return {}
+    return { providerCooldownUntil: wait.until, providerWaitReason: wait.reason }
+  }
+
   function agentTask(job: GenerationTask, code?: string, queue?: ReturnType<typeof taskQueueContext>) {
     const summary = generationTaskSummary(job, code)
     return {
@@ -2022,6 +2029,36 @@ export function createApp({
     }
   }
 
+  async function readTaskReceipts(scope: GenerationTaskScope, ids: readonly string[]) {
+    const snapshot = jsonRepository?.readOnlySnapshot()
+    const jobs = snapshot ? snapshot.resources.generationTasks : await taskQueue.list(scope)
+    const waits = snapshot
+      ? activeGenerationProviderWaits(snapshot.resources.generationProviderStates)
+      : await taskQueue.providerWaits(scope)
+    const codeFor = snapshot
+      ? readGenerationWorkMapping(snapshot).codeFor
+      : generationWorkCodes(await galleryRepository.listImages(scope))
+    return ids.map(id => {
+      const job = findGenerationTask(jobs, scope.workspaceId, { id })
+      if (!job) return { id, status: 'not_found' as const, missing: true }
+      const code = job.result ? codeFor(job) : undefined
+      const queue = taskQueueContext(jobs, scope.workspaceId, job)
+      return { ...agentTask(job, code, queue), ...taskProviderWait(job, waits) }
+    })
+  }
+
+  app.post('/api/v1/tasks/query', async (req, res) => {
+    const scope = requireSessionScope(req, res)
+    if (!scope) return
+    res.set('Cache-Control', 'private, no-store')
+    const ids: unknown = req.body?.ids
+    if (!Array.isArray(ids) || !ids.length || ids.length > 100 ||
+        !ids.every((id): id is string => typeof id === 'string' && !!id.trim())) {
+      return res.status(400).json({ error: '请提供 1–100 个要查询的任务 ID', code: 'INVALID_TASK_IDS' })
+    }
+    return res.json({ tasks: await readTaskReceipts(scope, [...new Set(ids.map(id => id.trim()))]) })
+  })
+
   app.get(['/api/generation-tasks/events', '/api/v1/tasks/events'], async (req, res) => {
     const scope = requireSessionScope(req, res)
     if (!scope) return
@@ -2037,23 +2074,7 @@ export function createApp({
       return res.status(400).json({ error: '请提供 1–100 个要监听的任务 ID', code: 'INVALID_TASK_IDS' })
     }
 
-    const readReceipts = async () => {
-      const snapshot = jsonRepository?.readOnlySnapshot()
-      const jobs = snapshot ? snapshot.resources.generationTasks : await taskQueue.list(scope)
-      const cooldowns = await taskQueue.providerCooldowns(scope)
-      const codeFor = snapshot
-        ? readGenerationWorkMapping(snapshot).codeFor
-        : generationWorkCodes(await galleryRepository.listImages(scope))
-      return ids.map(id => {
-        const job = findGenerationTask(jobs, scope.workspaceId, { id })
-        if (!job) return { id, status: 'not_found' as const, missing: true }
-        const code = job.result ? codeFor(job) : undefined
-        const queue = taskQueueContext(jobs, scope.workspaceId, job)
-        const providerCooldownUntil = !job.retryNowRequested && isImageGenerationProviderName(job.input.provider)
-          ? cooldowns[job.input.provider] : undefined
-        return { ...agentTask(job, code, queue), providerCooldownUntil }
-      })
-    }
+    const readReceipts = () => readTaskReceipts(scope, ids)
 
     const isSettledReceipt = (receipt: Record<string, unknown>) => {
       if (receipt.missing) return true
@@ -2160,7 +2181,10 @@ export function createApp({
     const entry = await readGenerationTask(scope, { key: req.params.key })
     if (!entry) return res.status(404).json({ error: '未找到该提交标识对应的任务', code: 'TASK_KEY_NOT_FOUND' })
     const { job, code, queue } = entry
-    if (publicTaskResponse(req)) return res.json(agentTask(job, code, queue))
+    if (publicTaskResponse(req)) return res.json({
+      ...agentTask(job, code, queue),
+      ...taskProviderWait(job, await taskQueue.providerWaits(scope)),
+    })
     res.json({
       id: job.id,
       key: job.key,
@@ -2181,9 +2205,8 @@ export function createApp({
     if (!entry) return res.status(404).json({ error: '任务不存在或已移入回收站' })
     const { job, code, queue } = entry
     const result = job.result
-    const cooldowns = await taskQueue.providerCooldowns(scope)
-    const providerCooldownUntil = !job.retryNowRequested && isImageGenerationProviderName(job.input.provider) ? cooldowns[job.input.provider] : undefined
-    if (publicTaskResponse(req)) return res.json({ ...agentTask(job, code, queue), providerCooldownUntil })
+    const wait = taskProviderWait(job, await taskQueue.providerWaits(scope))
+    if (publicTaskResponse(req)) return res.json({ ...agentTask(job, code, queue), ...wait })
     res.json({
       id: job.id,
       status: job.status,
@@ -2191,7 +2214,7 @@ export function createApp({
       error: job.error,
       maxRetries: job.maxRetries,
       nextRetryAt: job.nextRetryAt,
-      providerCooldownUntil,
+      ...wait,
       workSavePending: job.workSavePending,
       workSaveError: job.workSaveError,
       workCode: code,
@@ -2214,7 +2237,7 @@ export function createApp({
     workspaceId: string,
     limit: number | undefined,
   ) {
-    const tasks = jobs.map(job => ({ ...job, executing: undefined, providerCooldownUntil: undefined, workCode: codeFor(job) }))
+    const tasks = jobs.map(job => ({ ...job, executing: undefined, providerCooldownUntil: undefined, providerWaitReason: undefined, workCode: codeFor(job) }))
     const providers = new Set(tasks.map(job => job.input.provider))
     const digest = createHash('sha256').update(JSON.stringify([workspaceId, limit, tasks, summary])).digest('hex')
     return { tasks, summary, providers, digest }
@@ -2286,8 +2309,10 @@ export function createApp({
         return res.status(400).json({ error: error instanceof Error ? error.message : '分页请求无效' })
       }
       const codeFor = generationWorkCodes(page.items.some(job => job.result) ? await galleryRepository.listImages(scope) : [])
+      const waits = await taskQueue.providerWaits(scope)
       return res.json({ ...page, items: page.items.map(job => ({
         ...generationTaskSummary(job, codeFor(job)),
+        ...taskProviderWait(job, waits),
         ...(publicResponse ? { failure: agentGenerationFailure(job.failure) } : {}),
       })) })
     }
@@ -2302,13 +2327,13 @@ export function createApp({
     }
     const error = taskQueue.lastError
     let view: GenerationListView
-    let cooldowns: Awaited<ReturnType<GenerationTaskQueue['providerCooldowns']>>
+    let waits: ReturnType<typeof activeGenerationProviderWaits>
     if (jsonRepository) {
       const snapshot = jsonRepository.readOnlySnapshot()
       view = cachedGenerationListView(snapshot, scope.workspaceId, limit)
-      cooldowns = activeGenerationProviderCooldowns(snapshot.resources.generationProviderStates)
+      waits = activeGenerationProviderWaits(snapshot.resources.generationProviderStates)
     } else {
-      cooldowns = await taskQueue.providerCooldowns(scope)
+      waits = await taskQueue.providerWaits(scope)
       const scoped = await taskQueue.list(scope)
       const codeFor = generationWorkCodes(scoped.some(job => job.result) ? await galleryRepository.listImages(scope) : [])
       view = prepareGenerationListView(selectGenerationList(scoped, limit), codeFor, scope.workspaceId, limit)
@@ -2316,8 +2341,8 @@ export function createApp({
     const executing = new Set<string>()
     for (const job of view.tasks) if (taskQueue.isExecuting(job.id)) executing.add(job.id)
     if (jsonRepository || view.summary) {
-      const visibleCooldowns = view.summary ? Object.entries(cooldowns).filter(([provider]) => view.providers.has(provider)) : cooldowns
-      const state = createHash('sha256').update(JSON.stringify([error, visibleCooldowns, [...executing]])).digest('hex')
+      const visibleWaits = view.summary ? Object.entries(waits).filter(([provider]) => view.providers.has(provider)) : waits
+      const state = createHash('sha256').update(JSON.stringify([error, visibleWaits, [...executing]])).digest('hex')
       const prefix = view.summary ? 'tasks-limited' : 'tasks'
       const etag = `"${prefix}-${view.digest}-${state}"`
       res.set('ETag', etag)
@@ -2327,7 +2352,7 @@ export function createApp({
     const tasks = view.tasks.map(job => ({
       ...job,
       executing: executing.has(job.id) || undefined,
-      providerCooldownUntil: !job.retryNowRequested && isImageGenerationProviderName(job.input.provider) ? cooldowns[job.input.provider] : undefined,
+      ...taskProviderWait(job, waits),
     }))
     return res.json({ tasks, error, canPurge: true, ...view.summary })
   })

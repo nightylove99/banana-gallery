@@ -11,6 +11,7 @@ const readRoutes = [
 ]
 const writeRoutes = [
   /^\/api\/(?:generation-tasks|references\/upload|v1\/(?:tasks|references\/upload|references\/from-work|recipes|groups|works\/contact-sheet))\/?$/i,
+  /^\/api\/v1\/tasks\/query\/?$/i,
   /^\/api\/(?:generation-tasks|v1\/tasks)\/[^/]+\/cancel\/?$/i,
   /^\/api\/v1\/works\/[^/]+\/(?:tags|notes)\/?$/i,
   /^\/api\/v1\/works\/(?:import|[^/]+\/copy)\/?$/i,
